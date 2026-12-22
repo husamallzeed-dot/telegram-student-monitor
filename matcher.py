@@ -77,6 +77,46 @@ class MatchResult:
     excluded_reason: str = ""
 
 
+class _CompiledTerm:
+    __slots__ = ("raw", "norm", "pattern")
+
+    def __init__(self, raw: str, norm: str, pattern: re.Pattern[str] | None) -> None:
+        self.raw = raw
+        self.norm = norm
+        self.pattern = pattern
+
+    def matches(self, normalized_text: str) -> bool:
+        if self.pattern is not None:
+            return self.pattern.search(normalized_text) is not None
+        return self.norm in normalized_text
+
+
+def _compile_term(raw_term: str) -> _CompiledTerm | None:
+    term = normalize_text(raw_term)
+    if not term:
+        return None
+    if " " in term or "/" in term or "+" in term or "#" in term:
+        return _CompiledTerm(raw_term, term, None)
+    if not _IS_ARABIC_RE.search(term):
+        pat = re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])")
+        return _CompiledTerm(raw_term, term, pat)
+    prefix = r"(?:وال|بال|فال|كال|لل|ال|و|ف|ب|ل|ك)?"
+    pat = re.compile(rf"(?<![\u0600-\u06FF0-9]){prefix}{re.escape(term)}(?![\u0600-\u06FF0-9])")
+    return _CompiledTerm(raw_term, term, pat)
+
+
+def _compile_list(terms: list[str]) -> list[_CompiledTerm]:
+    compiled: list[_CompiledTerm] = []
+    seen_norm: set[str] = set()
+    for raw in terms:
+        ct = _compile_term(raw)
+        if ct is None or ct.norm in seen_norm:
+            continue
+        seen_norm.add(ct.norm)
+        compiled.append(ct)
+    return compiled
+
+
 class StudentLeadMatcher:
     def __init__(self, keywords_file: Path, ignore_competitor_ads: bool = True) -> None:
         self.keywords_file = Path(keywords_file)
@@ -86,7 +126,19 @@ class StudentLeadMatcher:
         self.categories: dict[str, list[str]] = {}
         self.strong_phrases: list[str] = []
         self.exclude_words: list[str] = []
+        self._c_intent: list[_CompiledTerm] = []
+        self._c_categories: list[tuple[str, list[_CompiledTerm]]] = []
+        self._c_strong: list[_CompiledTerm] = []
+        self._c_exclude: list[_CompiledTerm] = []
         self.load()
+
+    def _compile(self) -> None:
+        self._c_exclude = _compile_list(self.exclude_words)
+        self._c_strong = _compile_list(self.strong_phrases)
+        self._c_intent = _compile_list(self.intent_words)
+        self._c_categories = [
+            (cat, _compile_list(words)) for cat, words in self.categories.items()
+        ]
 
     def load(self) -> None:
         data = json.loads(self.keywords_file.read_text(encoding="utf-8"))
@@ -97,6 +149,7 @@ class StudentLeadMatcher:
         }
         self.strong_phrases = list(data.get("strong_phrases", []))
         self.exclude_words = list(data.get("exclude_words", []))
+        self._compile()
 
     def save(self) -> None:
         data = {
@@ -110,6 +163,7 @@ class StudentLeadMatcher:
             json.dumps(data, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        self._compile()
 
     def match(self, text: str, min_length: int = 10) -> MatchResult:
         if not text or len(text.strip()) < min_length:
@@ -118,9 +172,9 @@ class StudentLeadMatcher:
         normalized = normalize_text(text)
 
         # 1. Exclude competitor ads first
-        for ex in self.exclude_words:
-            if _contains_term(normalized, ex):
-                return MatchResult(matched=False, excluded_reason=f"exclude_word:{ex}")
+        for ex in self._c_exclude:
+            if ex.matches(normalized):
+                return MatchResult(matched=False, excluded_reason=f"exclude_word:{ex.raw}")
 
         if self.ignore_competitor_ads:
             if _WHATSAPP_RE.search(text):
@@ -130,16 +184,20 @@ class StudentLeadMatcher:
                 return MatchResult(matched=False, excluded_reason="competitor_phone")
 
         # 2. Match strong phrases (high-confidence student requests)
-        matched_strong = [p for p in self.strong_phrases if _contains_term(normalized, p)]
+        matched_strong = [p.raw for p in self._c_strong if p.matches(normalized)]
 
         # 3. Match intent words
-        matched_intent = [w for w in self.intent_words if _contains_term(normalized, w)]
+        matched_intent = [w.raw for w in self._c_intent if w.matches(normalized)]
+
+        # Fast short-circuit before scanning all categories
+        if self.require_intent and not matched_strong and not matched_intent:
+            return MatchResult(matched=False)
 
         # 4. Match categories & service keywords
         matched_categories: list[str] = []
         matched_keywords: list[str] = []
-        for category, words in self.categories.items():
-            hits = [w for w in words if _contains_term(normalized, w)]
+        for category, compiled_words in self._c_categories:
+            hits = [w.raw for w in compiled_words if w.matches(normalized)]
             if hits:
                 matched_categories.append(category)
                 for h in hits:
@@ -147,11 +205,8 @@ class StudentLeadMatcher:
                         matched_keywords.append(h)
 
         # Decide if this message qualifies as a student lead
-        if not matched_strong:
-            if not matched_keywords:
-                return MatchResult(matched=False)
-            if self.require_intent and not matched_intent:
-                return MatchResult(matched=False)
+        if not matched_strong and not matched_keywords:
+            return MatchResult(matched=False)
 
         # 5. Compute confidence score
         score = (

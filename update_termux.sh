@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==========================================================
+# سكربت تحديث وإعادة تشغيل البوت على Termux (بدون pkg/apt)
+# يحافظ على .env وملفات الجلسات وقاعدة البيانات كما هي
+# ==========================================================
+APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$APP_DIR"
+
+echo "==> 1/3 جلب آخر تحديثات البوت من GitHub..."
+git checkout -- setup_termux.sh 2>/dev/null || true
+git pull --ff-only origin main
+
+PYTHON_BIN="python"
+if ! command -v python >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+fi
+
+echo "==> 2/3 التأكد من المكتبات..."
+"$PYTHON_BIN" -m pip install --no-cache-dir -r "$APP_DIR/requirements.txt" -q
+
+# Verify Alert Bot settings exist (optional helper)
+if [[ -f "$APP_DIR/.env" ]]; then
+  CURRENT_BOT="$(grep -E '^ALERT_BOT_TOKEN=' "$APP_DIR/.env" | cut -d= -f2- | tr -d '[:space:]' || true)"
+  if [[ -z "$CURRENT_BOT" ]]; then
+    echo ""
+    echo "💡 نصيحة: بوت التنبيهات والتحكم غير مربوط بعد (لذلك تصلك الرسائل في المحفوظة)."
+    read -r -p "أدخل ALERT_BOT_TOKEN من @BotFather (أو اضغط Enter للتخطي): " NEW_TOKEN
+    NEW_TOKEN="${NEW_TOKEN//[[:space:]]/}"
+    if [[ -n "$NEW_TOKEN" ]]; then
+      sed -i '/^ALERT_BOT_TOKEN=/d; /^ALERT_BOT_CHAT_ID=/d' "$APP_DIR/.env"
+      echo "ALERT_BOT_TOKEN=${NEW_TOKEN}" >> "$APP_DIR/.env"
+      echo "ALERT_BOT_CHAT_ID=" >> "$APP_DIR/.env"
+      echo "افتح بوتك في تليجرام واضغط Start الآن ثم اضغط Enter لاكتشاف رقم حسابك تلقائياً..."
+      read -r _
+      "$PYTHON_BIN" "$APP_DIR/setup_and_test.py" || true
+    fi
+  fi
+fi
+
+chmod +x "$APP_DIR/run_forever.sh" "$APP_DIR/setup_termux.sh" "$APP_DIR/update_termux.sh"
+
+echo "==> 3/3 إعادة تشغيل البوت في الخلفية 24/7..."
+if command -v termux-wake-lock >/dev/null 2>&1; then
+  termux-wake-lock || true
+fi
+tmux kill-session -t monitor 2>/dev/null || true
+tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
+
+echo ""
+echo "🎉 تم التحديث وإعادة التشغيل بنجاح!"
+echo "• لمشاهدة السجل: tmux attach -t monitor"
+echo "• للخروج بدون إيقاف: Ctrl+B ثم D"

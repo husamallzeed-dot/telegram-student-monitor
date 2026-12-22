@@ -129,6 +129,18 @@ sudo systemctl status student-monitor
    - `ALERT_BOT_CHAT_ID`
 4. احذف ملف `session_string.txt` من جهازك بعد اللصق.
 
+### الخيار د: **مجاني 100% مدى الحياة بدون بطاقة بنكية — عبر Termux على أندرويد** 🏆
+1. حمّل تطبيق **Termux** من **F-Droid** (لا تستخدم نسخة متجر Play القديمة).
+2. افتح Termux وشغّل:
+   ```bash
+   pkg update -y && pkg install -y git
+   git clone https://github.com/husamallzeed-dot/telegram-student-monitor.git
+   cd telegram-student-monitor
+   chmod +x setup_termux.sh && ./setup_termux.sh
+   ```
+3. عطّل خيار **تحسين/توفير البطارية** لتطبيق Termux من إعدادات الجوال حتى لا يغلقه النظام في الخلفية.
+4. *(اختياري)* ثبّت تطبيق **Termux:Boot** ليعمل البوت تلقائيًا حتى لو أُعيد تشغيل الجوال.
+
 ---
 
 ## 6) تشغيل الاختبارات

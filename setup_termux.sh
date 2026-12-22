@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==========================================================
+# سكربت تثبيت وتشغيل بوت مراقبة عملاء الطلاب 24/7 على Termux
+# مجاني 100% مدى الحياة بدون بطاقة بنكية
+# ==========================================================
+APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$APP_DIR"
+
+echo "==> 1/5 تحديث حزم Termux وتثبيت المتطلبات..."
+pkg update -y -q
+pkg install -y python git tmux
+
+echo "==> 2/5 تثبيت مكتبات بايثون..."
+pip install --upgrade pip -q
+pip install -r "$APP_DIR/requirements.txt"
+
+chmod +x "$APP_DIR/run_forever.sh"
+
+echo "==> 3/5 تجهيز ملف الإعدادات (.env)..."
+if [[ ! -f "$APP_DIR/.env" ]]; then
+  read -r -p "أدخل API_ID: " IN_API_ID
+  read -r -p "أدخل API_HASH: " IN_API_HASH
+  read -r -p "أدخل ALERT_BOT_TOKEN (اختياري، اتركه فارغًا للرسائل المحفوظة): " IN_BOT_TOKEN
+  read -r -p "أدخل ALERT_BOT_CHAT_ID (اختياري): " IN_CHAT_ID
+
+  cat > "$APP_DIR/.env" <<EOF
+API_ID=${IN_API_ID}
+API_HASH=${IN_API_HASH}
+SESSION_NAME=student_monitor
+ALERT_TARGET=me
+ALERT_BOT_TOKEN=${IN_BOT_TOKEN}
+ALERT_BOT_CHAT_ID=${IN_CHAT_ID}
+MONITOR_MODE=all
+ALLOWED_CHAT_IDS=
+EXCLUDED_CHAT_IDS=
+MONITOR_CHANNELS=false
+MIN_MESSAGE_LENGTH=10
+DEDUP_HOURS=24
+IGNORE_BOTS=true
+IGNORE_SELF=true
+IGNORE_COMPETITOR_ADS=true
+KEYWORDS_FILE=keywords.json
+DB_PATH=monitor.db
+LOG_LEVEL=INFO
+EOF
+  chmod 600 "$APP_DIR/.env"
+  echo "✅ تم حفظ .env بصلاحيات محمية (chmod 600)."
+fi
+
+echo "==> 4/5 التحقق من تسجيل الدخول لحساب تليجرام..."
+if [[ ! -f "$APP_DIR/student_monitor.session" ]]; then
+  echo "سيطلب منك الآن رقم هاتفك وكود التحقق مرة واحدة فقط."
+  echo "بعد ظهور (تم الاتصال بنجاح) اضغط Ctrl+C ليكمل السكربت تشغيله في الخلفية 24/7."
+  python "$APP_DIR/main.py" || true
+fi
+
+if [[ ! -f "$APP_DIR/student_monitor.session" ]]; then
+  echo "⚠️ لم يتم العثور على ملف الجلسة. شغّل (python main.py) لتسجيل الدخول ثم أعد تشغيل ./setup_termux.sh"
+  exit 1
+fi
+chmod 600 "$APP_DIR/student_monitor.session"
+
+echo "==> 5/5 تفعيل التشغيل الدائم في الخلفية (24/7)..."
+if command -v termux-wake-lock >/dev/null 2>&1; then
+  termux-wake-lock || true
+fi
+
+# Configure Termux:Boot auto-start if Termux:Boot app is installed
+mkdir -p "$HOME/.termux/boot"
+cat > "$HOME/.termux/boot/start-student-monitor.sh" <<EOF
+#!/data/data/com.termux/files/usr/bin/sh
+termux-wake-lock
+tmux kill-session -t monitor 2>/dev/null || true
+tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
+EOF
+chmod +x "$HOME/.termux/boot/start-student-monitor.sh"
+
+# Start now in detached tmux session
+tmux kill-session -t monitor 2>/dev/null || true
+tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
+
+echo ""
+echo "🎉 تم تشغيل البوت الآن في الخلفية طوال اليوم (24/7)!"
+echo "• لمشاهدة السجل المباشر:   tmux attach -t monitor"
+echo "• للخروج بدون إيقافه:     Ctrl+B ثم حرف D"
+echo "• لإيقافه يدويًا:         tmux kill-session -t monitor"
+echo "• (مهم) عطّل توفير البطارية لتطبيق Termux من إعدادات الأندرويد ليبقى يعمل دائمًا."

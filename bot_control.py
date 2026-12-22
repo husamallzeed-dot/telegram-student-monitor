@@ -149,7 +149,10 @@ class AlertBotController:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("Bot API %s error: %s", method, exc)
+            err_text = str(exc)
+            if self.token:
+                err_text = err_text.replace(self.token, "***")
+            logger.warning("Bot API %s error: %s", method, err_text)
             return None
 
     async def send(
@@ -272,6 +275,7 @@ class AlertBotController:
 
     async def run(self) -> None:
         logger.info("تم تشغيل لوحة التحكم التفاعلية داخل بوت التنبيهات.")
+        await self._api("deleteWebhook", {"drop_pending_updates": False})
         while not self._stop_event.is_set():
             if self._pending and self._pending.expired():
                 await self._clear_pending(remove_temp_session=True)
@@ -471,6 +475,12 @@ class AlertBotController:
         chat_id = str((msg.get("chat") or {}).get("id", ""))
         from_id = str((cb.get("from") or {}).get("id", ""))
         if chat_id != self.owner_chat_id and from_id != self.owner_chat_id:
+            logger.warning(
+                "تم تجاهل ضغطة زر من chat_id=%s / from_id=%s (المالك المتوقع=%s).",
+                chat_id,
+                from_id,
+                self.owner_chat_id,
+            )
             return
         data = cb.get("data", "")
         msg_id = msg.get("message_id")
@@ -747,7 +757,13 @@ class AlertBotController:
     # --- Message handlers ---
     async def _handle_message(self, msg: dict[str, Any]) -> None:
         chat = msg.get("chat") or {}
-        if str(chat.get("id", "")) != self.owner_chat_id:
+        incoming_chat_id = str(chat.get("id", ""))
+        if incoming_chat_id != self.owner_chat_id:
+            logger.warning(
+                "تم تجاهل رسالة للبوت من chat_id=%s (المالك المتوقع=%s).",
+                incoming_chat_id,
+                self.owner_chat_id,
+            )
             return
         msg_id = msg.get("message_id", 0)
         text = (msg.get("text") or "").strip()

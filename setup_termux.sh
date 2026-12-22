@@ -9,14 +9,18 @@ APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$APP_DIR"
 
 echo "==> 1/5 تحديث حزم Termux وتثبيت المتطلبات..."
-pkg update -y -q
+pkg update -y
 pkg install -y python git tmux
 
-echo "==> 2/5 تثبيت مكتبات بايثون..."
-pip install --upgrade pip -q
-pip install -r "$APP_DIR/requirements.txt"
+PYTHON_BIN="python"
+if ! command -v python >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+fi
 
-chmod +x "$APP_DIR/run_forever.sh"
+echo "==> 2/5 تثبيت مكتبات بايثون..."
+"$PYTHON_BIN" -m pip install --no-cache-dir -r "$APP_DIR/requirements.txt"
+
+chmod +x "$APP_DIR/run_forever.sh" "$APP_DIR/setup_termux.sh"
 
 echo "==> 3/5 تجهيز ملف الإعدادات (.env)..."
 if [[ ! -f "$APP_DIR/.env" ]]; then
@@ -24,6 +28,20 @@ if [[ ! -f "$APP_DIR/.env" ]]; then
   read -r -p "أدخل API_HASH: " IN_API_HASH
   read -r -p "أدخل ALERT_BOT_TOKEN (اختياري، اتركه فارغًا للرسائل المحفوظة): " IN_BOT_TOKEN
   read -r -p "أدخل ALERT_BOT_CHAT_ID (اختياري): " IN_CHAT_ID
+
+  IN_API_ID="${IN_API_ID//[[:space:]]/}"
+  IN_API_HASH="${IN_API_HASH//[[:space:]]/}"
+  IN_BOT_TOKEN="${IN_BOT_TOKEN//[[:space:]]/}"
+  IN_CHAT_ID="${IN_CHAT_ID//[[:space:]]/}"
+
+  if [[ ! "$IN_API_ID" =~ ^[0-9]+$ ]]; then
+    echo "❌ API_ID يجب أن يحتوي على أرقام فقط. أعد تشغيل ./setup_termux.sh"
+    exit 1
+  fi
+  if [[ -z "$IN_API_HASH" ]]; then
+    echo "❌ API_HASH لا يمكن أن يكون فارغًا. أعد تشغيل ./setup_termux.sh"
+    exit 1
+  fi
 
   cat > "$APP_DIR/.env" <<EOF
 API_ID=${IN_API_ID}
@@ -53,11 +71,11 @@ echo "==> 4/5 التحقق من تسجيل الدخول لحساب تليجرا�
 if [[ ! -f "$APP_DIR/student_monitor.session" ]]; then
   echo "سيطلب منك الآن رقم هاتفك وكود التحقق مرة واحدة فقط."
   echo "بعد ظهور (تم الاتصال بنجاح) اضغط Ctrl+C ليكمل السكربت تشغيله في الخلفية 24/7."
-  python "$APP_DIR/main.py" || true
+  "$PYTHON_BIN" "$APP_DIR/main.py" || true
 fi
 
 if [[ ! -f "$APP_DIR/student_monitor.session" ]]; then
-  echo "⚠️ لم يتم العثور على ملف الجلسة. شغّل (python main.py) لتسجيل الدخول ثم أعد تشغيل ./setup_termux.sh"
+  echo "⚠️ لم يتم العثور على ملف الجلسة. شغّل ($PYTHON_BIN main.py) لتسجيل الدخول ثم أعد تشغيل ./setup_termux.sh"
   exit 1
 fi
 chmod 600 "$APP_DIR/student_monitor.session"

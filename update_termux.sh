@@ -22,15 +22,17 @@ echo "==> 2/3 التأكد من المكتبات..."
 
 # Verify Alert Bot settings exist (optional helper)
 if [[ -f "$APP_DIR/.env" ]]; then
-  CURRENT_BOT="$(grep -E '^ALERT_BOT_TOKEN=' "$APP_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
-  CURRENT_CHAT_ID="$(grep -E '^ALERT_BOT_CHAT_ID=' "$APP_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  CURRENT_BOT="$(grep -E '^ALERT_BOT_TOKEN=' "$APP_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d "[:space:]\"'" || true)"
+  CURRENT_CHAT_ID="$(grep -E '^ALERT_BOT_CHAT_ID=' "$APP_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d "[:space:]\"'" || true)"
   if [[ -z "$CURRENT_BOT" ]]; then
     echo ""
     echo "💡 نصيحة: بوت التنبيهات والتحكم بالأزرار غير مربوط بعد (لذلك تصلك الرسائل في المحفوظة)."
     read -r -p "أدخل ALERT_BOT_TOKEN من @BotFather (أو اضغط Enter للتخطي): " NEW_TOKEN
-    NEW_TOKEN="${NEW_TOKEN//[[:space:]]/}"
+    NEW_TOKEN="$(echo "$NEW_TOKEN" | tr -d "[:space:]\"'")"
     if [[ -n "$NEW_TOKEN" ]]; then
       sed -i '/^ALERT_BOT_TOKEN=/d; /^ALERT_BOT_CHAT_ID=/d' "$APP_DIR/.env"
+      # Ensure trailing newline before appending so variables never glue to the previous line
+      [[ -s "$APP_DIR/.env" && "$(tail -c1 "$APP_DIR/.env" | wc -l)" -eq 0 ]] && echo "" >> "$APP_DIR/.env"
       echo "ALERT_BOT_TOKEN=${NEW_TOKEN}" >> "$APP_DIR/.env"
       echo "ALERT_BOT_CHAT_ID=" >> "$APP_DIR/.env"
       echo "افتح بوتك في تليجرام واضغط Start الآن ثم اضغط Enter لاكتشاف رقم حسابك تلقائياً..."
@@ -43,7 +45,8 @@ if [[ -f "$APP_DIR/.env" ]]; then
     echo "   سيتم محاولة اكتشاف معرف حسابك تلقائياً (وسيستخدم البوت معرف حسابك المسجّل تلقائياً عند التشغيل)."
     "$PYTHON_BIN" "$APP_DIR/setup_and_test.py" || true
   else
-    echo "✅ بوت التنبيهات والتحكم بالأزرار مفعّل في ملف .env (CHAT_ID=${CURRENT_CHAT_ID})."
+    echo "🔎 جاري فحص ربط بوت التنبيهات والتحكم..."
+    "$PYTHON_BIN" "$APP_DIR/setup_and_test.py" || true
   fi
 fi
 
@@ -54,6 +57,9 @@ if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true
 fi
 tmux kill-session -t monitor 2>/dev/null || true
+# Stop any stray main.py outside tmux to prevent Bot API 409 Conflict
+pkill -f "$APP_DIR/main.py" 2>/dev/null || pkill -f "python.*main\.py" 2>/dev/null || true
+sleep 1
 tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
 sleep 1
 

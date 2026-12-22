@@ -47,6 +47,7 @@ def _write_env(values: dict[str, str]) -> None:
 
 
 async def verify_and_send_test(bot_token: str, chat_id: str) -> tuple[bool, str, str]:
+    bot_token = bot_token.strip().strip('"').strip("'")
     base = f"https://api.telegram.org/bot{bot_token}"
     async with httpx.AsyncClient(timeout=15.0) as client:
         me_resp = await client.get(f"{base}/getMe")
@@ -54,7 +55,10 @@ async def verify_and_send_test(bot_token: str, chat_id: str) -> tuple[bool, str,
             return False, "", f"فشل التحقق من توكن البوت (HTTP {me_resp.status_code})"
         bot_username = me_resp.json()["result"].get("username", "unknown")
 
-        detected_chat_id = chat_id.strip()
+        # Ensure long polling works even if a webhook was previously attached
+        await client.post(f"{base}/deleteWebhook", json={"drop_pending_updates": False})
+
+        detected_chat_id = chat_id.strip().strip('"').strip("'")
         if not detected_chat_id:
             upd_resp = await client.get(f"{base}/getUpdates")
             if upd_resp.status_code == 200 and upd_resp.json().get("ok"):
@@ -84,6 +88,15 @@ async def verify_and_send_test(bot_token: str, chat_id: str) -> tuple[bool, str,
                 "chat_id": detected_chat_id,
                 "text": test_msg,
                 "parse_mode": "HTML",
+                "reply_markup": {
+                    "inline_keyboard": [
+                        [
+                            {"text": "📊 الحالة والنشاط", "callback_data": "status"},
+                            {"text": "📈 ملخص اليوم", "callback_data": "summary"},
+                        ],
+                        [{"text": "🤖 فتح القائمة الرئيسية", "callback_data": "menu"}],
+                    ]
+                },
             },
         )
         if send_resp.status_code == 200 and send_resp.json().get("ok"):
@@ -97,8 +110,12 @@ async def main() -> None:
         **existing,
         "API_ID": os.getenv("API_ID", "").strip() or existing.get("API_ID", ""),
         "API_HASH": os.getenv("API_HASH", "").strip() or existing.get("API_HASH", ""),
-        "ALERT_BOT_TOKEN": os.getenv("ALERT_BOT_TOKEN", "").strip() or existing.get("ALERT_BOT_TOKEN", ""),
-        "ALERT_BOT_CHAT_ID": os.getenv("ALERT_BOT_CHAT_ID", "").strip() or existing.get("ALERT_BOT_CHAT_ID", ""),
+        "ALERT_BOT_TOKEN": (
+            os.getenv("ALERT_BOT_TOKEN", "").strip() or existing.get("ALERT_BOT_TOKEN", "")
+        ).strip().strip('"').strip("'"),
+        "ALERT_BOT_CHAT_ID": (
+            os.getenv("ALERT_BOT_CHAT_ID", "").strip() or existing.get("ALERT_BOT_CHAT_ID", "")
+        ).strip().strip('"').strip("'"),
     }
 
     missing = [k for k in ("API_ID", "API_HASH") if not values[k]]

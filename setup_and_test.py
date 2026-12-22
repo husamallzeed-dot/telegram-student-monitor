@@ -24,6 +24,7 @@ def _write_env(values: dict[str, str]) -> None:
         f"API_ID={values['API_ID']}",
         f"API_HASH={values['API_HASH']}",
         f"SESSION_NAME={values.get('SESSION_NAME', 'student_monitor')}",
+        f"SESSION_STRING={values.get('SESSION_STRING', '')}",
         f"ALERT_TARGET={values.get('ALERT_TARGET', 'me')}",
         f"ALERT_BOT_TOKEN={values.get('ALERT_BOT_TOKEN', '')}",
         f"ALERT_BOT_CHAT_ID={values.get('ALERT_BOT_CHAT_ID', '')}",

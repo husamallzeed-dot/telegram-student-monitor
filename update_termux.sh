@@ -22,10 +22,11 @@ echo "==> 2/3 التأكد من المكتبات..."
 
 # Verify Alert Bot settings exist (optional helper)
 if [[ -f "$APP_DIR/.env" ]]; then
-  CURRENT_BOT="$(grep -E '^ALERT_BOT_TOKEN=' "$APP_DIR/.env" | cut -d= -f2- | tr -d '[:space:]' || true)"
+  CURRENT_BOT="$(grep -E '^ALERT_BOT_TOKEN=' "$APP_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  CURRENT_CHAT_ID="$(grep -E '^ALERT_BOT_CHAT_ID=' "$APP_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
   if [[ -z "$CURRENT_BOT" ]]; then
     echo ""
-    echo "💡 نصيحة: بوت التنبيهات والتحكم غير مربوط بعد (لذلك تصلك الرسائل في المحفوظة)."
+    echo "💡 نصيحة: بوت التنبيهات والتحكم بالأزرار غير مربوط بعد (لذلك تصلك الرسائل في المحفوظة)."
     read -r -p "أدخل ALERT_BOT_TOKEN من @BotFather (أو اضغط Enter للتخطي): " NEW_TOKEN
     NEW_TOKEN="${NEW_TOKEN//[[:space:]]/}"
     if [[ -n "$NEW_TOKEN" ]]; then
@@ -36,6 +37,13 @@ if [[ -f "$APP_DIR/.env" ]]; then
       read -r _
       "$PYTHON_BIN" "$APP_DIR/setup_and_test.py" || true
     fi
+  elif [[ -z "$CURRENT_CHAT_ID" ]]; then
+    echo ""
+    echo "ℹ️ تم العثور على ALERT_BOT_TOKEN بدون ALERT_BOT_CHAT_ID."
+    echo "   سيتم محاولة اكتشاف معرف حسابك تلقائياً (وسيستخدم البوت معرف حسابك المسجّل تلقائياً عند التشغيل)."
+    "$PYTHON_BIN" "$APP_DIR/setup_and_test.py" || true
+  else
+    echo "✅ بوت التنبيهات والتحكم بالأزرار مفعّل في ملف .env (CHAT_ID=${CURRENT_CHAT_ID})."
   fi
 fi
 
@@ -47,8 +55,14 @@ if command -v termux-wake-lock >/dev/null 2>&1; then
 fi
 tmux kill-session -t monitor 2>/dev/null || true
 tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
+sleep 1
 
 echo ""
-echo "🎉 تم التحديث وإعادة التشغيل بنجاح!"
+if tmux has-session -t monitor 2>/dev/null; then
+  echo "🎉 تم التحديث وإعادة التشغيل بنجاح (يعمل الآن 24/7 في الخلفية)!"
+else
+  echo "⚠️ لم يتم التأكد من عمل جلسة tmux. شغّل يدوياً: ./run_forever.sh"
+fi
 echo "• لمشاهدة السجل: tmux attach -t monitor"
 echo "• للخروج بدون إيقاف: Ctrl+B ثم D"
+echo "• بعد التشغيل، افتح بوت التنبيهات واضغط /menu لعرض أزرار التحكم."

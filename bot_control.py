@@ -122,6 +122,9 @@ class AlertBotController:
         self._stop_event = asyncio.Event()
         self._pending: PendingFlow | None = None
 
+    def set_owner_chat_id(self, chat_id: str | int) -> None:
+        self.owner_chat_id = str(chat_id).strip()
+
     async def _get_http(self) -> httpx.AsyncClient:
         if self._http is None:
             self._http = httpx.AsyncClient(
@@ -234,7 +237,27 @@ class AlertBotController:
                             except OSError:
                                 pass
 
-    async def send_startup_banner(self) -> None:
+    async def register_commands(self) -> None:
+        commands = [
+            {"command": "menu", "description": "فتح لوحة التحكم بالأزرار"},
+            {"command": "status", "description": "عرض حالة المراقبة والنشاط"},
+            {"command": "summary", "description": "ملخص عملاء آخر 24 ساعة"},
+            {"command": "keywords", "description": "عرض الكلمات المفتاحية الحالية"},
+            {"command": "groups", "description": "عرض المجموعات المراقبة"},
+            {"command": "accounts", "description": "إدارة الحسابات / إضافة رقم ثاني"},
+            {"command": "pause", "description": "إيقاف المراقبة مؤقتاً"},
+            {"command": "resume", "description": "استئناف المراقبة"},
+        ]
+        await self._api("setMyCommands", {"commands": commands})
+
+    async def get_bot_username(self) -> str:
+        me = await self._api("getMe")
+        if me and isinstance(me.get("result"), dict):
+            return str(me["result"].get("username") or "").strip()
+        return ""
+
+    async def send_startup_banner(self) -> tuple[bool, str]:
+        await self.register_commands()
         acc_count = len(self.app.accounts)
         msg = (
             "✅ <b>بوت مراقبة عملاء الطلاب يعمل الآن!</b>\n\n"
@@ -242,7 +265,10 @@ class AlertBotController:
             "⚡ <b>الوضع السريع:</b> مفعّل (فلترة قبل جلب البيانات)\n"
             "يمكنك التحكم في كل شيء مباشرة من الأزرار بالأسفل:"
         )
-        await self.send(msg, reply_markup=main_menu_markup(self.app.storage.is_paused()))
+        sent = await self.send(msg, reply_markup=main_menu_markup(self.app.storage.is_paused()))
+        if sent is not None:
+            return True, ""
+        return False, await self.get_bot_username()
 
     async def run(self) -> None:
         logger.info("تم تشغيل لوحة التحكم التفاعلية داخل بوت التنبيهات.")
@@ -481,7 +507,11 @@ class AlertBotController:
 
         if data.startswith("mute:"):
             target_chat_id = int(data.split(":", 1)[1])
-            self.app.storage.add_excluded_chat(target_chat_id, title=f"مجموعة {target_chat_id}")
+            real_title = self.app.storage.get_latest_chat_title(target_chat_id)
+            self.app.storage.add_excluded_chat(
+                target_chat_id,
+                title=real_title or f"مجموعة {target_chat_id}",
+            )
             await self.answer_cb(cb_id, "🔇 تم تجاهل هذه المجموعة ولن تصلك تنبيهاتها.", show_alert=True)
             return
 
@@ -527,7 +557,10 @@ class AlertBotController:
             cat_rows: list[list[dict[str, str]]] = []
             row: list[dict[str, str]] = []
             for c in cats[:12]:
-                row.append({"text": c, "callback_data": f"kwcat:{c}"})
+                cb_data = f"kwcat:{c}"
+                if len(cb_data.encode("utf-8")) > 64:
+                    continue
+                row.append({"text": c, "callback_data": cb_data})
                 if len(row) == 2:
                     cat_rows.append(row)
                     row = []

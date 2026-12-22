@@ -109,7 +109,15 @@ class AlertNotifier:
     def __init__(self, client: TelegramClient, settings: Settings) -> None:
         self.client = client
         self.settings = settings
+        self.alert_bot_chat_id = settings.alert_bot_chat_id.strip()
         self._http: httpx.AsyncClient | None = None
+
+    @property
+    def use_alert_bot(self) -> bool:
+        return bool(self.settings.alert_bot_token and self.alert_bot_chat_id)
+
+    def set_alert_bot_chat_id(self, chat_id: str | int) -> None:
+        self.alert_bot_chat_id = str(chat_id).strip()
 
     async def _get_http(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -125,7 +133,7 @@ class AlertNotifier:
         *,
         reply_markup: dict[str, Any] | None = None,
     ) -> bool:
-        if self.settings.use_alert_bot:
+        if self.use_alert_bot:
             sent = await self._send_via_bot(html_text, reply_markup=reply_markup)
             if sent:
                 return True
@@ -145,7 +153,7 @@ class AlertNotifier:
         *,
         reply_markup: dict[str, Any] | None = None,
     ) -> bool:
-        if not self.settings.use_alert_bot:
+        if not self.use_alert_bot:
             return False
         return await self._send_via_bot(html_text, reply_markup=reply_markup)
 
@@ -157,7 +165,7 @@ class AlertNotifier:
     ) -> bool:
         url = f"https://api.telegram.org/bot{self.settings.alert_bot_token}/sendMessage"
         payload: dict[str, Any] = {
-            "chat_id": self.settings.alert_bot_chat_id,
+            "chat_id": self.alert_bot_chat_id,
             "text": html_text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,

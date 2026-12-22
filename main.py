@@ -7,6 +7,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from telethon import TelegramClient, events, utils
+from telethon.sessions import StringSession
 from telethon.tl.types import Channel, User
 
 from config import Settings, load_settings
@@ -93,8 +94,13 @@ class StudentMonitorApp:
             ignore_competitor_ads=settings.ignore_competitor_ads,
         )
         self.storage = AlertStorage(settings.db_path)
+        session = (
+            StringSession(settings.session_string)
+            if settings.session_string
+            else settings.session_name
+        )
         self.client = TelegramClient(
-            settings.session_name,
+            session,
             settings.api_id,
             settings.api_hash,
             connection_retries=-1,

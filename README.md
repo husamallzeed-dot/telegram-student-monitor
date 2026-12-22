@@ -114,6 +114,21 @@ sudo systemctl enable --now student-monitor
 sudo systemctl status student-monitor
 ```
 
+### الخيار ج: عبر **Railway / Render** بدون سيرفر VPS (باستخدام `SESSION_STRING`)
+1. بعد تسجيل الدخول أول مرة، نفّذ:
+   ```bash
+   python export_session_string.py
+   ```
+   سيُحفظ رمز الجلسة في ملف محمي `session_string.txt` (لا تشاركه مع أي شخص!).
+2. اربط مستودع GitHub الخاص بك مع **Railway** (يقرأ `Dockerfile` و`railway.json` تلقائيًا).
+3. أضف متغيرات البيئة التالية داخل إعدادات المشروع في Railway:
+   - `API_ID`
+   - `API_HASH`
+   - `SESSION_STRING` (محتوى ملف `session_string.txt`)
+   - `ALERT_BOT_TOKEN`
+   - `ALERT_BOT_CHAT_ID`
+4. احذف ملف `session_string.txt` من جهازك بعد اللصق.
+
 ---
 
 ## 6) تشغيل الاختبارات

@@ -139,9 +139,17 @@ class TestStorageAndSettings(unittest.TestCase):
         self.assertFalse(s_all.should_monitor_chat(-1009))
         self.assertFalse(s_all.should_monitor_chat(-1002, is_channel=True))
 
-        s_wl = Settings(api_id=1, api_hash="abc", monitor_mode="whitelist", allowed_chat_ids={-1005})
+        s_wl = Settings(
+            api_id=1,
+            api_hash="abc",
+            monitor_mode="whitelist",
+            allowed_chat_ids={-1005},
+            session_string="1BVtsOHw...",
+        )
         self.assertTrue(s_wl.should_monitor_chat(-1005))
         self.assertFalse(s_wl.should_monitor_chat(-1001))
+        self.assertEqual(s_all.session_string, "")
+        self.assertEqual(s_wl.session_string, "1BVtsOHw...")
 
 
 if __name__ == "__main__":

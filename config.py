@@ -42,6 +42,7 @@ class Settings:
     api_id: int
     api_hash: str
     session_name: str = "student_monitor"
+    session_string: str = ""
     alert_target: str | int = "me"
     alert_bot_token: str = ""
     alert_bot_chat_id: str = ""
@@ -95,6 +96,7 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
         api_id=int(api_id_raw),
         api_hash=api_hash,
         session_name=os.getenv("SESSION_NAME", "student_monitor").strip() or "student_monitor",
+        session_string=os.getenv("SESSION_STRING", "").strip(),
         alert_target=_parse_target(os.getenv("ALERT_TARGET", "me")),
         alert_bot_token=os.getenv("ALERT_BOT_TOKEN", "").strip(),
         alert_bot_chat_id=os.getenv("ALERT_BOT_CHAT_ID", "").strip(),

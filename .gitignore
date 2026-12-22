@@ -1,6 +1,7 @@
 # Secrets & Telegram session files (NEVER commit these!)
 .env
 .login_state.json
+session_string.txt
 *.session
 *.session-journal
 *.db

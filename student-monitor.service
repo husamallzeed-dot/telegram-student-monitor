@@ -1,0 +1,15 @@
+[Unit]
+Description=Telegram Student Client Monitor Userbot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_LINUX_USER
+WorkingDirectory=/path/to/telegram-student-monitor
+ExecStart=/path/to/telegram-student-monitor/.venv/bin/python main.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+# Secrets & Telegram session files (NEVER commit these!)
+.env
+.login_state.json
+*.session
+*.session-journal
+*.db
+*.db-journal
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Logs
+logs/
+*.log

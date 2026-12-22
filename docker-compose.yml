@@ -1,0 +1,15 @@
+services:
+  student-monitor:
+    build: .
+    container_name: telegram-student-monitor
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./keywords.json:/app/keywords.json
+      - ./logs:/app/logs
+    environment:
+      - SESSION_NAME=/app/data/student_monitor
+      - DB_PATH=/app/data/monitor.db
+      - KEYWORDS_FILE=/app/keywords.json

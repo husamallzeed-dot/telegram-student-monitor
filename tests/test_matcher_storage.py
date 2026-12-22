@@ -151,6 +151,48 @@ class TestStorageAndSettings(unittest.TestCase):
         self.assertEqual(s_all.session_string, "")
         self.assertEqual(s_wl.session_string, "1BVtsOHw...")
 
+    def test_advanced_storage_features(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        aid = self.storage.record_alert(
+            chat_id=-1001,
+            chat_title="طلاب الهندسة",
+            sender_id=42,
+            sender_name="أحمد",
+            sender_username="ahmed",
+            message_id=11,
+            message_link="https://t.me/test/11",
+            categories=["واجبات"],
+            keywords=["واجب"],
+            confidence="عالية 🔥",
+            message_text="احتاج احد يحل واجب الرياضيات",
+        )
+        self.storage.mark_alert_handled(aid, True)
+        self.assertEqual(self.storage.get_stats()["handled_today"], 1)
+        self.assertEqual(self.storage.get_daily_summary(24)["handled"], 1)
+
+        self.storage.add_excluded_chat(-1007, "مجموعة مزعجة")
+        self.assertIn(-1007, self.storage.get_excluded_chat_ids())
+        self.assertTrue(self.storage.remove_excluded_chat(-1007))
+        self.assertNotIn(-1007, self.storage.get_excluded_chat_ids())
+
+        self.storage.set_pause_until(datetime.now(timezone.utc) + timedelta(hours=1))
+        self.assertTrue(self.storage.is_paused())
+        self.storage.set_pause_until(datetime.now(timezone.utc) - timedelta(seconds=5))
+        self.assertFalse(self.storage.is_paused())
+
+        acc_id = self.storage.add_account(
+            label="حساب 2",
+            phone="+967700000000",
+            session_path="accounts/acc_1",
+            user_id=99,
+            username="u2",
+            display_name="ثاني",
+        )
+        self.assertEqual(len(self.storage.list_accounts()), 1)
+        self.assertIsNotNone(self.storage.remove_account(acc_id))
+        self.assertEqual(len(self.storage.list_accounts()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

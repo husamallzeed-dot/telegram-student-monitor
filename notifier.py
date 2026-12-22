@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import logging
 from datetime import datetime, timezone
+from typing import Any
 
 import httpx
 from telethon import TelegramClient
@@ -22,6 +23,7 @@ def format_alert_html(
     message_text: str,
     message_link: str | None,
     result: MatchResult,
+    account_label: str = "",
     timestamp: datetime | None = None,
 ) -> str:
     ts = (timestamp or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M UTC")
@@ -50,11 +52,17 @@ def format_alert_html(
         f"🔑 <b>الكلمات المطابقة:</b> {keywords_str}",
         f"👥 <b>المجموعة:</b> {safe_chat}",
         f"👤 <b>المرسل:</b> {sender_display}",
-        f"🕒 <b>الوقت:</b> {ts}",
-        "",
-        "💬 <b>نص الرسالة:</b>",
-        f"<blockquote>{safe_text}</blockquote>",
     ]
+    if account_label:
+        lines.append(f"📲 <b>الحساب المراقب:</b> {html.escape(account_label)}")
+    lines.extend(
+        [
+            f"🕒 <b>الوقت:</b> {ts}",
+            "",
+            "💬 <b>نص الرسالة:</b>",
+            f"<blockquote>{safe_text}</blockquote>",
+        ]
+    )
 
     if message_link:
         lines.append("")
@@ -68,6 +76,35 @@ def format_alert_html(
     return "\n".join(lines)
 
 
+def build_alert_markup(
+    *,
+    alert_id: int,
+    chat_id: int,
+    message_link: str | None,
+    sender_username: str | None,
+    handled: bool = False,
+) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    links_row: list[dict[str, str]] = []
+    if message_link:
+        links_row.append({"text": "🔗 فتح الرسالة", "url": message_link})
+    if sender_username:
+        links_row.append({"text": "✉️ مراسلة العميل", "url": f"https://t.me/{sender_username}"})
+    if links_row:
+        rows.append(links_row)
+
+    done_label = "✅ تم التواصل ✓" if handled else "✅ تم التواصل"
+    done_data = f"undone:{alert_id}:{chat_id}" if handled else f"done:{alert_id}:{chat_id}"
+    rows.append(
+        [
+            {"text": done_label, "callback_data": done_data},
+            {"text": "🔇 تجاهل المجموعة", "callback_data": f"mute:{chat_id}"},
+        ]
+    )
+    rows.append([{"text": "📋 رد سريع جاهز", "callback_data": f"tpl:{alert_id}"}])
+    return {"inline_keyboard": rows}
+
+
 class AlertNotifier:
     def __init__(self, client: TelegramClient, settings: Settings) -> None:
         self.client = client
@@ -76,14 +113,22 @@ class AlertNotifier:
 
     async def _get_http(self) -> httpx.AsyncClient:
         if self._http is None:
-            self._http = httpx.AsyncClient(timeout=15.0)
+            self._http = httpx.AsyncClient(
+                timeout=httpx.Timeout(10.0, connect=5.0),
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
         return self._http
 
-    async def send_alert(self, html_text: str) -> None:
+    async def send_alert(
+        self,
+        html_text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
         if self.settings.use_alert_bot:
-            sent = await self._send_via_bot(html_text)
+            sent = await self._send_via_bot(html_text, reply_markup=reply_markup)
             if sent:
-                return
+                return True
             logger.warning("تعذر الإرسال عبر بوت التنبيهات، سيتم الإرسال إلى ALERT_TARGET كبديل.")
 
         await self.client.send_message(
@@ -92,15 +137,33 @@ class AlertNotifier:
             parse_mode="html",
             link_preview=False,
         )
+        return False
 
-    async def _send_via_bot(self, html_text: str) -> bool:
+    async def send_bot_message(
+        self,
+        html_text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
+        if not self.settings.use_alert_bot:
+            return False
+        return await self._send_via_bot(html_text, reply_markup=reply_markup)
+
+    async def _send_via_bot(
+        self,
+        html_text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
         url = f"https://api.telegram.org/bot{self.settings.alert_bot_token}/sendMessage"
-        payload = {
+        payload: dict[str, Any] = {
             "chat_id": self.settings.alert_bot_chat_id,
             "text": html_text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         try:
             http = await self._get_http()
             resp = await http.post(url, json=payload)

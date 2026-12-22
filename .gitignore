@@ -6,6 +6,7 @@ session_string.txt
 *.session-journal
 *.db
 *.db-journal
+accounts/
 
 # Python
 __pycache__/

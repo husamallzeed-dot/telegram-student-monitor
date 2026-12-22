@@ -305,6 +305,13 @@ class AlertStorage:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_latest_chat_title(self, chat_id: int) -> str:
+        row = self._conn.execute(
+            "SELECT chat_title FROM alerts WHERE chat_id = ? AND chat_title IS NOT NULL AND chat_title != '' ORDER BY id DESC LIMIT 1",
+            (int(chat_id),),
+        ).fetchone()
+        return str(row["chat_title"]) if row else ""
+
     # --- Multi-account storage ---
     def add_account(
         self,

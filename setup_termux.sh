@@ -27,7 +27,7 @@ if [[ ! -f "$APP_DIR/.env" ]]; then
   read -r -p "أدخل API_ID: " IN_API_ID
   read -r -p "أدخل API_HASH: " IN_API_HASH
   read -r -p "أدخل ALERT_BOT_TOKEN (اختياري، اتركه فارغًا للرسائل المحفوظة): " IN_BOT_TOKEN
-  read -r -p "أدخل ALERT_BOT_CHAT_ID (اختياري): " IN_CHAT_ID
+  read -r -p "أدخل ALERT_BOT_CHAT_ID (اختياري — يُكتشف تلقائيًا من حسابك إذا تركته فارغًا): " IN_CHAT_ID
 
   IN_API_ID="${IN_API_ID//[[:space:]]/}"
   IN_API_HASH="${IN_API_HASH//[[:space:]]/}"

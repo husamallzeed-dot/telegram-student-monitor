@@ -129,7 +129,7 @@ class StudentMonitorApp:
         )
         self.notifier = AlertNotifier(self.client, settings)
         self.bot_controller: AlertBotController | None = (
-            AlertBotController(self) if settings.use_alert_bot else None
+            AlertBotController(self) if settings.has_alert_bot_token else None
         )
         self.accounts: dict[str, ManagedAccount] = {}
         self.me_id: int | None = None
@@ -280,7 +280,7 @@ class StudentMonitorApp:
                 stats = self.storage.get_stats()
                 state_str = "⏸ متوقف مؤقتًا" if self.storage.is_paused() else "🟢 يعمل ويراقب"
                 mode_str = "مجموعات محددة فقط" if self.settings.monitor_mode == "whitelist" else "كل المجموعات"
-                delivery_str = "بوت التنبيهات (Bot API)" if self.settings.use_alert_bot else f"تلجرام ({self.settings.alert_target})"
+                delivery_str = "بوت التنبيهات (Bot API)" if self.notifier.use_alert_bot else f"تلجرام ({self.settings.alert_target})"
                 msg = (
                     f"📊 <b>حالة البوت:</b> {state_str}\n"
                     f"📲 <b>الحسابات النشطة:</b> {len(self.accounts)}\n"
@@ -534,7 +534,40 @@ class StudentMonitorApp:
 
         bg_tasks: list[asyncio.Task[None]] = [asyncio.create_task(self._activity_watchdog())]
         if self.bot_controller is not None:
-            await self.bot_controller.send_startup_banner()
+            effective_chat_id = self.settings.alert_bot_chat_id.strip() or str(me.id)
+            if not self.settings.alert_bot_chat_id.strip():
+                logger.info(
+                    "ALERT_BOT_CHAT_ID غير مضبوط — تم استخدام معرف حسابك تلقائياً: %s",
+                    effective_chat_id,
+                )
+            self.notifier.set_alert_bot_chat_id(effective_chat_id)
+            self.bot_controller.set_owner_chat_id(effective_chat_id)
+
+            banner_ok, bot_username = await self.bot_controller.send_startup_banner()
+            if not banner_ok:
+                bot_hint = f"@{bot_username}" if bot_username else "بوت التنبيهات"
+                logger.warning(
+                    "تعذر إرسال لوحة التحكم عبر %s — افتح البوت واضغط Start مرة واحدة لتفعيل الأزرار ونقل التنبيهات من الرسائل المحفوظة.",
+                    bot_hint,
+                )
+                try:
+                    link_line = (
+                        f'👉 <a href="https://t.me/{html.escape(bot_username)}">افتح {html.escape(bot_hint)} واضغط Start</a>'
+                        if bot_username
+                        else "👉 افتح بوت التنبيهات الخاص بك واضغط <b>Start</b>"
+                    )
+                    await self.client.send_message(
+                        "me",
+                        "⚠️ <b>تذكير لتفعيل الأزرار والتحكم من البوت:</b>\n\n"
+                        "البوت يعمل الآن ويراقب المجموعات، لكن لم نستطع إرسال رسالة البداية إلى بوت التنبيهات.\n"
+                        f"{link_line}\n\n"
+                        "بمجرد الضغط على <b>Start</b> ستظهر لك لوحة التحكم بالأزرار وتتحول جميع التنبيهات إلى البوت تلقائياً.",
+                        parse_mode="html",
+                        link_preview=False,
+                    )
+                except Exception as exc:
+                    logger.warning("تعذر إرسال تذكير Start للرسائل المحفوظة: %s", exc)
+
             bg_tasks.append(asyncio.create_task(self.bot_controller.run()))
         else:
             logger.info(

@@ -193,6 +193,24 @@ class TestStorageAndSettings(unittest.TestCase):
         self.assertIsNotNone(self.storage.remove_account(acc_id))
         self.assertEqual(len(self.storage.list_accounts()), 0)
 
+        self.assertEqual(self.storage.get_latest_chat_title(-1001), "طلاب الهندسة")
+        self.assertEqual(self.storage.get_latest_chat_title(-9999), "")
+
+    def test_alert_bot_token_flags(self) -> None:
+        s_none = Settings(api_id=1, api_hash="abc")
+        self.assertFalse(s_none.has_alert_bot_token)
+        self.assertFalse(s_none.use_alert_bot)
+
+        s_token_only = Settings(api_id=1, api_hash="abc", alert_bot_token="123:tok")
+        self.assertTrue(s_token_only.has_alert_bot_token)
+        self.assertFalse(s_token_only.use_alert_bot)
+
+        s_both = Settings(
+            api_id=1, api_hash="abc", alert_bot_token="123:tok", alert_bot_chat_id="42"
+        )
+        self.assertTrue(s_both.has_alert_bot_token)
+        self.assertTrue(s_both.use_alert_bot)
+
 
 if __name__ == "__main__":
     unittest.main()

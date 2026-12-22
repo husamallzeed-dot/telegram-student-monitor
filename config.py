@@ -60,6 +60,10 @@ class Settings:
     log_level: str = "INFO"
 
     @property
+    def has_alert_bot_token(self) -> bool:
+        return bool(self.alert_bot_token)
+
+    @property
     def use_alert_bot(self) -> bool:
         return bool(self.alert_bot_token and self.alert_bot_chat_id)
 

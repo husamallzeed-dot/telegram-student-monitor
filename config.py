@@ -46,6 +46,7 @@ class Settings:
     alert_target: str | int = "me"
     alert_bot_token: str = ""
     alert_bot_chat_id: str = ""
+    allow_saved_messages_fallback: bool = False
     monitor_mode: str = "all"  # "all" or "whitelist"
     allowed_chat_ids: set[int] = field(default_factory=set)
     excluded_chat_ids: set[int] = field(default_factory=set)
@@ -118,6 +119,7 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
         alert_target=_parse_target(os.getenv("ALERT_TARGET", "me")),
         alert_bot_token=os.getenv("ALERT_BOT_TOKEN", "").strip(),
         alert_bot_chat_id=os.getenv("ALERT_BOT_CHAT_ID", "").strip(),
+        allow_saved_messages_fallback=_parse_bool(os.getenv("ALLOW_SAVED_MESSAGES_FALLBACK"), False),
         monitor_mode=monitor_mode,
         allowed_chat_ids=_parse_chat_ids(os.getenv("ALLOWED_CHAT_IDS")),
         excluded_chat_ids=_parse_chat_ids(os.getenv("EXCLUDED_CHAT_IDS")),

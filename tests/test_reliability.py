@@ -140,14 +140,16 @@ class TestMultiAccountReliability(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_alert_falls_back_to_source_account_when_primary_down(self) -> None:
-        settings = Settings(api_id=1, api_hash="test-only")
+        settings = Settings(api_id=1, api_hash="test-only", allow_saved_messages_fallback=True)
         primary = FakeClient(False)
         source = FakeClient(True)
         notifier = AlertNotifier(primary, settings)  # type: ignore[arg-type]
         asyncio.run(
             notifier.send_alert("تنبيه", fallback_client=source)  # type: ignore[arg-type]
         )
-        self.assertEqual(source.sent, [("me", "تنبيه")])
+        self.assertEqual(len(source.sent), 1)
+        self.assertEqual(source.sent[0][0], "me")
+        self.assertIn("بوت التنبيهات متعطل", source.sent[0][1])
 
 
 class TestBotPollingRecovery(unittest.TestCase):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from datetime import datetime
@@ -137,13 +138,23 @@ class AlertNotifier:
         fallback_client: TelegramClient | None = None,
     ) -> bool:
         if self.use_alert_bot:
-            sent = await self._send_via_bot(html_text, reply_markup=reply_markup)
-            if sent:
-                return True
-            logger.warning("تعذر الإرسال عبر بوت التنبيهات، سيتم الإرسال إلى ALERT_TARGET كبديل.")
+            # Alerts belong in the alert bot. Retry the bot itself; never
+            # silently divert to Saved Messages ("me") on a transient failure.
+            for attempt in range(3):
+                if await self._send_via_bot(html_text, reply_markup=reply_markup):
+                    return True
+                if attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+            logger.error("تعذر الإرسال عبر بوت التنبيهات بعد 3 محاولات؛ لن يُرسل للرسائل المحفوظة.")
+            if not self.settings.allow_saved_messages_fallback:
+                return False
+        elif not self.settings.allow_saved_messages_fallback:
+            logger.error("بوت التنبيهات غير مهيأ؛ لن يُرسل التنبيه للرسائل المحفوظة.")
+            return False
 
-        # Primary first; if it is down, the account that caught the lead can
-        # still deliver the alert instead of losing it.
+        # Explicit opt-in last resort only (ALLOW_SAVED_MESSAGES_FALLBACK=true).
+        logger.warning("إرسال بديل صريح إلى ALERT_TARGET لأن بوت التنبيهات متعذر.")
+        html_text = "⚠️ <b>وصلت هنا لأن بوت التنبيهات متعطل</b>\n" + html_text
         candidates: list[TelegramClient] = []
         for candidate in (self.client, fallback_client):
             if candidate is not None and candidate not in candidates:

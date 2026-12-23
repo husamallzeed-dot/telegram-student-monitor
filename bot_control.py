@@ -1544,10 +1544,15 @@ class AlertBotController:
             text, markup = self._build_kw_hub()
             await self._nav(msg_id, text, markup)
         elif data == "test_alert":
-            await self.answer_cb(cb_id, "تم الإرسال ")
-            await self.send(
-                "<b>تنبيه تجريبي بصوت!</b>\nإذا وصلك هذا الإشعار بصوت، فالبوت يعمل بشكل ممتاز.",
+            ok = await self.app.notifier.send_bot_message(
+                "<b>✅ اختبار وصول ناجح</b>\nوصلتك هذه الرسالة هنا في بوت التنبيهات، لا في الرسائل المحفوظة.",
                 reply_markup=back_menu_markup("settings", "‹ التحكم"),
+                chat_id=self.owner_chat_id,
+            )
+            await self.answer_cb(
+                cb_id,
+                "وصل الاختبار للبوت ✅" if ok else "فشل الإرسال للبوت",
+                show_alert=not ok,
             )
         elif data == "accounts":
             await self.answer_cb(cb_id)

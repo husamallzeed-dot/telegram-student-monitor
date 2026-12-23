@@ -530,8 +530,7 @@ class StudentMonitorApp:
             fallback = next(
                 (a.client for a in self.accounts.values() if a.client.is_connected()), None
             )
-            await self.notifier.send_alert(text, fallback_client=fallback)
-            return True
+            return await self.notifier.send_alert(text, fallback_client=fallback)
         except Exception:
             return False
 
@@ -962,11 +961,12 @@ class StudentMonitorApp:
                     if not sent:
                         logger.warning("تعذر إرسال تنبيه للعميل %s", acc.owner_telegram_id)
                 else:
-                    await self.notifier.send_alert(
+                    if not await self.notifier.send_alert(
                         alert_html,
                         reply_markup=markup,
                         fallback_client=acc.client,
-                    )
+                    ):
+                        logger.warning("تعذر إرسال تنبيه المالك عبر بوت التنبيهات")
                 self.last_alert_process_ms = round((time.monotonic() - received_mono) * 1000, 1)
                 event_date = getattr(event, "date", None)
                 if event_date is not None:
@@ -1013,7 +1013,7 @@ class StudentMonitorApp:
                 stats = self.storage.get_stats()
                 state_str = "❚❚ متوقف مؤقتًا" if self.storage.is_paused() else "● يعمل ويراقب"
                 mode_str = "مجموعات محددة فقط" if self.settings.monitor_mode == "whitelist" else "كل المجموعات"
-                delivery_str = "بوت التنبيهات (Bot API)" if self.notifier.use_alert_bot else f"تلجرام ({self.settings.alert_target})"
+                delivery_str = "بوت التنبيهات (Bot API)" if self.notifier.use_alert_bot else "بوت التنبيهات غير مهيأ"
                 strict_str = STRICTNESS_LABELS.get(self.get_strictness(), self.get_strictness())
                 acc_lines = []
                 for item in self.accounts_status_snapshot():
@@ -1600,6 +1600,12 @@ class StudentMonitorApp:
             enabled=True,
         )
         self.accounts["primary"] = primary
+        # Owner alerts always go to the primary account via Bot API.
+        # Set this before handlers/secondary accounts can produce an alert,
+        # and never trust a possibly stale ALERT_BOT_CHAT_ID from .env.
+        self.notifier.set_alert_bot_chat_id(str(me.id))
+        if self.bot_controller is not None:
+            self.bot_controller.set_owner_chat_id(str(me.id))
         self._register_account_handlers(primary)
         self._register_primary_commands()
 
@@ -1610,7 +1616,7 @@ class StudentMonitorApp:
         delivery_str = (
             "بوت التنبيهات (Bot API)"
             if self.settings.has_alert_bot_token
-            else f"الرسائل المحفوظة ({self.settings.alert_target})"
+            else "بوت التنبيهات غير مهيأ"
         )
         print(
             render_startup_banner(
@@ -1664,27 +1670,9 @@ class StudentMonitorApp:
                     "تعذر إرسال لوحة التحكم عبر %s — افتح البوت واضغط Start مرة واحدة لتفعيل الأزرار.",
                     bot_hint,
                 )
-                try:
-                    link_line = (
-                        f'👉 <a href="https://t.me/{html.escape(bot_username)}">افتح {html.escape(bot_hint)} واضغط Start</a>'
-                        if bot_username
-                        else "👉 افتح بوت التنبيهات الخاص بك واضغط <b>Start</b>"
-                    )
-                    await self.client.send_message(
-                        "me",
-                        "<b>تذكير لتفعيل الأزرار والتحكم من البوت:</b>\n\n"
-                        "البوت يعمل الآن ويراقب المجموعات، لكن لم نستطع إرسال رسالة البداية إلى بوت التنبيهات.\n"
-                        f"{link_line}\n\n"
-                        "بمجرد الضغط على <b>Start</b> ستظهر لك لوحة التحكم بالأزرار وتتحول جميع التنبيهات إلى البوت تلقائياً.",
-                        parse_mode="html",
-                        link_preview=False,
-                    )
-                except Exception as exc:
-                    logger.warning("تعذر إرسال تذكير Start للرسائل المحفوظة: %s", exc)
-
             bg_tasks.append(asyncio.create_task(self.bot_controller.run()))
         else:
-            logger.info("ALERT_BOT_TOKEN غير مضبوط — التنبيهات ستصل للرسائل المحفوظة.")
+            logger.error("ALERT_BOT_TOKEN غير مضبوط — لن تصل التنبيهات حتى يُهيأ بوت التنبيهات.")
 
         self.write_heartbeat()
         try:
@@ -1726,7 +1714,7 @@ def print_status_snapshot() -> None:
                 accounts_total=1 + len(extra_accounts),
                 monitor_mode=settings.monitor_mode,
                 strictness_label=STRICTNESS_LABELS.get(strict, strict),
-                delivery_mode="Bot API" if settings.has_alert_bot_token else "Saved Messages",
+                delivery_mode="Bot API" if settings.has_alert_bot_token else "Bot غير مهيأ",
                 kw_stats=matcher.stats(),
                 today_alerts=stats["today"],
                 total_alerts=stats["total"],

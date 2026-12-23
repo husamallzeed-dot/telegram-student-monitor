@@ -226,20 +226,32 @@ class StudentMonitorApp:
 
     def get_smart_options(self, owner_telegram_id: int = 0) -> MatchOptions:
         owner = int(owner_telegram_id)
+        # One-time precise-default migration: old installs had links on and
+        # balanced sensitivity, which produced unwanted alerts.
+        if not self.storage.get_bool_state(self._client_key(owner, "precise_defaults_v1"), False):
+            self.storage.set_bool_state(self._client_key(owner, "whatsapp_links"), False)
+            self.storage.set_bool_state(self._client_key(owner, "telegram_invite_links"), False)
+            self.storage.set_state(self._client_key(owner, "smart_sensitivity"), "conservative")
+            if owner == 0:
+                self.storage.set_state("filter_strictness", "strict")
+                self.matcher.set_strictness("strict")
+            else:
+                self.storage.set_state(self._client_key(owner, "strictness"), "strict")
+            self.storage.set_bool_state(self._client_key(owner, "precise_defaults_v1"), True)
         sensitivity = self.storage.get_state(
-            self._client_key(owner, "smart_sensitivity"), "balanced"
+            self._client_key(owner, "smart_sensitivity"), "conservative"
         ).strip().lower()
         return MatchOptions(
             smart_enabled=self.storage.get_bool_state(
                 self._client_key(owner, "smart_enabled"), True
             ),
             whatsapp_links=self.storage.get_bool_state(
-                self._client_key(owner, "whatsapp_links"), True
+                self._client_key(owner, "whatsapp_links"), False
             ),
             telegram_invite_links=self.storage.get_bool_state(
-                self._client_key(owner, "telegram_invite_links"), True
+                self._client_key(owner, "telegram_invite_links"), False
             ),
-            sensitivity=sensitivity if sensitivity in VALID_SENSITIVITY else "balanced",
+            sensitivity=sensitivity if sensitivity in VALID_SENSITIVITY else "conservative",
             show_reason=self.storage.get_bool_state(
                 self._client_key(owner, "show_match_reason"), True
             ),
@@ -293,9 +305,9 @@ class StudentMonitorApp:
                 os.chmod(kw_file, 0o600)
             except OSError:
                 pass
-        strict = self.storage.get_state(self._client_key(owner, "strictness"), "balanced").lower()
+        strict = self.storage.get_state(self._client_key(owner, "strictness"), "strict").lower()
         if strict not in VALID_STRICTNESS:
-            strict = "balanced"
+            strict = "strict"
         matcher = StudentLeadMatcher(
             keywords_file=kw_file,
             ignore_competitor_ads=self.storage.get_bool_state(
@@ -481,7 +493,7 @@ class StudentMonitorApp:
                         base_url=self.settings.ai_base_url,
                         timeout=self.settings.ai_timeout,
                     )
-                    if ext is not None and ext.matched and not result.matched:
+                    if ext is not None and ext.matched and ext.confidence >= 0.85 and ext.category in {"homework", "projects", "assignments", "medical_excuse", "companion_excuse", "postgraduate"} and not result.matched:
                         result.matched = True
                         result.score = max(result.score, ext.score)
                         result.confidence = "عالية" if ext.confidence >= 0.8 else "متوسطة"
@@ -498,7 +510,7 @@ class StudentMonitorApp:
                 if neg_score >= 0.74:
                     logger.debug("مستبعدة نهائيًا بتقييم صاحبها في %s", chat_id)
                     return
-                if pos_score >= 0.52 and not str(result.excluded_reason).startswith(("competitor", "exclude_word")):
+                if pos_score >= 0.8 and not str(result.excluded_reason).startswith(("competitor", "exclude_word")):
                     if result.matched:
                         result.score = min(10, result.score + 3)
                         result.confidence = "عالية"

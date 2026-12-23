@@ -130,9 +130,9 @@ class MatchOptions:
     smart_enabled: bool = True
     ai_enabled: bool = True
     external_ai_enabled: bool = False
-    whatsapp_links: bool = True
-    telegram_invite_links: bool = True
-    sensitivity: str = "balanced"  # conservative | balanced | broad
+    whatsapp_links: bool = False
+    telegram_invite_links: bool = False
+    sensitivity: str = "conservative"  # conservative | balanced | broad
     show_reason: bool = True
 
     def normalized(self) -> "MatchOptions":
@@ -142,7 +142,7 @@ class MatchOptions:
             external_ai_enabled=bool(self.external_ai_enabled),
             whatsapp_links=bool(self.whatsapp_links),
             telegram_invite_links=bool(self.telegram_invite_links),
-            sensitivity=self.sensitivity if self.sensitivity in VALID_SENSITIVITY else "balanced",
+            sensitivity=self.sensitivity if self.sensitivity in VALID_SENSITIVITY else "conservative",
             show_reason=bool(self.show_reason),
         )
 
@@ -413,7 +413,7 @@ def example_match(text: str, examples: list[str]) -> tuple[bool, str, int]:
             continue
         overlap = len(msg_sig & ex_sig)
         containment = overlap / len(ex_sig)
-        if overlap >= 2 and containment >= 0.6:
+        if overlap >= 3 and containment >= 0.8:
             if best is None or containment > best[0]:
                 best = (containment, example)
     if best is None:
@@ -421,8 +421,73 @@ def example_match(text: str, examples: list[str]) -> tuple[bool, str, int]:
     return True, f"مثال مدرّب: «{best[1]}»", 8
 
 
-def semantic_request(normalized: str, sensitivity: str = "balanced") -> tuple[bool, str, int]:
+# Precise service gate: an alert needs a clear request for a wanted service.
+# «ابي» alone, university/admin questions, and bare links are not leads.
+_SERVICE_CATEGORIES: dict[str, set[str]] = {
+    "واجبات": {"واجب", "واجبات", "هومورك", "homework"},
+    "مشاريع": {"مشروع", "مشاريع", "project"},
+    "تكاليف": {"تكليف", "تكاليف", "اسايمنت", "assignment"},
+    "عذر طبي": {"صحتي", "باركود", "اعذار"},
+    "عذر مرافق مريض": {"مرافق", "مرافقه"},
+    "دراسات عليا": {"ماجستير", "دكتوراه", "رساله", "رسائل", "spss"},
+}
+_SERVICE_ACTIONS = {
+    "يحل", "تحل", "حل", "يسوي", "تسوي", "يكتب", "تكتب", "يخلص", "تخلص",
+    "يجهز", "تجهز", "يطلع", "تطلع", "يراجع", "ينسق", "يعدل", "يترجم",
+    "ينفذ", "ينجز", "يكمل", "ينهي", "يضبط", "يساعد", "تساعد", "يشرح", "تشرح",
+}
+_ADMIN_INFO = {
+    "انزل", "تنزيل", "قيد", "مجال", "نقل", "قبول", "جدول", "تسجيل",
+    "شعبه", "حذف", "اضافه", "انسحاب", "معدل", "مكافاه", "سكن", "مواصلات",
+}
+
+def clear_service_request(text: str) -> tuple[bool, str]:
+    normalized = " ".join(core_tokens(text))
+    tokens = normalized.split()
+    variants = set()
+    for t in tokens:
+        variants |= _token_variants(t)
+    hits = _concept_hits(normalized)
+    want = bool(hits.get("want"))
+    person = bool(hits.get("person"))
+    question = bool(hits.get("question"))
+    action = bool(variants & _SERVICE_ACTIONS)
+    category = ""
+    for label, words in _SERVICE_CATEGORIES.items():
+        if variants & words:
+            category = label
+            break
+    if not category:
+        # Phrases whose parts are meaningful only together.
+        if "عذر" in variants:
+            category = "عذر طبي"
+        elif "دراسات" in variants and "عليا" in variants:
+            category = "دراسات عليا"
+        elif "خطه" in variants and "بحث" in variants:
+            category = "دراسات عليا"
+        elif "تحليل" in variants and variants & {"احصائي", "احصائيه"}:
+            category = "دراسات عليا"
+    if not category:
+        return False, ""
+    if variants & _ADMIN_INFO and not action:
+        return False, ""
+    ready = bool(variants & {"جاهز", "جاهزه"})
+    # Want + wanted category is clear («ابي عذر طبي», «ابغى مشروع محاسبة»);
+    # otherwise require a service action with a person/question/want.
+    clear = bool(
+        want
+        or (action and (person or question))
+        or (question and ready)
+        or (person and ready)
+    )
+    return clear, category if clear else ""
+
+
+def semantic_request(normalized: str, sensitivity: str = "conservative") -> tuple[bool, str, int]:
     """Return (matched, human reason, score) for a paraphrased request."""
+    clear, category = clear_service_request(normalized)
+    if not clear:
+        return False, "", 0
     normalized = " ".join(core_tokens(normalized))
     hits = _concept_hits(normalized)
     want = bool(hits.get("want"))
@@ -451,8 +516,7 @@ def semantic_request(normalized: str, sensitivity: str = "balanced") -> tuple[bo
     reason = "فهم ذكي: " + " + ".join(parts)
     strong = (want or question) and action and (person or want)
     if sensitivity == "conservative":
-        matched = bool(action and task and (want or person) and (want or question or person))
-        matched = matched and (want or (person and question))
+        matched = clear
         score = 8 if matched else 0
     elif sensitivity == "broad":
         matched = bool(task and (want or person or action or question))
@@ -511,7 +575,7 @@ class StudentLeadMatcher:
         self.ignore_competitor_ads = ignore_competitor_ads
         self.options = (options or MatchOptions()).normalized()
         self.require_intent: bool = True
-        self.strictness: str = "balanced"
+        self.strictness: str = "strict"
         self.strong_intent_words: list[str] = []
         self.intent_words: list[str] = []
         self.ambiguous_keywords: list[str] = []
@@ -545,7 +609,7 @@ class StudentLeadMatcher:
     def load(self) -> None:
         data = json.loads(self.keywords_file.read_text(encoding="utf-8"))
         self.require_intent = bool(data.get("require_intent", True))
-        file_strictness = str(data.get("strictness", "balanced")).strip().lower()
+        file_strictness = str(data.get("strictness", "strict")).strip().lower()
         if file_strictness in VALID_STRICTNESS:
             self.strictness = file_strictness
         self.strong_intent_words = list(data.get("strong_intent_words", []))
@@ -667,6 +731,16 @@ class StudentLeadMatcher:
                 return MatchResult(matched=False, excluded_reason="competitor_phone", strictness=mode)
             if _detect_competitor_listing(text, normalized):
                 return MatchResult(matched=False, excluded_reason="competitor_listing", strictness=mode)
+
+        # Precise gate: only a clear wanted-service request, a very similar
+        # taught example, or an explicitly enabled link type may alert.
+        clear_ok, clear_category = clear_service_request(text)
+        if not clear_ok and not example_ok and not wanted_links:
+            return MatchResult(
+                matched=False,
+                excluded_reason="not_clear_service_request",
+                strictness=mode,
+            )
 
         # 2. Match strong phrases (highest-confidence student requests)
         matched_strong = [p.raw for p in self._c_strong if p.matches(normalized)]

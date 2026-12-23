@@ -1,6 +1,6 @@
 {
   "require_intent": true,
-  "strictness": "balanced",
+  "strictness": "strict",
   "strong_intent_words": [],
   "intent_words": [],
   "ambiguous_keywords": [],

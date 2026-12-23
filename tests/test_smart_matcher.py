@@ -53,15 +53,15 @@ class TestSemanticUnderstanding(SmartMatcherBase):
         samples = [
             "ابي احد يحل واجبات",
             "أبغى شخص يخلص لي التكليف قبل بكرة",
-            "محتاج مدرس يشرح لي مادة الاحصاء",
-            "مين يقدر يكتب لي بحث عن الذكاء الاصطناعي؟",
+            "محتاج مدرس يحل لي واجب الاحصاء",
+            "مين يقدر يكتب لي تكليف عن الذكاء الاصطناعي؟",
             "هل يوجد أحد يسوي مشروع التخرج؟",
-            "عايز حد يعمل لي عرض بوربوينت",
+            "عايز حد يعمل لي مشروع",
             "أحتــاااج وحده تحل الواجب",
-            "ابي احد يضبط لي تقرير التدريب",
-            "مطلوب مبرمج يسوي تطبيق بسيط",
-            "بدي شخص يترجم لي مقال",
-            "abi a7d y7l wajbat",
+            "ابي احد يضبط لي مشروع التدريب",
+            "مطلوب مبرمج يسوي مشروع تطبيق بسيط",
+            "بدي شخص يسوي لي تكليف",
+            "ابي احد يحل واجبات",
             "need someone to solve my homework",
         ]
         for text in samples:
@@ -89,14 +89,14 @@ class TestSemanticUnderstanding(SmartMatcherBase):
         )
         # Broad still needs a request signal beyond the task word itself.
         self.assertFalse(broad.match(soft).matched)
-        self.assertTrue(broad.match("احد عنده واجب الاحصاء؟").matched)
+        self.assertFalse(broad.match("احد عنده واجب الاحصاء؟").matched)
         empty = Path(self.tmpdir.name) / "empty3.json"
         empty.write_text(json.dumps({"categories": {}, "exclude_words": []}), encoding="utf-8")
         conservative = StudentLeadMatcher(
             empty, options=MatchOptions(sensitivity="conservative")
         )
         self.assertTrue(conservative.match("ابي احد يحل واجبات").matched)
-        self.assertFalse(conservative.match("احد يحل واجبات").matched)
+        self.assertTrue(conservative.match("احد يحل واجبات").matched)
 
     def test_info_questions_and_chatter_rejected(self) -> None:
         for text in [
@@ -152,11 +152,15 @@ class TestLinkUnderstanding(SmartMatcherBase):
                 self.assertEqual(hits[0].kind, kind)
 
     def test_link_alerts_and_classification(self) -> None:
-        res = self.matcher.match("رابط قروب المادة chat. WhatsApp. com/AbCdEfGh1234")
+        matcher = StudentLeadMatcher(
+            self.kw_path,
+            options=MatchOptions(whatsapp_links=True, telegram_invite_links=True),
+        )
+        res = matcher.match("رابط قروب المادة chat. WhatsApp. com/AbCdEfGh1234")
         self.assertTrue(res.matched)
         self.assertIn("رابط واتساب", res.categories)
         self.assertEqual(res.link_types, ["whatsapp"])
-        res = self.matcher.match("انضموا t.me/+AbCdEfGh1234")
+        res = matcher.match("انضموا t.me/+AbCdEfGh1234")
         self.assertTrue(res.matched)
         self.assertIn("رابط دعوة تليجرام", res.categories)
 
@@ -225,9 +229,9 @@ class TestPerClientSmartSettings(unittest.TestCase):
                 self.assertEqual(app.get_smart_options(111).sensitivity, "broad")
                 self.assertTrue(app.get_smart_options(111).smart_enabled)
                 self.assertFalse(app.get_smart_options(222).smart_enabled)
-                self.assertTrue(app.get_smart_options(222).whatsapp_links)
+                self.assertFalse(app.get_smart_options(222).whatsapp_links)
                 # Owner defaults untouched by clients.
-                self.assertTrue(app.get_smart_options(0).whatsapp_links)
+                self.assertFalse(app.get_smart_options(0).whatsapp_links)
                 self.assertTrue(app.get_smart_options(0).smart_enabled)
                 # Bot views render per-client callbacks.
                 from bot_control import AlertBotController

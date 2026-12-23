@@ -1,0 +1,53 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from matcher import MatchOptions, StudentLeadMatcher
+
+
+class TestPreciseGate(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.kw = Path(self.tmp.name) / "keywords.json"
+        self.kw.write_text(json.dumps({"categories": {}, "examples": []}), encoding="utf-8")
+        self.matcher = StudentLeadMatcher(self.kw)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_screenshot_negatives_rejected(self) -> None:
+        for text in [
+            "ابي انزل مادة بس يرفض يقول قيد على مجال الدراسه؟",
+            "https://t.me/+9MW9dltiKdkMGIO اللي تبي نقل للجامعه من غرب الرياض",
+            "ابي جدول اختبارات كلية الرس للبنات وين القاه؟",
+            "ابغى اعرف موعد القبول والتسجيل",
+            "chat.whatsapp.com/AbCdEfGh1234",
+            "t.me/+AbCdEfGh1234",
+        ]:
+            with self.subTest(text=text):
+                self.assertFalse(self.matcher.match(text).matched)
+
+    def test_clear_requests_accepted(self) -> None:
+        for text in [
+            "ابغى احد يحل واجبات",
+            "ابغى احد يسوي مشاريع",
+            "مين يسوي تكاليف؟",
+            "ابي عذر طبي صحتي",
+            "ابي عذر مرافق مريض",
+            "ابي احد يكتب رسالة ماجستير",
+        ]:
+            with self.subTest(text=text):
+                self.assertTrue(self.matcher.match(text).matched)
+
+    def test_link_only_when_explicitly_enabled(self) -> None:
+        matcher = StudentLeadMatcher(
+            self.kw, options=MatchOptions(telegram_invite_links=True)
+        )
+        self.assertTrue(matcher.match("t.me/+AbCdEfGh1234").matched)
+
+
+if __name__ == "__main__":
+    unittest.main()

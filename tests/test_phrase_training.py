@@ -32,7 +32,7 @@ class TestRequestIntentVariants(PhraseTrainingBase):
             "ابي احد يسوي واجب",
             "ابغى شخص يخلص لي التكليف",
             "واجباتي كثيرة، مين يقدر يحلها لي؟",
-            "أحد هنا يسوي بحث؟ محتاجه ضروري",
+            "أحد هنا يسوي مشروع؟ محتاجه ضروري",
         ]
         for text in samples:
             with self.subTest(text=text):

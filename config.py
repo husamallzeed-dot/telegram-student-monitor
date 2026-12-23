@@ -55,7 +55,7 @@ class Settings:
     ignore_bots: bool = True
     ignore_self: bool = True
     ignore_competitor_ads: bool = True
-    filter_strictness: str = "balanced"  # "strict", "balanced", "broad"
+    filter_strictness: str = "strict"  # "strict", "balanced", "broad"
     keywords_file: Path = Path("keywords.json")
     db_path: Path = Path("monitor.db")
     log_level: str = "INFO"
@@ -106,9 +106,9 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
     if monitor_mode not in {"all", "whitelist"}:
         raise ValueError("قيمة MONITOR_MODE يجب أن تكون 'all' أو 'whitelist'.")
 
-    filter_strictness = os.getenv("FILTER_STRICTNESS", "balanced").strip().lower()
+    filter_strictness = os.getenv("FILTER_STRICTNESS", "strict").strip().lower()
     if filter_strictness not in {"strict", "balanced", "broad"}:
-        filter_strictness = "balanced"
+        filter_strictness = "strict"
 
     return Settings(
         api_id=int(api_id_raw),

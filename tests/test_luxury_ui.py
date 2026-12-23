@@ -10,7 +10,7 @@ from ui import brand_footer, brand_header, render_startup_banner
 class SimpleUiTests(unittest.TestCase):
     def test_header_is_simple(self):
         self.assertEqual(brand_header("القائمة"), "<b>القائمة</b>")
-        self.assertEqual(brand_footer(), "")
+        self.assertIn("غير مقيدة", brand_footer())
 
     def test_owner_menu_keeps_callbacks_and_clear_labels(self):
         markup = main_menu_markup(False, accounts_count=3)

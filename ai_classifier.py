@@ -206,11 +206,11 @@ _CATEGORY_TERMS: dict[str, set[str]] = {
     "homework": {"واجب", "واجبات", "هومورك", "homework"},
     "projects": {"مشروع", "مشاريع", "تخرج", "project"},
     "assignments": {"تكليف", "تكاليف", "اسايمنت", "assignment"},
-    "medical_excuse": {"عذر", "اعذار", "صحتي", "باركود", "ورقي", "طبي", "طبية"},
+    "medical_excuse": {"صحتي", "باركود", "اعذار"},
     "companion_excuse": {"مرافق", "مرافقة", "مريض", "مستشفى", "مستشفي"},
-    "postgraduate": {"ماجستير", "دكتوراه", "رسالة", "رسائل", "دراسات", "عليا", "spss", "احصائي"},
+    "postgraduate": {"ماجستير", "دكتوراه", "رسالة", "رسائل", "spss"},
 }
-_WANT = {"ابي", "ابغى", "ابغا", "اريد", "احتاج", "محتاج", "محتاجة", "ادور", "ابحث", "ودي", "طالب", "مطلوب", "ساعدوني", "ساعدني"}
+_WANT = {"ابي", "ابغى", "ابغي", "ابغا", "اريد", "احتاج", "محتاج", "محتاجة", "ادور", "ابحث", "ودي", "طالب", "مطلوب", "ساعدوني", "ساعدني"}
 _PERSON = {"احد", "حد", "شخص", "واحد", "وحده", "مدرس", "مدرسة", "استاذ", "مهندس", "مبرمج", "كاتب", "باحث", "مكتب", "فريق"}
 _ACTION = {"يحل", "تحل", "حل", "يسوي", "تسوي", "يكتب", "تكتب", "يخلص", "تخلص", "يجهز", "تجهز", "يطلع", "تطلع", "يساعد", "يقدر", "تقدر", "يراجع", "ينسق", "يعدل", "يترجم", "يشرح", "ينفذ", "ينجز"}
 _QUESTION = {"مين", "منو", "هل", "فيه", "يوجد", "عندكم", "عنده", "عندها", "تعرفون"}
@@ -313,6 +313,10 @@ class LocalAIClassifier:
         token_set = set(_tokens(text)) | {_stem(t) for t in _tokens(text)}
         if token_set & {_stem(w) for w in _CATEGORY_TERMS["companion_excuse"]}:
             return "companion_excuse"
+        if "عذر" in token_set:
+            return "medical_excuse"
+        if {"دراسات", "عليا"} <= token_set or ({"خطه", "بحث"} <= token_set) or ({"تحليل", "احصائي"} & token_set == {"تحليل", "احصائي"}):
+            return "postgraduate"
         best, best_hits = "other", 0
         for cat, words in _CATEGORY_TERMS.items():
             hits = len(token_set & {_stem(w) for w in words})
@@ -382,7 +386,7 @@ class LocalAIClassifier:
             confidence = min(confidence, 0.45)
         confidence = max(0.0, min(0.98, confidence))
         threshold = {"conservative": 0.78, "balanced": 0.62, "broad": 0.5}.get(sensitivity, 0.62)
-        matched = bool(intent and has_category and confidence >= threshold and (sensitivity != "conservative" or want))
+        matched = bool(intent and has_category and confidence >= threshold)
         label = CATEGORY_LABELS.get(best_cat, best_cat)
         reason = f"ذكاء محلي: {label} · ثقة {round(confidence * 100)}%" if matched else ""
         return AIResult(matched, best_cat, round(confidence, 3), reason, "local")

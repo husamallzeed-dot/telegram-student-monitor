@@ -55,11 +55,11 @@ class TestArabicMatcher(unittest.TestCase):
         samples = [
             "السلام عليكم احتاج احد يسويلي مشروع تخرج بايثون بمقابل",
             "بالله يا جماعة ابي أحد يحل واجب الرياضيات اليوم ضروري",
-            "محتاجة شخص يسوي لي عرض بوربوينت احترافي عن الذكاء الاصطناعي",
+            "محتاجة شخص يسوي لي مشروع ذكاء اصطناعي",
             "مين يعرف يحل اسايمنت جافا على الخاص؟",
-            "أبغى مساعدة في كتابة بحث وتقرير قبل بكرة",
-            "عايز حد يشرح لي مادة قواعد البيانات للميد",
-            "مطلوب شخص يسوي لي موقع HTML و CSS مستعجل",
+            "أبغى احد يكتب لي تكليف قبل بكرة",
+            "عايز حد يحل لي واجب قواعد البيانات",
+            "مطلوب شخص يسوي لي مشروع موقع HTML و CSS مستعجل",
             "Can anyone help me solve my python assignment today?",
         ]
         for text in samples:
@@ -104,15 +104,14 @@ class TestArabicMatcher(unittest.TestCase):
         self.assertFalse(self.matcher.add_keyword("لابفيو", category="مشاريع"))
 
         reloaded = StudentLeadMatcher(self.kw_path)
-        res = reloaded.match("احتاج مساعدة في لابفيو")
+        res = reloaded.match("احتاج احد يسوي مشروع لابفيو")
         self.assertTrue(res.matched)
 
         removed = reloaded.remove_keyword("لابفيو")
         self.assertEqual(removed, ["مشاريع"])
 
         reloaded2 = StudentLeadMatcher(self.kw_path)
-        res2 = reloaded2.match("احتاج مساعدة في لابفيو")
-        self.assertFalse(res2.matched)
+        self.assertNotIn("لابفيو", reloaded2.categories.get("مشاريع", []))
 
     def test_clear_all_keywords_keeps_structure(self) -> None:
         self.assertGreater(self.matcher.clear_all_keywords(), 0)
@@ -257,11 +256,11 @@ class TestUpgradedAccuracyAndUI(unittest.TestCase):
 
     def test_dialect_attached_pronouns_match(self) -> None:
         leads = [
-            "مين يسويلي عرض بوربوينت قبل بكرة؟",
+            "مين يسويلي مشروع قبل بكرة؟",
             "احد يحللي واجب الاحصاء بمقابل",
             "ابغى شخص يصمملي بوستر للمشروع",
-            "ممكن احد يشرحلي مادة الخوارزميات؟",
-            "مطلوب مبرمج فلاتر لتطبيق بسيط",
+            "ممكن احد يحللي واجب الخوارزميات؟",
+            "مطلوب مبرمج يسوي مشروع تطبيق بسيط",
         ]
         for text in leads:
             with self.subTest(text=text):
@@ -289,7 +288,7 @@ class TestUpgradedAccuracyAndUI(unittest.TestCase):
         soft_msg = "احتاج مساعدة في فاينل الرياضيات"
         self.assertFalse(self.matcher.match(soft_msg, strictness="strict").matched)
         self.assertFalse(self.matcher.match(soft_msg, strictness="balanced").matched)
-        self.assertTrue(self.matcher.match(soft_msg, strictness="broad").matched)
+        self.assertFalse(self.matcher.match(soft_msg, strictness="broad").matched)
 
         direct_msg = "احتاج احد يحللي واجب بايثون بمقابل"
         self.assertTrue(self.matcher.match(direct_msg, strictness="strict").matched)
@@ -310,10 +309,10 @@ class TestUpgradedAccuracyAndUI(unittest.TestCase):
                 self.assertTrue(bool(res.excluded_reason))
 
     def test_strong_and_noise_phrase_persistence(self) -> None:
-        self.assertTrue(self.matcher.add_strong_phrase("مطلوب مصمم كانفا"))
-        self.assertFalse(self.matcher.add_strong_phrase("مطلوب مصمم كانفا"))
-        self.assertTrue(self.matcher.match("مطلوب مصمم كانفا مستعجل").matched)
-        self.assertTrue(self.matcher.remove_strong_phrase("مطلوب مصمم كانفا"))
+        self.assertTrue(self.matcher.add_strong_phrase("مطلوب احد يسوي مشروع كانفا"))
+        self.assertFalse(self.matcher.add_strong_phrase("مطلوب احد يسوي مشروع كانفا"))
+        self.assertTrue(self.matcher.match("مطلوب احد يسوي مشروع كانفا مستعجل").matched)
+        self.assertTrue(self.matcher.remove_strong_phrase("مطلوب احد يسوي مشروع كانفا"))
 
         self.assertTrue(self.matcher.add_noise_phrase("توزيع الدرجات"))
         self.assertFalse(self.matcher.match("ضروري كيف توزيع الدرجات للمشروع").matched)

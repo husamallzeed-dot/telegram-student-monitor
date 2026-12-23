@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ai_classifier import get_local_classifier
+from service_classifier import classify_service
 
 # Unicode ranges for Arabic diacritics (tashkeel), tatweel, and invisible formatting chars
 _ARABIC_DIACRITICS_RE = re.compile(r"[\u0617-\u061A\u064B-\u0652\u0670]")
@@ -180,6 +181,9 @@ class MatchResult:
     link_types: list[str] = field(default_factory=list)
     links: list[str] = field(default_factory=list)
     reason: str = ""
+    service_number: int = 0
+    service_name: str = ""
+    service_details: str = ""
 
 
 class _CompiledTerm:
@@ -792,6 +796,15 @@ class StudentLeadMatcher:
 
         normalized = normalize_text(text)
         digit_norm_text = normalize_digits(text)
+        # Ten-service meaning classifier: ads, embedded instructions and
+        # non-request chatter are silently ignored, never answered in group.
+        service = classify_service(text)
+        if service.excluded_reason in {
+            "competitor_ad", "embedded_instruction", "completed", "channel",
+            "asking_existing", "chatter",
+        }:
+            return MatchResult(matched=False, excluded_reason=service.excluded_reason, strictness=mode)
+        service_ok = service.matched and (opts.smart_enabled or opts.ai_enabled)
         hard_reject = irrelevant_reason(text)
         if hard_reject:
             return MatchResult(matched=False, excluded_reason=hard_reject, strictness=mode)
@@ -869,7 +882,7 @@ class StudentLeadMatcher:
         # High-confidence local AI may generalise beyond the rule gate;
         # hard rejects (ads/narrative/advice/links) already ran above.
         ai_gate_ok = bool(ai_ok and ai_result and ai_result.confidence >= 0.8)
-        if not clear_ok and not example_ok and not ai_gate_ok:
+        if not clear_ok and not example_ok and not ai_gate_ok and not service_ok:
             return MatchResult(
                 matched=False,
                 excluded_reason="not_clear_service_request",
@@ -897,7 +910,7 @@ class StudentLeadMatcher:
         # Fast short-circuit before scanning all categories
         if (
             self.require_intent and not matched_strong and not matched_strong_intent
-            and not matched_intent and not semantic_ok and not example_ok and not ai_ok and not wanted_links
+            and not matched_intent and not semantic_ok and not example_ok and not ai_ok and not wanted_links and not service_ok
         ):
             return MatchResult(matched=False, strictness=mode)
 
@@ -925,10 +938,16 @@ class StudentLeadMatcher:
             matched_categories.append("مثال مدرّب")
         if ai_ok and ai_result and ai_result.label not in matched_categories:
             matched_categories.append(ai_result.label)
+        if service_ok and service.label not in matched_categories:
+            matched_categories.append(service.label)
 
         # Decide if this message has enough signal
-        if not matched_strong and not matched_keywords and not semantic_ok and not example_ok and not ai_ok and not wanted_links:
+        if not matched_strong and not matched_keywords and not semantic_ok and not example_ok and not ai_ok and not wanted_links and not service_ok:
             return MatchResult(matched=False, strictness=mode)
+        # Outside the ten services: silent, unless the owner explicitly
+        # taught this example or enabled that link type.
+        if not service_ok and not example_ok and not wanted_links:
+            return MatchResult(matched=False, excluded_reason="outside_ten_services", strictness=mode)
 
         # Track whether all matched keywords are ambiguous chatter words (e.g. "اختبار", "تخرج", "موقع")
         only_ambiguous = not semantic_ok and not example_ok and not ai_ok and not wanted_links and bool(matched_keyword_norms) and all(
@@ -953,7 +972,7 @@ class StudentLeadMatcher:
 
         # Enforce strictness mode gates to kill false positives
         if mode == "strict":
-            if not matched_strong and not matched_strong_intent and not has_paid_cue and not semantic_ok and not example_ok and not ai_ok and not wanted_links:
+            if not matched_strong and not matched_strong_intent and not has_paid_cue and not semantic_ok and not example_ok and not ai_ok and not wanted_links and not service_ok:
                 return MatchResult(
                     matched=False,
                     score=raw_score,
@@ -1024,8 +1043,12 @@ class StudentLeadMatcher:
             ai_category=ai_result.category if ai_result else "",
             ai_confidence=ai_result.confidence if ai_result else 0.0,
             ai_reason=ai_result.reason if ai_result else "",
+            service_number=service.service_number if service_ok else 0,
+            service_name=service.service_name if service_ok else "",
+            service_details=service.details if service_ok else "",
             reason="؛ ".join(
                 x for x in (
+                    f"الخدمة: {service.label}" if service_ok else "",
                     ai_result.reason if ai_ok and ai_result else "",
                     semantic_reason,
                     example_reason,

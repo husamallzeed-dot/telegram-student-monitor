@@ -54,9 +54,13 @@ def format_alert_html(
         f"<b>المجموعة:</b> {safe_chat}",
         f"<b>المرسل:</b> {sender_display}",
     ]
+    if getattr(result, "service_number", 0):
+        lines.append(f"<b>الخدمة:</b> {result.service_number} - {html.escape(result.service_name)}")
+        if result.service_details:
+            lines.append(f"<b>التفاصيل:</b> {html.escape(result.service_details)}")
     if account_label:
         lines.append(f"<b>الحساب:</b> {html.escape(account_label)}")
-    if show_reason and getattr(result, "ai_reason", ""):
+    if show_reason and getattr(result, "ai_reason", "") and not getattr(result, "service_number", 0):
         lines.append(f"<b>السبب:</b> {html.escape(result.ai_reason)}")
     lines.append(f"<b>الوقت:</b> {ts} (اليمن)")
     if message_link:

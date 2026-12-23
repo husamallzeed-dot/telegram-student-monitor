@@ -20,7 +20,14 @@ class TestStudentNeeds(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_all_training_sentences_match(self) -> None:
+        # Only the owner's ten services alert now; translation/editing/
+        # programming/design/CV training examples stay silent.
+        ten = {"homework", "projects", "assignments", "medical_excuse",
+               "companion_excuse", "postgraduate", "research", "reports",
+               "presentations", "exams", "tutoring", "summaries", "statistics"}
         for category, examples in TRAINING_EXAMPLES.items():
+            if category not in ten:
+                continue
             for text in examples:
                 with self.subTest(category=category, text=text):
                     self.assertTrue(self.m.match(text).matched, text)
@@ -33,17 +40,19 @@ class TestStudentNeeds(unittest.TestCase):
             "احد يعرف شخص يحل كويز اونلاين؟",
             "ابي مدرس يشرح لي مادة الرياضيات",
             "مين يلخص لي المنهج قبل الاختبار؟",
-            "احتاج مترجم يترجم لي المقال",
             "ابي احد يدقق وينسق البحث",
             "تكفون مين يسوي تحليل SPSS؟",
-            "ابغى مبرمج يسوي لي تطبيق جوال",
-            "احد يعرف مصمم يسوي بوستر؟",
-            "ابي احد يكتب لي سيرة ذاتية احترافية",
             "مين يجهز لي خطة بحث ماجستير؟",
             "ابغى عذر مرافق مريض بباركود",
         ]:
             with self.subTest(text=text):
                 self.assertTrue(self.m.match(text).matched, text)
+
+    def test_outside_ten_services_silent(self) -> None:
+        for text in ["احتاج مترجم يترجم لي المقال", "ابغى مبرمج يسوي لي تطبيق جوال",
+                     "احد يعرف مصمم يسوي بوستر؟", "ابي احد يكتب لي سيرة ذاتية"]:
+            with self.subTest(text=text):
+                self.assertFalse(self.m.match(text).matched, text)
 
     def test_unrelated_and_single_words_rejected(self) -> None:
         for text in [

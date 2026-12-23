@@ -895,7 +895,7 @@ class StudentMonitorApp:
                 )
                 opts_now = self.get_smart_options(acc.owner_telegram_id)
                 if (
-                    opts_now.external_ai_enabled
+                    False and opts_now.external_ai_enabled
                     and self.settings.has_external_ai
                     and (not result.matched or result.ai_confidence < 0.75)
                     and (result.ai_confidence >= 0.3 or result.categories or result.keywords)
@@ -924,7 +924,7 @@ class StudentMonitorApp:
                 if neg_score >= 0.74:
                     logger.debug("مستبعدة نهائيًا بتقييم صاحبها في %s", chat_id)
                     return False
-                if pos_score >= 0.8 and not str(result.excluded_reason).startswith(("competitor", "exclude_word")):
+                if pos_score >= 0.8 and not str(result.excluded_reason).startswith(("competitor", "exclude_word", "embedded_instruction")):
                     if result.matched:
                         result.score = min(10, result.score + 3)
                         result.confidence = "عالية"

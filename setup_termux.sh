@@ -22,6 +22,59 @@ echo "==> 2/5 تثبيت مكتبات بايثون..."
 
 chmod +x "$APP_DIR"/*.sh 2>/dev/null || true
 
+# Install the short `botupdate` command so updating is one word from any
+# folder in Termux. The wrapper remembers this project folder, pulls the
+# latest code, then runs the full updater. BOTUPDATE_RUNNING prevents a
+# loop if the updater ever calls botupdate itself.
+install_botupdate_command() {
+  local prefix="${PREFIX:-}"
+  if [[ -z "$prefix" && -d "/data/data/com.termux/files/usr/bin" ]]; then
+    prefix="/data/data/com.termux/files/usr"
+  fi
+  if [[ -z "$prefix" ]]; then
+    echo "ℹ️ لم يُثبّت أمر botupdate (لا يوجد $PREFIX — لست داخل Termux؟)."
+    return 0
+  fi
+  mkdir -p "$prefix/bin" 2>/dev/null || {
+    echo "⚠️ تعذّر إنشاء $prefix/bin لتثبيت أمر botupdate."
+    return 0
+  }
+  local app_dir_q
+  app_dir_q="$(printf '%q' "$APP_DIR")"
+  cat > "$prefix/bin/botupdate" <<EOF
+#!/usr/bin/env bash
+# Short update command for telegram-student-monitor (installed automatically).
+if [[ "\${BOTUPDATE_RUNNING:-}" == "1" ]]; then
+  echo "⚠️ التحديث يعمل بالفعل — لن أبدأ نسخة ثانية."
+  exit 1
+fi
+export BOTUPDATE_RUNNING=1
+APP_DIR=${app_dir_q}
+if [[ ! -d "\$APP_DIR" ]]; then
+  APP_DIR="\$HOME/telegram-student-monitor"
+fi
+if ! cd "\$APP_DIR" 2>/dev/null; then
+  echo "❌ لم أجد مجلد المشروع: \$APP_DIR"
+  echo "   تأكد أن المشروع موجود في ~/telegram-student-monitor ثم أعد المحاولة."
+  exit 1
+fi
+echo "🔄 جاري تحديث البوت من GitHub..."
+if ! git pull origin main; then
+  echo "❌ فشل جلب التحديث من GitHub. تحقق من الإنترنت ثم اكتب: botupdate"
+  exit 1
+fi
+if ! bash ./update_termux.sh; then
+  echo "❌ فشل إكمال التحديث. راجع الرسائل أعلاه، ثم أعد المحاولة بـ: botupdate"
+  exit 1
+fi
+echo "✅ اكتمل التحديث. في المرة القادمة اكتب فقط: botupdate"
+EOF
+  chmod +x "$prefix/bin/botupdate" 2>/dev/null || true
+  echo "✅ ثُبّت أمر التحديث القصير: botupdate (يعمل من أي مجلد)"
+}
+
+install_botupdate_command
+
 echo "==> 3/5 تجهيز ملف الإعدادات (.env)..."
 if [[ ! -f "$APP_DIR/.env" ]]; then
   read -r -p "أدخل API_ID: " IN_API_ID
@@ -112,5 +165,6 @@ echo "• لمشاهدة السجل المباشر:   tmux attach -t monitor"
 echo "• للخروج بدون إيقافه:     Ctrl+B ثم حرف D"
 echo "• لإيقافه يدويًا:         tmux kill-session -t monitor"
 echo "• لفحص النبض والحسابات:  bash ./check_status.sh"
+echo "• لتحديث البوت لاحقًا:    botupdate"
 echo "• (مهم) افتح Termux:Boot مرة واحدة، وثبّته من نفس مصدر Termux (F-Droid أو GitHub)."
 echo "• (مهم) عطّل توفير البطارية لتطبيقي Termux وTermux:Boot من إعدادات الأندرويد ليبقى يعمل دائمًا."

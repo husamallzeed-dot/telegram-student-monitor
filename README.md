@@ -140,9 +140,13 @@ sudo systemctl status student-monitor
    cd telegram-student-monitor
    bash ./setup_termux.sh
    ```
-4. لتحديث بوت **مُثبّت ويعمل بالفعل** بدون فقدان الإعدادات أو الجلسات أو الحسابات المربوطة:
+4. لتحديث بوت **مُثبّت ويعمل بالفعل** بدون فقدان الإعدادات أو الجلسات أو الحسابات المربوطة، اكتب من أي مجلد في Termux:
    ```bash
-   cd ~/telegram-student-monitor && bash ./update_termux.sh
+   botupdate
+   ```
+   يُثبّت هذا الأمر القصير تلقائيًا عند تشغيل `setup_termux.sh` أو `update_termux.sh`، وهو يجلب آخر كود من GitHub ثم يشغّل المحدّث الكامل ويعيد تشغيل البوت. إن لم يعمل الأمر القصير بعد (أول مرة)، استخدم الأمر الكامل الاحتياطي مرة واحدة لتثبيته:
+   ```bash
+   cd ~/telegram-student-monitor && git pull origin main && bash ./update_termux.sh
    ```
 5. اجعل بطارية **Termux** و**Termux:Boot** على **«غير مقيدة»** من إعدادات الجوال، وأبقِ الجوال مشحونًا ومتصلًا بالإنترنت قدر الإمكان.
 6. لفحص أن البوت حي وأن **كل الحسابات المربوطة** متصلة:

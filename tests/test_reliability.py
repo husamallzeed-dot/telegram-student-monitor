@@ -150,6 +150,17 @@ class TestWatchdogScripts(unittest.TestCase):
         main = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn("effective_chat_id = str(me.id)", main)
 
+    def test_botupdate_short_command_installed(self) -> None:
+        for name in ("setup_termux.sh", "update_termux.sh"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("install_botupdate_command", text, name)
+            self.assertIn('"$prefix/bin/botupdate"', text, name)
+            self.assertIn("BOTUPDATE_RUNNING", text, name)
+            self.assertIn("git pull origin main", text, name)
+            self.assertIn("bash ./update_termux.sh", text, name)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("botupdate", readme)
+
 
 if __name__ == "__main__":
     unittest.main()

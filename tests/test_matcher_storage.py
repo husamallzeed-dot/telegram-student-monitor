@@ -352,7 +352,7 @@ class TestUpgradedAccuracyAndUI(unittest.TestCase):
             today_alerts=4,
             total_alerts=25,
         )
-        self.assertIn("Student Monitor", banner)
+        self.assertIn("Academic Companion", banner)
 
 
 if __name__ == "__main__":

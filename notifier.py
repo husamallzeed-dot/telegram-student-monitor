@@ -10,11 +10,11 @@ from telethon import TelegramClient
 
 from config import Settings
 from matcher import MatchResult
-from ui import format_yemen_time, score_bar
+from ui import LUX_DIVIDER, LUX_RULE, format_yemen_time, score_bar
 
 logger = logging.getLogger(__name__)
 
-DIVIDER = "━━━━━━━━━━━━━━━"
+DIVIDER = LUX_DIVIDER
 
 
 def format_alert_html(
@@ -58,31 +58,31 @@ def format_alert_html(
     safe_text = html.escape(snippet)
 
     if "عالية" in result.confidence:
-        headline = "🔥 <b>عميل محتمل · دقة عالية</b>"
+        headline = "✦ <b>فرصة ذهبية · دقة عالية</b>"
     elif "متوسطة" in result.confidence:
-        headline = "✨ <b>طلب محتمل · دقة متوسطة</b>"
+        headline = "◆ <b>طلب واعد · دقة متوسطة</b>"
     else:
-        headline = "🔎 <b>إشارة طلب · يُفضّل التحقق</b>"
+        headline = "◇ <b>إشارة طلب · يُفضّل التحقق</b>"
 
     lines = [
         headline,
-        f"<i>{html.escape(score_bar(result.score))}</i>  |  {categories_str}",
-        DIVIDER,
+        f"<i>قوة الإشارة</i>  <code>{html.escape(score_bar(result.score))}</code>   ·   {categories_str}",
+        LUX_RULE,
         f"<blockquote>{safe_text}</blockquote>",
         DIVIDER,
-        f"🔑 <b>الإشارات:</b> {keywords_chips}",
-        f"👥 <b>المجموعة:</b> {safe_chat}",
-        f"👤 <b>المرسل:</b> {sender_display}",
+        f"✦ <b>الإشارات</b>   {keywords_chips}",
+        f"◆ <b>المجموعة</b>   {safe_chat}",
+        f"◆ <b>المرسل</b>   {sender_display}",
     ]
     if result.link_types:
         from matcher import LINK_LABELS
         labels = "، ".join(dict.fromkeys(LINK_LABELS.get(k, k) for k in result.link_types))
-        lines.append(f"🔗 <b>نوع الرابط:</b> {html.escape(labels)}")
+        lines.append(f"◆ <b>نوع الرابط</b>   {html.escape(labels)}")
     if show_reason and result.reason:
-        lines.append(f"🧠 <b>سبب الالتقاط:</b> {html.escape(result.reason)}")
+        lines.append(f"◆ <b>سبب الالتقاط</b>   {html.escape(result.reason)}")
     if account_label:
-        lines.append(f"📲 <b>عبر الحساب:</b> {html.escape(account_label)}")
-    lines.append(f"🕒 <b>الوقت:</b> {ts}")
+        lines.append(f"◆ <b>عبر الحساب</b>   {html.escape(account_label)}")
+    lines.append(f"◆ <b>الوقت</b>   {ts} <i>(اليمن)</i>")
 
     if not message_link and not sender_username and sender_id:
         lines.append(f'\n✉️ <a href="tg://user?id={sender_id}">فتح حساب العميل</a>')
@@ -106,24 +106,24 @@ def build_alert_markup(
     rows: list[list[dict[str, str]]] = []
     links_row: list[dict[str, str]] = []
     if message_link:
-        links_row.append({"text": "🔗 فتح الرسالة", "url": message_link})
+        links_row.append({"text": "✦ فتح الرسالة", "url": message_link})
     if sender_username:
-        links_row.append({"text": "✉️ مراسلة", "url": f"https://t.me/{sender_username}"})
+        links_row.append({"text": "✉ مراسلة العميل", "url": f"https://t.me/{sender_username}"})
     if links_row:
         rows.append(links_row)
 
-    done_label = "✅ تم التواصل ✓" if handled else "✅ تم التواصل"
+    done_label = "✓ تم التواصل" if handled else "○ تم التواصل"
     done_data = f"undone:{alert_id}:{chat_id}" if handled else f"done:{alert_id}:{chat_id}"
     rows.append(
         [
             {"text": done_label, "callback_data": done_data},
-            {"text": "🔇 كتم المجموعة", "callback_data": f"mute:{chat_id}"},
+            {"text": "كتم المجموعة", "callback_data": f"mute:{chat_id}"},
         ]
     )
     rows.append(
         [
-            {"text": "📋 رد سريع", "callback_data": f"tpl:{alert_id}"},
-            {"text": "⚙️ لوحة التحكم", "callback_data": "menu"},
+            {"text": "✦ ردّ جاهز", "callback_data": f"tpl:{alert_id}"},
+            {"text": "◆ اللوحة", "callback_data": "menu"},
         ]
     )
     return {"inline_keyboard": rows}

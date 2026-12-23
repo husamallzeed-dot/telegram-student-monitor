@@ -7,6 +7,27 @@ from datetime import datetime, timedelta, timezone
 
 YEMEN_TZ = timezone(timedelta(hours=3))
 
+# --- Luxury brand identity (Telegram text UI) ---
+BRAND_NAME = "الرفيق الأكاديمي"
+BRAND_NAME_EN = "Academic Companion"
+BRAND_MARK = "✦"
+BRAND_TAGLINE = "رصدٌ ذكي · تنبيهٌ فوري · حضورٌ يليق بك"
+LUX_DIVIDER = "─ ─ ─ ✦ ─ ─ ─"
+LUX_RULE = "━━━━━━━━ ✦ ━━━━━━━━"
+
+
+def brand_header(subtitle: str = "") -> str:
+    """Elegant, consistent header for Telegram HTML messages."""
+    lines = [f"{BRAND_MARK} <b>{BRAND_NAME}</b> {BRAND_MARK}"]
+    if subtitle:
+        lines.append(f"<i>{subtitle}</i>")
+    lines.append(LUX_DIVIDER)
+    return "\n".join(lines)
+
+
+def brand_footer() -> str:
+    return f"{LUX_DIVIDER}\n<i>{BRAND_TAGLINE}</i>"
+
 # Calm OLED-friendly ANSI palette (disabled automatically when non-TTY or NO_COLOR is set)
 _USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
@@ -99,13 +120,13 @@ def render_startup_banner(
     today_alerts: int,
     total_alerts: int,
 ) -> str:
-    line = "─" * 44
+    line = "─" * 46
     mode_ar = "مجموعات محددة" if monitor_mode == "whitelist" else "كل المجموعات"
     now_str = format_yemen_time()
     rows = [
         "",
         teal(f"╭{line}╮"),
-        f"{teal('│')}  {bold(emerald('●'))} {bold('Student Monitor')}  {muted('· مراقب عملاء الطلاب')}  {teal('│')}",
+        f"{teal('│')}  {bold(amber('✦'))} {bold('Academic Companion')}  {muted('· الرفيق الأكاديمي')}  {teal('│')}",
         teal(f"├{line}┤"),
         f"  {muted('الحسابات')}  : {emerald(f'{accounts_active}/{accounts_total} متصل')}",
         f"  {muted('الدقة')}     : {teal(strictness_label)}",

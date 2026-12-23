@@ -449,6 +449,7 @@ _SERVICE_CATEGORIES: dict[str, set[str]] = {
 }
 _SERVICE_ACTIONS = {
     "يحل", "تحل", "حل", "يسوي", "تسوي", "يكتب", "تكتب", "يخلص", "تخلص",
+    "ينقذ", "تنقذ", "ينقذني", "تنقذني", "يفزع", "تفزع",
     "يجهز", "تجهز", "يطلع", "تطلع", "يراجع", "ينسق", "يعدل", "يترجم",
     "ينفذ", "ينجز", "يكمل", "ينهي", "يضبط", "يساعد", "تساعد", "يشرح", "تشرح",
     "يلخص", "تلخص", "يدقق", "تدقق", "يصمم", "تصمم", "يبرمج", "تبرمج",
@@ -522,6 +523,17 @@ def irrelevant_reason(text: str) -> str:
             return "narrative_past"
         if not (tokens & _FIRST_PERSON_WANT):
             return "narrative_past"
+    # Info-seeking («ابي اعرف درجات الواجب نزلت ولا لا», «وش قال الدكتور
+    # عن المشروع») is not a service request, even with «ابي» + task word.
+    if re.search(r"(?:ابي|ابغى|ابغي|اريد)\s+اعرف|وش\s+قال|ايش\s+قال|درجات.*نزلت|نزلت.*درجات", normalized):
+        explicit = bool(tokens & {"احد", "شخص", "مين", "من"}) and bool(tokens & _SERVICE_ACTIONS)
+        if not explicit:
+            return "info_question"
+    # Attendance chatter («مين راح يحضر محاضرة المشاريع») is not a request
+    # to prepare anything.
+    if tokens & {"محاضره", "المحاضره", "محاضرات"} and tokens & {"يحضر", "تحضر", "حاضر", "راح", "بيحضر", "بحضر"}:
+        if not (tokens & _FIRST_PERSON_WANT and tokens & {"احد", "شخص"}):
+            return "attendance_chatter"
     if _ADVICE_RE.search(normalized):
         core = {"واجب", "واجبات", "مشروع", "مشاريع", "تكليف", "تكاليف", "عذر", "ماجستير", "دكتوراه"}
         explicit = bool(tokens & {"احد", "شخص"}) and bool(tokens & _SERVICE_ACTIONS) and bool(tokens & core)
@@ -541,7 +553,10 @@ def clear_service_request(text: str) -> tuple[bool, str]:
     hits = _concept_hits(normalized)
     want = bool(hits.get("want"))
     person = bool(hits.get("person"))
-    question = bool(hits.get("question"))
+    # core_tokens drops «من» as a stop word, but «من تحل لي واجب؟» is a
+    # clear seeking-person question — read it from the raw text.
+    raw_tokens = set(normalize_text(text).split())
+    question = bool(hits.get("question")) or bool(raw_tokens & {"من", "مين", "منو"})
     action = bool(variants & _SERVICE_ACTIONS)
     category = ""
     if "مرافق" in variants or "مرافقه" in variants:
@@ -576,8 +591,16 @@ def clear_service_request(text: str) -> tuple[bool, str]:
     # Want + wanted category is clear («ابي عذر طبي», «ابغى مشروع محاسبة»);
     # otherwise require a service action with a person/question/want.
     core = category in {"واجبات", "مشاريع", "تكاليف", "عذر طبي", "عذر مرافق مريض", "دراسات عليا"}
+    # Distress-implicit: «عندي واجب بيتسلم بعد ساعة وما عرفت احله» /
+    # «مشروعي باقي عليه يوم ولسا ما بديت فيه احد ينقذني» — no «ابي»,
+    # but the sender clearly needs someone to do it now.
+    distress = bool(
+        re.search(r"ما\s+(?:عرفت|فهمت|لحقت|قدرت)|لسا\s+ما\s+بديت|لسه\s+ما\s+بديت|باقي\s+عليه|بيتسلم|تسليمه\s+قريب|ما\s+بديت\s+فيه", normalize_text(text))
+        and (action or person or question or "عندي" in raw_tokens)
+    )
     clear = bool(
-        (want and (core or action or person))
+        distress
+        or (want and (core or action or person))
         or (action and (person or question))
         or (question and ready)
         or (person and ready)

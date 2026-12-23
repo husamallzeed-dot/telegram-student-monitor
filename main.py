@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -98,6 +99,22 @@ def get_sender_info(sender) -> tuple[int | None, str, str | None, bool]:
         title = getattr(sender, "title", None) or "قناة/مجموعة"
         return getattr(sender, "id", None), title, getattr(sender, "username", None), False
     return None, "مستخدم غير معروف", None, False
+
+
+def update_available(local_sha: str, remote_sha: str) -> bool:
+    """True only when both SHAs are known and differ (never guess)."""
+    local_sha = (local_sha or "").strip().lower()
+    remote_sha = (remote_sha or "").strip().lower()
+    return bool(local_sha and remote_sha and local_sha != remote_sha)
+
+
+def parse_ls_remote(output: str) -> str:
+    """Extract the main-branch SHA from `git ls-remote` output."""
+    for line in (output or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].endswith("refs/heads/main"):
+            return parts[0].strip()
+    return ""
 
 
 HELP_TEXT = """<b>أوامر الإدارة</b>
@@ -427,6 +444,80 @@ class StudentMonitorApp:
         if self._last_missed_count is not None:
             lines.append(f"طلبات فائتة في آخر مسح تعويضي: {self._last_missed_count}")
         return "\n".join(lines)
+
+    def device_health_text(self) -> str:
+        """Boot / Wake Lock / battery readiness, with clear warnings.
+
+        Battery exemption cannot be read from inside Termux, so it is
+        reported as unverified with the exact setting to check instead
+        of pretending it is fine.
+        """
+        lines: list[str] = []
+        boot_script = Path.home() / ".termux" / "boot" / "start-student-monitor.sh"
+        if boot_script.exists() and os.access(boot_script, os.X_OK):
+            lines.append("التشغيل بعد إعادة تشغيل الجوال (Boot): جاهز ✅")
+        elif boot_script.exists():
+            lines.append("⚠️ سكربت Boot موجود لكنه غير قابل للتنفيذ — اكتب botupdate لإصلاحه.")
+        else:
+            lines.append("⚠️ سكربت Boot غير موجود — اكتب botupdate، وافتح Termux:Boot مرة واحدة.")
+        wake_file = ROOT / "logs" / "wake_lock.txt"
+        try:
+            ts_text, wake_status = wake_file.read_text(encoding="utf-8").split(maxsplit=1)
+            wake_age = int(time.time() - int(ts_text))
+            if wake_status.strip() == "active" and wake_age <= 180:
+                lines.append(f"منع النوم مع قفل الشاشة (Wake Lock): مفعّل ✅ (آخر تجديد قبل {wake_age} ثانية)")
+            elif wake_status.strip() == "active":
+                lines.append(f"⚠️ Wake Lock قديم (آخر تجديد قبل {wake_age} ثانية) — قد يتوقف مع قفل الشاشة.")
+            else:
+                lines.append("⚠️ Wake Lock غير مفعّل — قد يتوقف البوت مع قفل الشاشة.")
+        except Exception:
+            lines.append("⚠️ لا يوجد سجل Wake Lock بعد — قد يتوقف البوت مع قفل الشاشة.")
+        lines.append(
+            "⚠️ البطارية لا أقدر أتحقق منها من داخل Termux: خلّ بطارية Termux وTermux:Boot "
+            "على «غير مقيدة» ولا تغلق Termux من التطبيقات الحديثة."
+        )
+        return "\n".join(lines)
+
+    async def maybe_check_for_update(self) -> None:
+        """Check GitHub every ~6h; notify owner once per new version.
+
+        Never self-updates: the owner runs `botupdate` when ready.
+        """
+        now = time.monotonic()
+        if now - getattr(self, "_last_update_check_monotonic", 0.0) < 6 * 3600:
+            return
+        self._last_update_check_monotonic = now
+        try:
+            local = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=15,
+            )
+            remote = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", str(ROOT), "ls-remote", "origin", "refs/heads/main"],
+                capture_output=True, text=True, timeout=30,
+            )
+        except Exception:
+            return
+        local_sha = (local.stdout or "").strip()
+        remote_sha = parse_ls_remote(remote.stdout or "")
+        if not update_available(local_sha, remote_sha):
+            return
+        if self.storage.get_state("update_notified_sha") == remote_sha:
+            return
+        self.storage.set_state("update_notified_sha", remote_sha)
+        text = (
+            "🔄 <b>فيه تحديث جديد للبوت</b>\n"
+            "اكتب في Termux: <code>botupdate</code>"
+        )
+        if self.bot_controller is not None:
+            try:
+                await self.bot_controller.send(text)
+                return
+            except Exception:
+                pass
+        await self._send_connection_notice(text)
 
     async def _send_connection_notice(self, text: str) -> bool:
         if self.bot_controller is not None:
@@ -1424,6 +1515,7 @@ class StudentMonitorApp:
                 self.write_heartbeat()
                 await asyncio.wait_for(self._supervise_accounts(), timeout=120)
                 await self.check_connection_changes()
+                await self.maybe_check_for_update()
                 self.write_heartbeat()
                 # 1. Auto-resume timed pause if expired
                 until = self.storage.get_pause_until()

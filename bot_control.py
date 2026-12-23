@@ -515,6 +515,8 @@ class AlertBotController:
             f"{DIVIDER}\n"
             f"<b>الاتصال:</b>\n{html.escape(self.app.connection_status_text())}\n"
             f"{DIVIDER}\n"
+            f"<b>الجوال:</b>\n{html.escape(self.app.device_health_text())}\n"
+            f"{DIVIDER}\n"
             f"<b>الحسابات:</b>\n{acc_block}"
         )
 

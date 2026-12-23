@@ -685,6 +685,7 @@ class AlertBotController:
         comp = self.app.matcher.ignore_competitor_ads
         chans = self.app.get_monitor_channels()
         daily = self.app.storage.get_bool_state("daily_summary", True)
+        auto_upd = self.app.storage.get_bool_state("auto_update_enabled", True)
         min_len = self.app.get_min_message_length()
         dedup_h = self.app.get_dedup_hours()
         muted_cnt = len(self.app.storage.list_excluded_chats())
@@ -699,7 +700,8 @@ class AlertBotController:
             f"• <b>ملخص يومي (9م اليمن):</b> {'✓ مفعّل' if daily else '✕ معطّل'}\n"
             f"• <b>أقل طول للرسالة:</b> {min_len} حروف\n"
             f"• <b>منع التكرار:</b> خلال {dedup_h} ساعة\n"
-            f"• <b>مجموعات مكتومة:</b> {muted_cnt}"
+            f"• <b>مجموعات مكتومة:</b> {muted_cnt}\n"
+            f"• <b>التحديث التلقائي:</b> {'✓ مفعّل' if auto_upd else '✕ معطّل'}"
         )
         markup = {
             "inline_keyboard": [
@@ -738,7 +740,13 @@ class AlertBotController:
                     {"text": "المستبعدات", "callback_data": "fb_list"},
                 ],
                 [
+                    {
+                        "text": f"تحديث تلقائي: {'✓' if auto_upd else '✕'}",
+                        "callback_data": "tog_autoupd",
+                    },
                     {"text": "تنبيه تجريبي", "callback_data": "test_alert"},
+                ],
+                [
                     {"text": "‹ الرئيسية", "callback_data": "menu"},
                 ],
             ]
@@ -1464,6 +1472,12 @@ class AlertBotController:
         elif data == "tog_daily":
             new_val = not self.app.storage.get_bool_state("daily_summary", True)
             self.app.storage.set_bool_state("daily_summary", new_val)
+            await self.answer_cb(cb_id, "مفعّل ✓" if new_val else "معطّل ✕")
+            text, markup = self._build_settings_markup()
+            await self._nav(msg_id, text, markup)
+        elif data == "tog_autoupd":
+            new_val = not self.app.storage.get_bool_state("auto_update_enabled", True)
+            self.app.storage.set_bool_state("auto_update_enabled", new_val)
             await self.answer_cb(cb_id, "مفعّل ✓" if new_val else "معطّل ✕")
             text, markup = self._build_settings_markup()
             await self._nav(msg_id, text, markup)

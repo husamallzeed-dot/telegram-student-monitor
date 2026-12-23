@@ -478,13 +478,49 @@ class StudentMonitorApp:
         )
         return "\n".join(lines)
 
-    async def maybe_check_for_update(self) -> None:
-        """Check GitHub every ~6h; notify owner once per new version.
+    def auto_update_enabled(self) -> bool:
+        """Auto-update is ON by default; owner toggles it from the bot."""
+        return self.storage.get_bool_state("auto_update_enabled", True)
 
-        Never self-updates: the owner runs `botupdate` when ready.
+    async def maybe_report_auto_update(self) -> None:
+        """Notify the owner about a finished auto-update, once."""
+        result_file = ROOT / "logs" / "auto_update_result.json"
+        try:
+            if not result_file.exists():
+                return
+            data = json.loads(result_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        status = str(data.get("status") or "")
+        accounts = str(data.get("accounts_connected") or "")
+        if status == "success":
+            text = "✅ <b>تم تحديث البوت تلقائيًا</b> وإعادة تشغيله."
+            if accounts:
+                text += f"\nالحسابات المتصلة: {accounts}"
+        elif status == "rolled_back":
+            text = "⚠️ <b>فشل التحديث الجديد</b>، ورجع البوت تلقائيًا للإصدار السابق ويعمل."
+            # Do not retry the same broken version in a loop.
+            self.storage.set_state("auto_update_failed_sha", str(data.get("to_sha") or ""))
+        elif status == "failed":
+            text = "❌ <b>فشل التحديث والرجوع</b> — افحص Termux واكتب: <code>botupdate</code>"
+            self.storage.set_state("auto_update_failed_sha", str(data.get("to_sha") or ""))
+        else:
+            return
+        if await self._send_connection_notice(text):
+            try:
+                result_file.unlink()
+            except OSError:
+                pass
+
+    async def maybe_check_for_update(self) -> None:
+        """Check GitHub every ~30min; auto-update safely when enabled.
+
+        Offline (ls-remote fails) means: do nothing, retry next check.
+        A version that already failed once is never retried automatically.
         """
+        await self.maybe_report_auto_update()
         now = time.monotonic()
-        if now - getattr(self, "_last_update_check_monotonic", 0.0) < 6 * 3600:
+        if now - getattr(self, "_last_update_check_monotonic", 0.0) < 30 * 60:
             return
         self._last_update_check_monotonic = now
         try:
@@ -504,20 +540,37 @@ class StudentMonitorApp:
         remote_sha = parse_ls_remote(remote.stdout or "")
         if not update_available(local_sha, remote_sha):
             return
-        if self.storage.get_state("update_notified_sha") == remote_sha:
+        if self.storage.get_state("auto_update_failed_sha") == remote_sha:
             return
-        self.storage.set_state("update_notified_sha", remote_sha)
-        text = (
-            "🔄 <b>فيه تحديث جديد للبوت</b>\n"
-            "اكتب في Termux: <code>botupdate</code>"
-        )
-        if self.bot_controller is not None:
-            try:
-                await self.bot_controller.send(text)
+        if not self.auto_update_enabled():
+            if self.storage.get_state("update_notified_sha") == remote_sha:
                 return
-            except Exception:
-                pass
-        await self._send_connection_notice(text)
+            self.storage.set_state("update_notified_sha", remote_sha)
+            await self._send_connection_notice(
+                "🔄 <b>فيه تحديث جديد للبوت</b>\n"
+                "التحديث التلقائي معطّل — اكتب في Termux: <code>botupdate</code>"
+            )
+            return
+        if getattr(self, "_auto_update_started_sha", "") == remote_sha:
+            return
+        self._auto_update_started_sha = remote_sha
+        await self._send_connection_notice(
+            "🔄 <b>يحدّث البوت نفسه الآن…</b>\n"
+            "نسخة احتياطية ثم تحديث وإعادة تشغيل، وإذا فشل يرجع للإصدار السابق وحده."
+        )
+        try:
+            log_path = ROOT / "logs" / "auto_update.log"
+            log_path.parent.mkdir(exist_ok=True)
+            with log_path.open("ab") as log_fh:
+                subprocess.Popen(
+                    ["bash", str(ROOT / "auto_update.sh"), local_sha, remote_sha],
+                    cwd=str(ROOT),
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        except Exception as exc:
+            logger.warning("تعذر بدء التحديث التلقائي: %s", exc)
 
     async def _send_connection_notice(self, text: str) -> bool:
         if self.bot_controller is not None:

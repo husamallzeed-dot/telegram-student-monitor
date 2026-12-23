@@ -26,8 +26,12 @@ fi
 # pull never stops asking for a manual checkout. Keywords were backed up
 # and merged above; accounts/.env/database are untouched.
 git checkout -- '*.sh' 2>/dev/null || true
-git fetch origin main
-git pull --ff-only origin main
+if [[ "${SKIP_PULL:-}" == "1" ]]; then
+  echo "ℹ️ تخطي السحب (تحديث تلقائي/رجوع) — النسخة الحالية: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+else
+  git fetch origin main
+  git pull --ff-only origin main
+fi
 
 # Merge any custom words/excludes the user previously added via the bot
 if [[ -n "$KW_BACKUP" && -f "$KW_BACKUP" ]]; then
@@ -72,8 +76,11 @@ echo "📌 النسخة المثبّتة الآن: $(git log -n 1 --oneline)"
 echo "==> 2/3 التأكد من المكتبات..."
 "$PYTHON_BIN" -m pip install --no-cache-dir -r "$APP_DIR/requirements.txt" -q
 
-# Verify Alert Bot settings exist (optional helper)
-if [[ -f "$APP_DIR/.env" ]]; then
+# Verify Alert Bot settings exist (optional helper).
+# Auto-update must never wait for typed input or run interactive setup.
+if [[ "${AUTO_UPDATE:-}" == "1" ]]; then
+  echo "ℹ️ وضع التحديث التلقائي: تخطي الأسئلة والإعداد التفاعلي."
+elif [[ -f "$APP_DIR/.env" ]]; then
   CURRENT_BOT="$(grep -E '^ALERT_BOT_TOKEN=' "$APP_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d "[:space:]\"'" || true)"
   CURRENT_CHAT_ID="$(grep -E '^ALERT_BOT_CHAT_ID=' "$APP_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d "[:space:]\"'" || true)"
   if [[ -z "$CURRENT_BOT" ]]; then
@@ -291,7 +298,7 @@ if [[ -z "$NEW_OK" ]]; then
   exit 1
 fi
 echo "• لفحص النبض والحسابات: bash ./check_status.sh"
-echo "• لتحديث البوت لاحقًا:    botupdate"
+echo "• التحديث لاحقًا: تلقائي (أو اكتب botupdate يدويًا)"
 echo "• لمشاهدة السجل المباشر: tmux attach -t monitor"
 echo "• للخروج بدون إيقاف: Ctrl+B ثم D"
 echo "• بعد التشغيل، افتح بوت التنبيهات واضغط /menu لعرض اللوحة المطوّرة."

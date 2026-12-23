@@ -495,6 +495,8 @@ class AlertBotController:
                 f"فحص {item['messages_scanned']} · التقاط {item['alerts_caught']}"
             )
         acc_block = "\n".join(acc_lines) if acc_lines else "  —"
+        latency = getattr(self.app, "last_alert_latency_ms", None)
+        latency_line = f"• <b>سرعة آخر تنبيه:</b> {latency / 1000:.1f} ثانية\n" if latency is not None else ""
 
         return (
             f"{brand_header('الحالة')}\n"
@@ -504,6 +506,7 @@ class AlertBotController:
             f"• <b>آخر رسالة وصلت:</b> {last_msg_str}\n"
             f"• <b>آخر تنبيه:</b> {html.escape(last_alert_str)}\n"
             f"• <b>رسائل مفحوصة:</b> {self.app.messages_scanned}\n"
+            f"{latency_line}"
             f"{DIVIDER}\n"
             f"<b>اليوم:</b> {stats['today']} عميل  (تم التواصل: {stats['handled_today']})\n"
             f"<code>{progress_bar(stats['handled_today'], stats['today'])}</code>\n"
@@ -1018,7 +1021,8 @@ class AlertBotController:
         old_rows = (msg.get("reply_markup") or {}).get("inline_keyboard", [])
         msg_link = next((b.get("url") for r in old_rows for b in r if "فتح" in b.get("text", "") and b.get("url")), None)
         markup = build_alert_markup(alert_id=alert_id, chat_id=alert_chat_id, message_link=msg_link,
-                                    sender_username=None, handled=bool(row.get("handled")), feedback=feedback)
+                                    sender_username=row.get("sender_username") or None,
+                                    sender_id=row.get("sender_id"), handled=bool(row.get("handled")), feedback=feedback)
         if owner_id:
             markup["inline_keyboard"][-1][-1] = {"text": "القائمة", "callback_data": "c_menu"}
         if msg_id:
@@ -2347,8 +2351,8 @@ class AlertBotController:
             session_base,
             self.app.settings.api_id,
             self.app.settings.api_hash,
-            connection_retries=3,
-            retry_delay=5,
+            connection_retries=5,
+            retry_delay=1,
             auto_reconnect=True,
         )
         try:

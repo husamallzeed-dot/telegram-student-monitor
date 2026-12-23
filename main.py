@@ -166,8 +166,8 @@ class StudentMonitorApp:
             session,
             settings.api_id,
             settings.api_hash,
-            connection_retries=3,
-            retry_delay=5,
+            connection_retries=5,
+            retry_delay=1,
             auto_reconnect=True,
         )
         self.notifier = AlertNotifier(self.client, settings)
@@ -193,6 +193,8 @@ class StudentMonitorApp:
         self.last_message_monotonic = 0.0
         self.messages_scanned = 0
         self.total_match_ms = 0.0
+        self.last_alert_latency_ms: float | None = None
+        self.last_alert_process_ms: float | None = None
 
     # --- Dynamic settings backed by SQLite state with .env defaults ---
     def get_monitor_channels(self) -> bool:
@@ -537,6 +539,8 @@ class StudentMonitorApp:
                 "last_disconnect_at": self._last_disconnect_at,
                 "last_reconnect_at": self._last_reconnect_at,
                 "connection_pending_notices": len(self._connection_pending),
+                "last_alert_latency_ms": self.last_alert_latency_ms,
+                "last_alert_process_ms": self.last_alert_process_ms,
                 "accounts": self.accounts_status_snapshot(),
                 "bot_polling_failures": getattr(
                     self.bot_controller, "consecutive_failures", 0
@@ -587,6 +591,7 @@ class StudentMonitorApp:
 
         @acc.client.on(events.NewMessage(incoming=True))
         async def on_group_message(event: events.NewMessage.Event) -> None:
+            received_mono = time.monotonic()
             try:
                 if not self.monitoring_allowed(acc):
                     return
@@ -678,9 +683,11 @@ class StudentMonitorApp:
 
                 # Fetch sender/chat ONLY after match & dedup pass (prefer cached event properties)
                 sender = event.sender
-                if sender is None:
+                if sender is None and result.score < 8:
                     sender = await event.get_sender()
                 sender_id, sender_name, sender_username, is_bot = get_sender_info(sender)
+                if sender_id is None:
+                    sender_id = event.sender_id
 
                 if self.settings.ignore_bots and is_bot:
                     return
@@ -688,7 +695,7 @@ class StudentMonitorApp:
                     return
 
                 chat = event.chat
-                if chat is None:
+                if chat is None and result.score < 8:
                     chat = await event.get_chat()
                 chat_title = getattr(chat, "title", None) or str(chat_id)
                 message_link = build_message_link(chat, event.id)
@@ -727,6 +734,7 @@ class StudentMonitorApp:
                     chat_id=chat_id,
                     message_link=message_link,
                     sender_username=sender_username,
+                    sender_id=sender_id,
                     handled=False,
                 )
 
@@ -742,6 +750,15 @@ class StudentMonitorApp:
                         reply_markup=markup,
                         fallback_client=acc.client,
                     )
+                self.last_alert_process_ms = round((time.monotonic() - received_mono) * 1000, 1)
+                event_date = getattr(event, "date", None)
+                if event_date is not None:
+                    try:
+                        self.last_alert_latency_ms = round(
+                            max(0.0, (datetime.now(timezone.utc) - event_date).total_seconds() * 1000), 1
+                        )
+                    except Exception:
+                        pass
                 logger.info(
                     "عميل جديد [%s] | %s | %s | %s (%d/10) | %s",
                     acc.label,
@@ -1022,8 +1039,8 @@ class StudentMonitorApp:
             session_base,
             self.settings.api_id,
             self.settings.api_hash,
-            connection_retries=3,
-            retry_delay=5,
+            connection_retries=5,
+            retry_delay=1,
             auto_reconnect=True,
         )
         try:
@@ -1250,7 +1267,7 @@ class StudentMonitorApp:
                         primary.next_reconnect_monotonic = 0.0
                     else:
                         primary.reconnect_attempts += 1
-                        delay = min(60, 10 * (2 ** min(primary.reconnect_attempts - 1, 3)))
+                        delay = min(30, 2 * (2 ** min(primary.reconnect_attempts - 1, 4)))
                         primary.next_reconnect_monotonic = time.monotonic() + delay
                         logger.warning("%s (محاولة أخرى بعد %ds)", reason, delay)
                     continue
@@ -1259,7 +1276,7 @@ class StudentMonitorApp:
                 else:
                     attempts, _ = self._account_retry_state.get(key, (0, 0.0))
                     attempts += 1
-                    delay = min(60, 10 * (2 ** min(attempts - 1, 3)))
+                    delay = min(30, 2 * (2 ** min(attempts - 1, 4)))
                     self._account_retry_state[key] = (
                         attempts,
                         time.monotonic() + delay,
@@ -1339,7 +1356,11 @@ class StudentMonitorApp:
                 raise
             except Exception as exc:
                 logger.warning("خطأ في مراقب النشاط: %s", exc)
-            await asyncio.sleep(30)
+            any_down = any(
+                acc.enabled and not acc.client.is_connected()
+                for acc in self.accounts.values()
+            )
+            await asyncio.sleep(3 if any_down else 10)
 
     async def run(self) -> None:
         self.write_heartbeat()

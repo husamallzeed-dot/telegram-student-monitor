@@ -69,13 +69,21 @@ def build_alert_markup(
     chat_id: int,
     message_link: str | None,
     sender_username: str | None,
+    sender_id: int | None = None,
     handled: bool = False,
     feedback: str = "",
 ) -> dict[str, Any]:
-    del sender_username
     rows: list[list[dict[str, str]]] = []
+    # Fastest path to the client first: open the request, then message them.
+    top: list[dict[str, str]] = []
     if message_link:
-        rows.append([{"text": "فتح الرسالة", "url": message_link}])
+        top.append({"text": "فتح الرسالة", "url": message_link})
+    if sender_username:
+        top.append({"text": "مراسلة العميل", "url": f"https://t.me/{sender_username.lstrip('@')}"})
+    elif sender_id:
+        top.append({"text": "مراسلة العميل", "url": f"tg://user?id={int(sender_id)}"})
+    if top:
+        rows.append(top)
     done_label = "تم التواصل ✓" if handled else "تم التواصل"
     done_data = f"undone:{alert_id}:{chat_id}" if handled else f"done:{alert_id}:{chat_id}"
     if feedback == "negative":

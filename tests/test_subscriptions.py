@@ -181,6 +181,33 @@ class TestSubscriptions(unittest.TestCase):
             finally:
                 app.storage.close()
 
+    def test_non_owner_start_variants_show_client_menu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = make_app(tmp)
+            try:
+                ctl = AlertBotController(app)
+                ctl.set_owner_chat_id("999")
+                sent = []
+
+                async def fake_send(text, *, reply_markup=None, chat_id=None):
+                    sent.append((str(chat_id), text, reply_markup))
+                    return {"ok": True}
+
+                ctl.send = fake_send  # type: ignore[method-assign]
+                for text in ("/start", "/start@student_monitor_bot", "./start"):
+                    asyncio.run(ctl._handle_message({
+                        "message_id": 1,
+                        "text": text,
+                        "chat": {"id": 111, "type": "private"},
+                        "from": {"id": 111, "first_name": "عميل"},
+                    }))
+                self.assertEqual([c for c, _, _ in sent], ["111", "111", "111"])
+                self.assertTrue(all("حسابك" in t for _, t, _ in sent))
+                self.assertTrue(all(m and m.get("inline_keyboard") for _, _, m in sent))
+                self.assertIsNotNone(app.storage.get_client(111))
+            finally:
+                app.storage.close()
+
     def test_client_alert_goes_only_to_client_chat(self):
         settings = Settings(api_id=1, api_hash="test", alert_bot_token="tok",
                             alert_bot_chat_id="999")

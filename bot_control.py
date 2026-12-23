@@ -320,6 +320,7 @@ class AlertBotController:
 
     async def register_commands(self) -> None:
         commands = [
+            {"command": "start", "description": "بدء / فتح القائمة"},
             {"command": "menu", "description": "فتح لوحة التحكم"},
             {"command": "status", "description": "حالة المراقبة والأداء"},
             {"command": "summary", "description": "ملخص آخر 24 ساعة"},
@@ -1648,6 +1649,9 @@ class AlertBotController:
         from_id = str(sender.get("id", ""))
         msg_id = msg.get("message_id", 0)
         text = (msg.get("text") or "").strip()
+        # Users sometimes type "./start" (as in Termux) instead of "/start".
+        if text.startswith("./"):
+            text = "/" + text[2:].lstrip()
         if not text or chat.get("type") not in {None, "private"}:
             return
 

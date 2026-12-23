@@ -55,6 +55,7 @@ class Settings:
     ignore_bots: bool = True
     ignore_self: bool = True
     ignore_competitor_ads: bool = True
+    filter_strictness: str = "balanced"  # "strict", "balanced", "broad"
     keywords_file: Path = Path("keywords.json")
     db_path: Path = Path("monitor.db")
     log_level: str = "INFO"
@@ -96,6 +97,10 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
     if monitor_mode not in {"all", "whitelist"}:
         raise ValueError("قيمة MONITOR_MODE يجب أن تكون 'all' أو 'whitelist'.")
 
+    filter_strictness = os.getenv("FILTER_STRICTNESS", "balanced").strip().lower()
+    if filter_strictness not in {"strict", "balanced", "broad"}:
+        filter_strictness = "balanced"
+
     return Settings(
         api_id=int(api_id_raw),
         api_hash=api_hash,
@@ -113,6 +118,7 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
         ignore_bots=_parse_bool(os.getenv("IGNORE_BOTS"), True),
         ignore_self=_parse_bool(os.getenv("IGNORE_SELF"), True),
         ignore_competitor_ads=_parse_bool(os.getenv("IGNORE_COMPETITOR_ADS"), True),
+        filter_strictness=filter_strictness,
         keywords_file=Path(os.getenv("KEYWORDS_FILE", "keywords.json")),
         db_path=Path(os.getenv("DB_PATH", "monitor.db")),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",

@@ -3,24 +3,36 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from telethon import TelegramClient, events, utils
+from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 from telethon.tl.types import Channel, User
 
 from bot_control import AlertBotController, main_menu_markup
 from config import Settings, load_settings
-from matcher import StudentLeadMatcher
+from matcher import STRICTNESS_LABELS, VALID_STRICTNESS, StudentLeadMatcher
 from notifier import AlertNotifier, build_alert_markup, format_alert_html
 from storage import AlertStorage
+from ui import (
+    YEMEN_TZ,
+    TermuxColorFormatter,
+    bold,
+    emerald,
+    muted,
+    progress_bar,
+    render_startup_banner,
+    teal,
+)
 
 logger = logging.getLogger("student_monitor")
-YEMEN_TZ = timezone(timedelta(hours=3))
+ROOT = Path(__file__).resolve().parent
 
 
 def setup_logging(level_name: str) -> None:
@@ -28,21 +40,20 @@ def setup_logging(level_name: str) -> None:
     logs_dir.mkdir(exist_ok=True)
     level = getattr(logging, level_name.upper(), logging.INFO)
 
-    formatter = logging.Formatter(
+    console = logging.StreamHandler()
+    console.setFormatter(TermuxColorFormatter())
+
+    file_formatter = logging.Formatter(
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-
-    console = logging.StreamHandler()
-    console.setFormatter(formatter)
-
     file_handler = RotatingFileHandler(
         logs_dir / "monitor.log",
         maxBytes=5 * 1024 * 1024,
         backupCount=3,
         encoding="utf-8",
     )
-    file_handler.setFormatter(formatter)
+    file_handler.setFormatter(file_formatter)
 
     root = logging.getLogger()
     root.setLevel(level)
@@ -101,6 +112,11 @@ class ManagedAccount:
     user_id: int | None = None
     username: str = ""
     display_name: str = ""
+    enabled: bool = True
+    messages_scanned: int = 0
+    alerts_caught: int = 0
+    last_message_monotonic: float = 0.0
+    handler_registered: bool = False
 
 
 class StudentMonitorApp:
@@ -110,9 +126,16 @@ class StudentMonitorApp:
         ignore_comp = self.storage.get_bool_state(
             "ignore_competitor_ads", settings.ignore_competitor_ads
         )
+        saved_strictness = self.storage.get_state("filter_strictness", "").strip().lower()
+        effective_strictness = (
+            saved_strictness
+            if saved_strictness in VALID_STRICTNESS
+            else settings.filter_strictness
+        )
         self.matcher = StudentLeadMatcher(
             keywords_file=settings.keywords_file,
             ignore_competitor_ads=ignore_comp,
+            strictness=effective_strictness,
         )
         session = (
             StringSession(settings.session_string)
@@ -133,6 +156,7 @@ class StudentMonitorApp:
         )
         self.accounts: dict[str, ManagedAccount] = {}
         self.me_id: int | None = None
+        self.account_warnings: list[str] = []
 
         # Runtime activity metrics
         self.started_monotonic = time.monotonic()
@@ -150,6 +174,23 @@ class StudentMonitorApp:
     def get_dedup_hours(self) -> int:
         return max(1, self.storage.get_int_state("dedup_hours", self.settings.dedup_hours))
 
+    def get_strictness(self) -> str:
+        val = self.storage.get_state("filter_strictness", "").strip().lower()
+        if val in VALID_STRICTNESS:
+            return val
+        return self.matcher.strictness
+
+    def set_strictness(self, mode: str) -> bool:
+        if not self.matcher.set_strictness(mode):
+            return False
+        self.storage.set_state("filter_strictness", mode)
+        return True
+
+    def active_accounts_count(self) -> int:
+        return sum(
+            1 for a in self.accounts.values() if a.enabled and a.client.is_connected()
+        )
+
     def _should_monitor_chat(self, chat_id: int, is_channel: bool) -> bool:
         if is_channel and not self.get_monitor_channels():
             return False
@@ -162,105 +203,128 @@ class StudentMonitorApp:
         return True
 
     def _register_account_handlers(self, acc: ManagedAccount) -> None:
+        if acc.handler_registered:
+            return
+        acc.handler_registered = True
+
         @acc.client.on(events.NewMessage(incoming=True))
         async def on_group_message(event: events.NewMessage.Event) -> None:
-            if not (event.is_group or event.is_channel):
-                return
-            if self.storage.is_paused():
-                return
+            try:
+                if not acc.enabled:
+                    return
+                if not (event.is_group or event.is_channel):
+                    return
+                if self.storage.is_paused():
+                    return
 
-            self.last_message_monotonic = time.monotonic()
+                now_mono = time.monotonic()
+                self.last_message_monotonic = now_mono
+                acc.last_message_monotonic = now_mono
 
-            text = (event.raw_text or "").strip()
-            min_len = self.get_min_message_length()
-            if not text or len(text) < min_len:
-                return
+                text = (event.raw_text or "").strip()
+                min_len = self.get_min_message_length()
+                if not text or len(text) < min_len:
+                    return
 
-            chat_id = event.chat_id
-            if isinstance(self.settings.alert_target, int) and chat_id == self.settings.alert_target:
-                return
-            is_broadcast_channel = bool(event.is_channel and not event.is_group)
-            if not self._should_monitor_chat(chat_id, is_channel=is_broadcast_channel):
-                return
+                chat_id = event.chat_id
+                if isinstance(self.settings.alert_target, int) and chat_id == self.settings.alert_target:
+                    return
+                is_broadcast_channel = bool(event.is_channel and not event.is_group)
+                if not self._should_monitor_chat(chat_id, is_channel=is_broadcast_channel):
+                    return
 
-            # Fast zero-network self check before matching
-            if self.settings.ignore_self and acc.user_id and event.sender_id == acc.user_id:
-                return
+                # Fast zero-network self check before matching
+                if self.settings.ignore_self and acc.user_id and event.sender_id == acc.user_id:
+                    return
 
-            # Match FIRST using pre-compiled regexes (avoids network lookup on 99% of chatter!)
-            t0 = time.perf_counter()
-            result = self.matcher.match(text, min_length=min_len)
-            self.total_match_ms += (time.perf_counter() - t0) * 1000.0
-            self.messages_scanned += 1
-            if not result.matched:
-                if result.excluded_reason:
-                    logger.debug("تم استبعاد رسالة في %s (%s)", chat_id, result.excluded_reason)
-                return
+                # Match FIRST using pre-compiled regexes (avoids network lookup on 99% of chatter!)
+                t0 = time.perf_counter()
+                result = self.matcher.match(
+                    text,
+                    min_length=min_len,
+                    strictness=self.get_strictness(),
+                )
+                self.total_match_ms += (time.perf_counter() - t0) * 1000.0
+                self.messages_scanned += 1
+                acc.messages_scanned += 1
+                if not result.matched:
+                    if result.excluded_reason:
+                        logger.debug("استبعاد في %s (%s)", chat_id, result.excluded_reason)
+                    return
 
-            dedup_h = self.get_dedup_hours()
-            if self.storage.is_duplicate(text, dedup_h):
-                logger.debug("تم تجاهل رسالة مكررة في %s", chat_id)
-                return
+                dedup_h = self.get_dedup_hours()
+                if self.storage.is_duplicate(text, dedup_h):
+                    logger.debug("رسالة مكررة في %s (%s)", chat_id, acc.label)
+                    return
 
-            # Fetch sender/chat ONLY after match & dedup pass (prefer cached event properties)
-            sender = event.sender
-            if sender is None:
-                sender = await event.get_sender()
-            sender_id, sender_name, sender_username, is_bot = get_sender_info(sender)
+                # Fetch sender/chat ONLY after match & dedup pass (prefer cached event properties)
+                sender = event.sender
+                if sender is None:
+                    sender = await event.get_sender()
+                sender_id, sender_name, sender_username, is_bot = get_sender_info(sender)
 
-            if self.settings.ignore_bots and is_bot:
-                return
-            if self.settings.ignore_self and acc.user_id and sender_id == acc.user_id:
-                return
+                if self.settings.ignore_bots and is_bot:
+                    return
+                if self.settings.ignore_self and acc.user_id and sender_id == acc.user_id:
+                    return
 
-            chat = event.chat
-            if chat is None:
-                chat = await event.get_chat()
-            chat_title = getattr(chat, "title", None) or str(chat_id)
-            message_link = build_message_link(chat, event.id)
+                chat = event.chat
+                if chat is None:
+                    chat = await event.get_chat()
+                chat_title = getattr(chat, "title", None) or str(chat_id)
+                message_link = build_message_link(chat, event.id)
 
-            alert_id = self.storage.record_alert(
-                chat_id=chat_id,
-                chat_title=chat_title,
-                sender_id=sender_id,
-                sender_name=sender_name,
-                sender_username=sender_username,
-                message_id=event.id,
-                message_link=message_link,
-                categories=result.categories,
-                keywords=(result.strong_phrases + result.keywords),
-                confidence=result.confidence,
-                message_text=text,
-            )
+                acc_label = acc.label if len(self.accounts) > 1 else ""
+                alert_id = self.storage.record_alert(
+                    chat_id=chat_id,
+                    chat_title=chat_title,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    sender_username=sender_username,
+                    message_id=event.id,
+                    message_link=message_link,
+                    categories=result.categories,
+                    keywords=(result.strong_phrases + result.keywords),
+                    confidence=result.confidence,
+                    message_text=text,
+                    account_label=acc.label,
+                )
+                acc.alerts_caught += 1
 
-            acc_label = acc.label if len(self.accounts) > 1 else ""
-            alert_html = format_alert_html(
-                chat_title=chat_title,
-                sender_name=sender_name,
-                sender_id=sender_id,
-                sender_username=sender_username,
-                message_text=text,
-                message_link=message_link,
-                result=result,
-                account_label=acc_label,
-            )
-            markup = build_alert_markup(
-                alert_id=alert_id,
-                chat_id=chat_id,
-                message_link=message_link,
-                sender_username=sender_username,
-                handled=False,
-            )
+                alert_html = format_alert_html(
+                    chat_title=chat_title,
+                    sender_name=sender_name,
+                    sender_id=sender_id,
+                    sender_username=sender_username,
+                    message_text=text,
+                    message_link=message_link,
+                    result=result,
+                    account_label=acc_label,
+                )
+                markup = build_alert_markup(
+                    alert_id=alert_id,
+                    chat_id=chat_id,
+                    message_link=message_link,
+                    sender_username=sender_username,
+                    handled=False,
+                )
 
-            await self.notifier.send_alert(alert_html, reply_markup=markup)
-            logger.info(
-                "تم التقاط عميل محتمل | الحساب=%s | المجموعة=%s | المرسل=%s | الدقة=%s | التصنيف=%s",
-                acc.label,
-                chat_title,
-                sender_name,
-                result.confidence,
-                ",".join(result.categories),
-            )
+                await self.notifier.send_alert(alert_html, reply_markup=markup)
+                logger.info(
+                    "عميل جديد [%s] | %s | %s | %s (%d/10) | %s",
+                    acc.label,
+                    chat_title,
+                    sender_name,
+                    result.confidence,
+                    result.score,
+                    " · ".join(result.categories),
+                )
+            except FloodWaitError as exc:
+                logger.warning("FloodWait للحساب %s: الانتظار %ds", acc.label, exc.seconds)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("خطأ أثناء معالجة رسالة في الحساب %s: %s", acc.label, exc)
 
     def _register_primary_commands(self) -> None:
         # Private admin commands strictly inside Saved Messages (legacy backup)
@@ -281,9 +345,11 @@ class StudentMonitorApp:
                 state_str = "⏸ متوقف مؤقتًا" if self.storage.is_paused() else "🟢 يعمل ويراقب"
                 mode_str = "مجموعات محددة فقط" if self.settings.monitor_mode == "whitelist" else "كل المجموعات"
                 delivery_str = "بوت التنبيهات (Bot API)" if self.notifier.use_alert_bot else f"تلجرام ({self.settings.alert_target})"
+                strict_str = STRICTNESS_LABELS.get(self.get_strictness(), self.get_strictness())
                 msg = (
                     f"📊 <b>حالة البوت:</b> {state_str}\n"
-                    f"📲 <b>الحسابات النشطة:</b> {len(self.accounts)}\n"
+                    f"📲 <b>الحسابات النشطة:</b> {self.active_accounts_count()}/{len(self.accounts)}\n"
+                    f"🎯 <b>مستوى الدقة:</b> {html.escape(strict_str)}\n"
                     f"👀 <b>وضع المراقبة:</b> {mode_str}\n"
                     f"🔔 <b>التنبيهات عبر:</b> {html.escape(delivery_str)}\n"
                     f"📅 <b>تنبيهات اليوم (UTC):</b> {stats['today']}\n"
@@ -374,13 +440,17 @@ class StudentMonitorApp:
                 if not arg:
                     await event.reply("الاستخدام: <code>.test نص الرسالة</code>", parse_mode="html")
                     return
-                res = self.matcher.match(arg, min_length=self.get_min_message_length())
+                res = self.matcher.match(
+                    arg,
+                    min_length=self.get_min_message_length(),
+                    strictness=self.get_strictness(),
+                )
                 if res.matched:
                     await event.reply(
-                        f"✅ <b>مطابقة!</b> الدقة: <b>{html.escape(res.confidence)}</b>\n"
+                        f"✅ <b>مطابقة!</b> ({res.score}/10) — الدقة: <b>{html.escape(res.confidence)}</b>\n"
                         f"التصنيف: {html.escape(' • '.join(res.categories))}\n"
                         f"الكلمات: {html.escape('، '.join(res.strong_phrases + res.keywords))}\n"
-                        f"كلمات الطلب: {html.escape('، '.join(res.intent_words) or 'عبارة قوية مباشرة')}",
+                        f"التفصيل: {html.escape(res.score_breakdown or '—')}",
                         parse_mode="html",
                     )
                 else:
@@ -396,6 +466,7 @@ class StudentMonitorApp:
         user_id: int | None,
         username: str,
         display_name: str,
+        enabled: bool = True,
     ) -> None:
         key = f"sec_{db_id}"
         acc = ManagedAccount(
@@ -407,10 +478,19 @@ class StudentMonitorApp:
             user_id=user_id,
             username=username,
             display_name=display_name,
+            enabled=enabled,
         )
         self.accounts[key] = acc
         self._register_account_handlers(acc)
-        logger.info("تم تفعيل حساب مراقبة إضافي: %s (ID=%s)", label, user_id)
+        logger.info("تم تفعيل حساب مراقبة إضافي: %s (ID=%s | نشط=%s)", label, user_id, enabled)
+
+    def set_secondary_account_enabled(self, db_id: int, enabled: bool) -> bool:
+        key = f"sec_{db_id}"
+        ok = self.storage.set_account_enabled(db_id, enabled)
+        acc = self.accounts.get(key)
+        if acc is not None:
+            acc.enabled = enabled
+        return ok
 
     async def remove_secondary_account(self, db_id: int) -> bool:
         key = f"sec_{db_id}"
@@ -434,43 +514,79 @@ class StudentMonitorApp:
             return True
         return False
 
-    async def _load_saved_secondary_accounts(self) -> None:
-        for row in self.storage.list_accounts():
-            session_base = row["session_path"]
-            session_file = Path(f"{session_base}.session")
-            if not session_file.exists():
-                logger.warning("ملف الجلسة غير موجود للحساب الإضافي: %s", row["label"])
-                continue
-            client = TelegramClient(
-                session_base,
-                self.settings.api_id,
-                self.settings.api_hash,
-                connection_retries=-1,
-                retry_delay=5,
-                auto_reconnect=True,
+    async def _connect_secondary_row(self, row: dict) -> tuple[bool, str]:
+        db_id = int(row["id"])
+        key = f"sec_{db_id}"
+        existing = self.accounts.get(key)
+        if existing is not None and existing.client.is_connected():
+            existing.enabled = bool(row.get("enabled", 1))
+            return True, ""
+
+        session_base = row["session_path"]
+        session_file = Path(f"{session_base}.session")
+        if not session_file.exists():
+            # Fallback relative to ROOT in case cwd changed
+            alt_base = str(ROOT / session_base)
+            if Path(f"{alt_base}.session").exists():
+                session_base = alt_base
+                session_file = Path(f"{alt_base}.session")
+            else:
+                return False, f"ملف الجلسة مفقود للحساب «{row['label']}»"
+
+        client = TelegramClient(
+            session_base,
+            self.settings.api_id,
+            self.settings.api_hash,
+            connection_retries=-1,
+            retry_delay=5,
+            auto_reconnect=True,
+        )
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                return False, f"انتهت صلاحية جلسة الحساب «{row['label']}» — احذفه وأعد إضافته."
+            me = await client.get_me()
+            name = " ".join(p for p in (me.first_name, me.last_name) if p).strip() or row["display_name"]
+            await self.attach_secondary_account(
+                db_id=db_id,
+                label=row["label"],
+                client=client,
+                user_id=me.id,
+                username=me.username or "",
+                display_name=name,
+                enabled=bool(row.get("enabled", 1)),
             )
+            return True, ""
+        except Exception as exc:
             try:
-                await client.connect()
-                if not await client.is_user_authorized():
-                    logger.warning("جلسة الحساب الإضافي منتهية: %s", row["label"])
-                    await client.disconnect()
-                    continue
-                me = await client.get_me()
-                name = " ".join(p for p in (me.first_name, me.last_name) if p).strip() or row["display_name"]
-                await self.attach_secondary_account(
-                    db_id=int(row["id"]),
-                    label=row["label"],
-                    client=client,
-                    user_id=me.id,
-                    username=me.username or "",
-                    display_name=name,
-                )
-            except Exception as exc:
-                logger.warning("تعذر تشغيل الحساب الإضافي %s: %s", row["label"], exc)
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
+                await client.disconnect()
+            except Exception:
+                pass
+            return False, f"تعذر تشغيل الحساب «{row['label']}»: {exc}"
+
+    async def _load_saved_secondary_accounts(self) -> None:
+        self.account_warnings.clear()
+        for row in self.storage.list_all_accounts():
+            ok, reason = await self._connect_secondary_row(row)
+            if not ok and reason:
+                logger.warning("%s", reason)
+                self.account_warnings.append(reason)
+
+    async def reconnect_all_accounts(self) -> tuple[int, list[str]]:
+        warnings: list[str] = []
+        reconnected = 0
+        for row in self.storage.list_all_accounts():
+            key = f"sec_{int(row['id'])}"
+            existing = self.accounts.get(key)
+            if existing is not None and existing.client.is_connected():
+                continue
+            ok, reason = await self._connect_secondary_row(row)
+            if ok:
+                reconnected += 1
+            elif reason:
+                warnings.append(reason)
+        return reconnected, warnings
 
     async def _activity_watchdog(self) -> None:
         while True:
@@ -482,7 +598,7 @@ class StudentMonitorApp:
                     self.storage.set_pause_until(None)
                     if self.bot_controller is not None:
                         await self.bot_controller.send(
-                            "🟢 انتهت مدة الإيقاف المؤقت — تم استئناف المراقبة تلقائياً!",
+                            "🟢 <b>انتهت مدة الإيقاف المؤقت</b>\nتم استئناف المراقبة على جميع الحسابات تلقائياً!",
                             reply_markup=main_menu_markup(False),
                         )
 
@@ -516,6 +632,7 @@ class StudentMonitorApp:
             user_id=me.id,
             username=me.username or "",
             display_name=display_name,
+            enabled=True,
         )
         self.accounts["primary"] = primary
         self._register_account_handlers(primary)
@@ -523,31 +640,51 @@ class StudentMonitorApp:
 
         await self._load_saved_secondary_accounts()
 
+        stats = self.storage.get_stats()
+        strict_label = STRICTNESS_LABELS.get(self.get_strictness(), self.get_strictness())
+        delivery_str = (
+            "بوت التنبيهات (Bot API)"
+            if self.settings.has_alert_bot_token
+            else f"الرسائل المحفوظة ({self.settings.alert_target})"
+        )
+        print(
+            render_startup_banner(
+                accounts_active=self.active_accounts_count(),
+                accounts_total=len(self.storage.list_all_accounts()) + 1,
+                monitor_mode=self.settings.monitor_mode,
+                strictness_label=strict_label,
+                delivery_mode=delivery_str,
+                kw_stats=self.matcher.stats(),
+                today_alerts=stats["today"],
+                total_alerts=stats["total"],
+            )
+        )
         logger.info(
-            "تم الاتصال بنجاح بالحساب: %s (@%s | ID=%s) | إجمالي الحسابات=%d",
+            "متصل: %s (@%s | ID=%s) | الحسابات النشطة: %d",
             display_name,
             me.username or "-",
             me.id,
-            len(self.accounts),
+            self.active_accounts_count(),
         )
-        logger.info("وضع المراقبة: %s | الاستمرار طوال اليوم مفعل...", self.settings.monitor_mode)
 
         bg_tasks: list[asyncio.Task[None]] = [asyncio.create_task(self._activity_watchdog())]
         if self.bot_controller is not None:
             effective_chat_id = self.settings.alert_bot_chat_id.strip() or str(me.id)
             if not self.settings.alert_bot_chat_id.strip():
-                logger.info(
-                    "ALERT_BOT_CHAT_ID غير مضبوط — تم استخدام معرف حسابك تلقائياً: %s",
-                    effective_chat_id,
-                )
+                logger.info("استخدام معرف حسابك تلقائياً لبوت التنبيهات: %s", effective_chat_id)
             self.notifier.set_alert_bot_chat_id(effective_chat_id)
             self.bot_controller.set_owner_chat_id(effective_chat_id)
 
             banner_ok, bot_username = await self.bot_controller.send_startup_banner()
-            if not banner_ok:
+            if banner_ok and self.account_warnings:
+                warn_lines = "\n".join(f"• {html.escape(w)}" for w in self.account_warnings)
+                await self.bot_controller.send(
+                    f"⚠️ <b>تنبيه بخصوص الحسابات الإضافية:</b>\n\n{warn_lines}"
+                )
+            elif not banner_ok:
                 bot_hint = f"@{bot_username}" if bot_username else "بوت التنبيهات"
                 logger.warning(
-                    "تعذر إرسال لوحة التحكم عبر %s — افتح البوت واضغط Start مرة واحدة لتفعيل الأزرار ونقل التنبيهات من الرسائل المحفوظة.",
+                    "تعذر إرسال لوحة التحكم عبر %s — افتح البوت واضغط Start مرة واحدة لتفعيل الأزرار.",
                     bot_hint,
                 )
                 try:
@@ -570,9 +707,7 @@ class StudentMonitorApp:
 
             bg_tasks.append(asyncio.create_task(self.bot_controller.run()))
         else:
-            logger.info(
-                "ملاحظة: ALERT_BOT_TOKEN غير مضبوط — التنبيهات ستصل للرسائل المحفوظة بدون أزرار تحكم."
-            )
+            logger.info("ALERT_BOT_TOKEN غير مضبوط — التنبيهات ستصل للرسائل المحفوظة.")
 
         try:
             await self.client.run_until_disconnected()
@@ -592,7 +727,45 @@ class StudentMonitorApp:
             self.storage.close()
 
 
+def print_status_snapshot() -> None:
+    """Print a clean Termux status card directly from SQLite and keywords.json."""
+    settings = load_settings()
+    storage = AlertStorage(settings.db_path)
+    try:
+        saved_strict = storage.get_state("filter_strictness", "").strip().lower()
+        strict = saved_strict if saved_strict in VALID_STRICTNESS else settings.filter_strictness
+        matcher = StudentLeadMatcher(settings.keywords_file, strictness=strict)
+        stats = storage.get_stats()
+        summary = storage.get_daily_summary(24)
+        extra_accounts = storage.list_all_accounts()
+        paused = storage.is_paused()
+        state_badge = "متوقف مؤقتاً" if paused else "مفعّل (يعمل بالخلفية)"
+        print(
+            render_startup_banner(
+                accounts_active=1 + sum(1 for a in extra_accounts if a.get("enabled")),
+                accounts_total=1 + len(extra_accounts),
+                monitor_mode=settings.monitor_mode,
+                strictness_label=STRICTNESS_LABELS.get(strict, strict),
+                delivery_mode="Bot API" if settings.has_alert_bot_token else "Saved Messages",
+                kw_stats=matcher.stats(),
+                today_alerts=stats["today"],
+                total_alerts=stats["total"],
+            )
+        )
+        print(f"  {muted('الحالة')}   : {emerald(state_badge)}")
+        print(f"  {muted('آخر 24س')}  : {bold(str(summary['count']))} عميل · متابعة {progress_bar(summary['handled'], summary['count'])}")
+        if summary["top_categories"]:
+            cats = " · ".join(f"{c} ({n})" for c, n in summary["top_categories"][:4])
+            print(f"  {muted('التصنيف')}  : {teal(cats)}")
+        print("")
+    finally:
+        storage.close()
+
+
 async def main() -> None:
+    if "--status" in sys.argv[1:]:
+        print_status_snapshot()
+        return
     settings = load_settings()
     setup_logging(settings.log_level)
     app = StudentMonitorApp(settings)

@@ -37,6 +37,7 @@ def _write_env(values: dict[str, str]) -> None:
         f"IGNORE_BOTS={values.get('IGNORE_BOTS', 'true')}",
         f"IGNORE_SELF={values.get('IGNORE_SELF', 'true')}",
         f"IGNORE_COMPETITOR_ADS={values.get('IGNORE_COMPETITOR_ADS', 'true')}",
+        f"FILTER_STRICTNESS={values.get('FILTER_STRICTNESS', 'balanced')}",
         f"KEYWORDS_FILE={values.get('KEYWORDS_FILE', 'keywords.json')}",
         f"DB_PATH={values.get('DB_PATH', 'monitor.db')}",
         f"LOG_LEVEL={values.get('LOG_LEVEL', 'INFO')}",

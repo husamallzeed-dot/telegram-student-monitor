@@ -77,18 +77,18 @@ class TestArabicMatcher(unittest.TestCase):
                 self.assertFalse(res.matched, f"Expected non-match for: {text}")
 
     def test_add_and_remove_keyword_persistence(self) -> None:
-        self.assertTrue(self.matcher.add_keyword("سيميولينك", category="مشاريع"))
-        self.assertFalse(self.matcher.add_keyword("سيميولينك", category="مشاريع"))
+        self.assertTrue(self.matcher.add_keyword("لابفيو", category="مشاريع"))
+        self.assertFalse(self.matcher.add_keyword("لابفيو", category="مشاريع"))
 
         reloaded = StudentLeadMatcher(self.kw_path)
-        res = reloaded.match("احتاج مساعدة في سيميولينك")
+        res = reloaded.match("احتاج مساعدة في لابفيو")
         self.assertTrue(res.matched)
 
-        removed = reloaded.remove_keyword("سيميولينك")
+        removed = reloaded.remove_keyword("لابفيو")
         self.assertEqual(removed, ["مشاريع"])
 
         reloaded2 = StudentLeadMatcher(self.kw_path)
-        res2 = reloaded2.match("احتاج مساعدة في سيميولينك")
+        res2 = reloaded2.match("احتاج مساعدة في لابفيو")
         self.assertFalse(res2.matched)
 
     def test_add_and_remove_exclude_persistence(self) -> None:
@@ -210,6 +210,149 @@ class TestStorageAndSettings(unittest.TestCase):
         )
         self.assertTrue(s_both.has_alert_bot_token)
         self.assertTrue(s_both.use_alert_bot)
+
+
+class TestUpgradedAccuracyAndUI(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.kw_path = Path(self.tmpdir.name) / "keywords.json"
+        shutil.copy(DEFAULT_KEYWORDS, self.kw_path)
+        self.matcher = StudentLeadMatcher(self.kw_path, ignore_competitor_ads=True)
+        self.storage = AlertStorage(Path(self.tmpdir.name) / "upgrade.db")
+
+    def tearDown(self) -> None:
+        self.storage.close()
+        self.tmpdir.cleanup()
+
+    def test_dialect_attached_pronouns_match(self) -> None:
+        leads = [
+            "مين يسويلي عرض بوربوينت قبل بكرة؟",
+            "احد يحللي واجب الاحصاء بمقابل",
+            "ابغى شخص يصمملي بوستر للمشروع",
+            "ممكن احد يشرحلي مادة الخوارزميات؟",
+            "مطلوب مبرمج فلاتر لتطبيق بسيط",
+        ]
+        for text in leads:
+            with self.subTest(text=text):
+                res = self.matcher.match(text)
+                self.assertTrue(res.matched, f"Expected dialect lead match: {text}")
+                self.assertIn("عالية", res.confidence)
+
+    def test_rejects_student_chatter_and_ambiguous_noise(self) -> None:
+        noise = [
+            "شباب متى الاختبار ضروري بالله",
+            "مين يعرف متى حفل التخرج؟",
+            "احد يعرف موقع الجامعة للتسجيل",
+            "ابي ملخص مادة الكيمياء اللي عنده يرسله",
+            "احد عنده تجميعات الفاينل؟",
+            "ضروري متى الكويز بكرة؟",
+            "محتاج اعرف قاعة الاختبار وين",
+        ]
+        for text in noise:
+            with self.subTest(text=text):
+                res = self.matcher.match(text, strictness="balanced")
+                self.assertFalse(res.matched, f"Expected rejection in balanced mode: {text}")
+                self.assertTrue(bool(res.excluded_reason))
+
+    def test_strictness_modes(self) -> None:
+        soft_msg = "احتاج مساعدة في فاينل الرياضيات"
+        self.assertFalse(self.matcher.match(soft_msg, strictness="strict").matched)
+        self.assertFalse(self.matcher.match(soft_msg, strictness="balanced").matched)
+        self.assertTrue(self.matcher.match(soft_msg, strictness="broad").matched)
+
+        direct_msg = "احتاج احد يحللي واجب بايثون بمقابل"
+        self.assertTrue(self.matcher.match(direct_msg, strictness="strict").matched)
+        self.assertTrue(self.matcher.match(direct_msg, strictness="balanced").matched)
+        self.assertTrue(self.matcher.match(direct_msg, strictness="broad").matched)
+
+    def test_arabic_digit_phones_zero_width_and_listings_excluded(self) -> None:
+        ads = [
+            "محتاج تسوي مشروع؟ تواصل خاص على ٠٥٥١٢٣٤٥٦٧",
+            "احتاج واجب تواصل @student_office_99",
+            "خ\u200bدمات طلابية حل واجبات وبحوث ومشاريع تخرج",
+            "حل جميع:\n✅ واجبات\n✅ مشاريع تخرج\n✅ بحوث وتقارير\nللتواصل خاص اسعار مناسبة",
+        ]
+        for ad in ads:
+            with self.subTest(ad=ad):
+                res = self.matcher.match(ad)
+                self.assertFalse(res.matched, f"Expected competitor exclusion: {ad}")
+                self.assertTrue(bool(res.excluded_reason))
+
+    def test_strong_and_noise_phrase_persistence(self) -> None:
+        self.assertTrue(self.matcher.add_strong_phrase("مطلوب مصمم كانفا"))
+        self.assertFalse(self.matcher.add_strong_phrase("مطلوب مصمم كانفا"))
+        self.assertTrue(self.matcher.match("مطلوب مصمم كانفا مستعجل").matched)
+        self.assertTrue(self.matcher.remove_strong_phrase("مطلوب مصمم كانفا"))
+
+        self.assertTrue(self.matcher.add_noise_phrase("توزيع الدرجات"))
+        self.assertFalse(self.matcher.match("ضروري كيف توزيع الدرجات للمشروع").matched)
+        self.assertTrue(self.matcher.remove_noise_phrase("توزيع الدرجات"))
+
+    def test_multi_account_enable_disable_and_dedup(self) -> None:
+        a1 = self.storage.add_account(
+            label="حساب 2",
+            phone="+967711111111",
+            session_path="accounts/acc_1",
+            user_id=101,
+            username="acc_one",
+            display_name="أول",
+        )
+        self.assertIsNotNone(self.storage.get_account_by_user_id(101))
+        self.assertTrue(self.storage.set_account_enabled(a1, False))
+        self.assertEqual(len(self.storage.list_accounts()), 0)
+        self.assertEqual(len(self.storage.list_all_accounts()), 1)
+        self.assertTrue(self.storage.set_account_enabled(a1, True))
+        self.assertEqual(len(self.storage.list_accounts()), 1)
+        self.assertGreaterEqual(self.storage.next_account_number(), 3)
+
+    def test_phone_normalization(self) -> None:
+        from bot_control import normalize_phone_input
+
+        self.assertEqual(normalize_phone_input("00967 77 123-4567"), "+967771234567")
+        self.assertEqual(normalize_phone_input("٩٦٦٥٠١٢٣٤٥٦٧"), "+966501234567")
+        self.assertEqual(normalize_phone_input("+967 71 000 0000"), "+967710000000")
+
+    def test_alert_html_and_ui_helpers(self) -> None:
+        from datetime import datetime, timezone
+
+        from notifier import build_alert_markup, format_alert_html
+        from ui import format_yemen_time, progress_bar, render_startup_banner, score_bar
+
+        res = self.matcher.match("احتاج احد يسويلي مشروع تخرج بايثون بمقابل")
+        html_msg = format_alert_html(
+            chat_title="طلاب الحاسوب",
+            sender_name="سالم",
+            sender_id=55,
+            sender_username="salem",
+            message_text="احتاج احد يسويلي مشروع تخرج بايثون بمقابل",
+            message_link="https://t.me/cs_group/77",
+            result=res,
+            account_label="حساب 2 (علي)",
+            timestamp=datetime(2026, 12, 23, 12, 30, tzinfo=timezone.utc),
+        )
+        self.assertIn("دقة عالية", html_msg)
+        self.assertIn("03:30 م", html_msg)  # 12:30 UTC == 15:30 Yemen (UTC+3)
+        self.assertIn("حساب 2 (علي)", html_msg)
+        self.assertIn("<code>", html_msg)
+
+        markup = build_alert_markup(
+            alert_id=1, chat_id=-1001, message_link="https://t.me/cs_group/77", sender_username="salem"
+        )
+        self.assertEqual(len(markup["inline_keyboard"]), 3)
+        self.assertIn("50%", progress_bar(1, 2))
+        self.assertIn("8/10", score_bar(8))
+        self.assertIn("2026-12-23", format_yemen_time(datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)))
+        banner = render_startup_banner(
+            accounts_active=2,
+            accounts_total=2,
+            monitor_mode="all",
+            strictness_label="متوازن (موصى به)",
+            delivery_mode="Bot API",
+            kw_stats=self.matcher.stats(),
+            today_alerts=4,
+            total_alerts=25,
+        )
+        self.assertIn("Student Monitor", banner)
 
 
 if __name__ == "__main__":

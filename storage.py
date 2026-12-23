@@ -44,7 +44,7 @@ class AlertStorage:
                 )
                 """
             )
-            # Migrate older DBs missing the handled column
+            # Migrate older DBs missing newer columns
             cols = {
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(alerts)").fetchall()
@@ -52,6 +52,10 @@ class AlertStorage:
             if "handled" not in cols:
                 self._conn.execute(
                     "ALTER TABLE alerts ADD COLUMN handled INTEGER NOT NULL DEFAULT 0"
+                )
+            if "account_label" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE alerts ADD COLUMN account_label TEXT NOT NULL DEFAULT ''"
                 )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_alerts_hash_time ON alerts(text_hash, created_at)"
@@ -120,6 +124,7 @@ class AlertStorage:
         keywords: list[str],
         confidence: str,
         message_text: str,
+        account_label: str = "",
     ) -> int:
         digest = self.hash_message(message_text)
         now = datetime.now(timezone.utc).isoformat()
@@ -129,9 +134,10 @@ class AlertStorage:
                 INSERT INTO alerts (
                     text_hash, chat_id, chat_title, sender_id, sender_name,
                     sender_username, message_id, message_link, categories,
-                    keywords, confidence, message_text, created_at, handled
+                    keywords, confidence, message_text, created_at, handled,
+                    account_label
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     digest,
@@ -147,6 +153,7 @@ class AlertStorage:
                     confidence,
                     message_text,
                     now,
+                    account_label,
                 ),
             )
             return int(cur.lastrowid)
@@ -340,11 +347,35 @@ class AlertStorage:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_all_accounts(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM accounts ORDER BY id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_account(self, account_id: int) -> dict[str, Any] | None:
         row = self._conn.execute(
             "SELECT * FROM accounts WHERE id = ?", (int(account_id),)
         ).fetchone()
         return dict(row) if row else None
+
+    def get_account_by_user_id(self, user_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM accounts WHERE user_id = ? LIMIT 1", (int(user_id),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def set_account_enabled(self, account_id: int, enabled: bool) -> bool:
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE accounts SET enabled = ? WHERE id = ?",
+                (1 if enabled else 0, int(account_id)),
+            )
+            return cur.rowcount > 0
+
+    def next_account_number(self) -> int:
+        row = self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM accounts").fetchone()
+        return int(row[0]) + 2
 
     def remove_account(self, account_id: int) -> dict[str, Any] | None:
         acc = self.get_account(account_id)

@@ -36,7 +36,24 @@ async def notify_bot(token: str, chat_id: str, text: str) -> None:
         pass
 
 
+_PHONE_DIGIT_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def normalize_phone(raw: str) -> str:
+    cleaned = raw.translate(_PHONE_DIGIT_MAP).strip()
+    digits = "".join(ch for ch in cleaned if ch.isdigit() or ch == "+")
+    if digits.startswith("00"):
+        digits = "+" + digits[2:]
+    elif digits and not digits.startswith("+") and len(digits) >= 10:
+        digits = "+" + digits
+    return digits
+
+
 async def cmd_request(phone: str) -> None:
+    phone = normalize_phone(phone)
+    if not phone.startswith("+") or len(phone) < 9:
+        print("ERROR_PHONE_INVALID | رقم الهاتف غير صحيح (تأكد من كتابة رمز الدولة مثل +967...).")
+        sys.exit(1)
     settings = load_settings()
     client = TelegramClient(settings.session_name, settings.api_id, settings.api_hash)
     await client.connect()

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import html
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -10,8 +10,11 @@ from telethon import TelegramClient
 
 from config import Settings
 from matcher import MatchResult
+from ui import format_yemen_time, score_bar
 
 logger = logging.getLogger(__name__)
+
+DIVIDER = "━━━━━━━━━━━━━━━"
 
 
 def format_alert_html(
@@ -26,7 +29,7 @@ def format_alert_html(
     account_label: str = "",
     timestamp: datetime | None = None,
 ) -> str:
-    ts = (timestamp or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M UTC")
+    ts = format_yemen_time(timestamp)
     safe_chat = html.escape(chat_title or "مجموعة غير معروفة")
     safe_sender = html.escape(sender_name or "مستخدم")
 
@@ -37,41 +40,50 @@ def format_alert_html(
     else:
         sender_display = safe_sender
 
-    categories_str = html.escape(" • ".join(result.categories))
-    keywords_list = result.strong_phrases + result.keywords
-    keywords_str = html.escape("، ".join(keywords_list[:8])) if keywords_list else "—"
+    categories_str = html.escape(" · ".join(result.categories))
+    keywords_list: list[str] = []
+    for item in result.strong_phrases + result.keywords:
+        if item not in keywords_list:
+            keywords_list.append(item)
+    keywords_chips = (
+        " ".join(f"<code>{html.escape(k)}</code>" for k in keywords_list[:6])
+        if keywords_list
+        else "—"
+    )
 
     snippet = message_text.strip()
-    if len(snippet) > 1500:
-        snippet = snippet[:1500] + "…"
+    if len(snippet) > 1200:
+        snippet = snippet[:1200] + "…"
     safe_text = html.escape(snippet)
 
+    if "عالية" in result.confidence:
+        headline = "🔥 <b>عميل محتمل · دقة عالية</b>"
+    elif "متوسطة" in result.confidence:
+        headline = "✨ <b>طلب محتمل · دقة متوسطة</b>"
+    else:
+        headline = "🔎 <b>إشارة طلب · يُفضّل التحقق</b>"
+
     lines = [
-        f"🎯 <b>عميل محتمل جديد!</b> — الدقة: <b>{html.escape(result.confidence)}</b>",
-        f"📂 <b>التصنيف:</b> {categories_str}",
-        f"🔑 <b>الكلمات المطابقة:</b> {keywords_str}",
+        headline,
+        f"<i>{html.escape(score_bar(result.score))}</i>  |  {categories_str}",
+        DIVIDER,
+        f"<blockquote>{safe_text}</blockquote>",
+        DIVIDER,
+        f"🔑 <b>الإشارات:</b> {keywords_chips}",
         f"👥 <b>المجموعة:</b> {safe_chat}",
         f"👤 <b>المرسل:</b> {sender_display}",
     ]
     if account_label:
-        lines.append(f"📲 <b>الحساب المراقب:</b> {html.escape(account_label)}")
-    lines.extend(
-        [
-            f"🕒 <b>الوقت:</b> {ts}",
-            "",
-            "💬 <b>نص الرسالة:</b>",
-            f"<blockquote>{safe_text}</blockquote>",
-        ]
-    )
+        lines.append(f"📲 <b>عبر الحساب:</b> {html.escape(account_label)}")
+    lines.append(f"🕒 <b>الوقت:</b> {ts}")
 
-    if message_link:
-        lines.append("")
-        lines.append(f'🔗 <a href="{html.escape(message_link)}">فتح الرسالة مباشرة</a>')
-
-    if sender_username:
-        lines.append(f'✉️ <a href="https://t.me/{html.escape(sender_username)}">مراسلة العميل</a>')
-    elif sender_id:
-        lines.append(f'✉️ <a href="tg://user?id={sender_id}">فتح حساب العميل</a>')
+    if not message_link and not sender_username and sender_id:
+        lines.append(f'\n✉️ <a href="tg://user?id={sender_id}">فتح حساب العميل</a>')
+    elif message_link and not sender_username and sender_id:
+        lines.append(
+            f'\n🔗 <a href="{html.escape(message_link)}">فتح الرسالة</a>  ·  '
+            f'<a href="tg://user?id={sender_id}">حساب العميل</a>'
+        )
 
     return "\n".join(lines)
 
@@ -89,7 +101,7 @@ def build_alert_markup(
     if message_link:
         links_row.append({"text": "🔗 فتح الرسالة", "url": message_link})
     if sender_username:
-        links_row.append({"text": "✉️ مراسلة العميل", "url": f"https://t.me/{sender_username}"})
+        links_row.append({"text": "✉️ مراسلة", "url": f"https://t.me/{sender_username}"})
     if links_row:
         rows.append(links_row)
 
@@ -98,10 +110,15 @@ def build_alert_markup(
     rows.append(
         [
             {"text": done_label, "callback_data": done_data},
-            {"text": "🔇 تجاهل المجموعة", "callback_data": f"mute:{chat_id}"},
+            {"text": "🔇 كتم المجموعة", "callback_data": f"mute:{chat_id}"},
         ]
     )
-    rows.append([{"text": "📋 رد سريع جاهز", "callback_data": f"tpl:{alert_id}"}])
+    rows.append(
+        [
+            {"text": "📋 رد سريع", "callback_data": f"tpl:{alert_id}"},
+            {"text": "⚙️ لوحة التحكم", "callback_data": "menu"},
+        ]
+    )
     return {"inline_keyboard": rows}
 
 
@@ -180,7 +197,10 @@ class AlertNotifier:
             logger.error("خطأ من Telegram Bot API (%s): %s", resp.status_code, resp.text)
             return False
         except Exception as exc:
-            logger.exception("فشل إرسال التنبيه عبر بوت Telegram: %s", exc)
+            err_text = str(exc)
+            if self.settings.alert_bot_token:
+                err_text = err_text.replace(self.settings.alert_bot_token, "***")
+            logger.exception("فشل إرسال التنبيه عبر بوت Telegram: %s", err_text)
             return False
 
     async def close(self) -> None:

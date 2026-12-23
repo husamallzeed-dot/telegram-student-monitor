@@ -321,6 +321,11 @@ class StudentMonitorApp:
             payload = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "pid": os.getpid(),
+                # Set by run_forever.sh from `git rev-parse --short HEAD`.
+                # Lets update/check prove the NEW code is the one running,
+                # instead of trusting a heartbeat left by the old process.
+                "version": os.getenv("APP_VERSION", "").strip() or "unknown",
+                "owner_chat_id": str(self.me_id or ""),
                 "paused": self.storage.is_paused(),
                 "accounts_active": self.active_accounts_count(),
                 "accounts": self.accounts_status_snapshot(),
@@ -1055,8 +1060,20 @@ class StudentMonitorApp:
 
         bg_tasks: list[asyncio.Task[None]] = [asyncio.create_task(self._activity_watchdog())]
         if self.bot_controller is not None:
-            effective_chat_id = self.settings.alert_bot_chat_id.strip() or str(me.id)
-            if not self.settings.alert_bot_chat_id.strip():
+            # The primary (owner) account is the only bot owner. Never trust
+            # ALERT_BOT_CHAT_ID blindly: it may have been auto-detected from
+            # the latest /start, which could be a client's account, turning
+            # the client into the owner and the owner into a client.
+            configured_chat_id = self.settings.alert_bot_chat_id.strip()
+            effective_chat_id = str(me.id)
+            if configured_chat_id and configured_chat_id != effective_chat_id:
+                logger.warning(
+                    "ALERT_BOT_CHAT_ID (%s) لا يطابق الحساب الأساسي (%s) — "
+                    "سيُستخدم الحساب الأساسي مالكًا لبوت التنبيهات والاشتراكات.",
+                    configured_chat_id,
+                    effective_chat_id,
+                )
+            elif not configured_chat_id:
                 logger.info("استخدام معرف حسابك تلقائياً لبوت التنبيهات: %s", effective_chat_id)
             self.notifier.set_alert_bot_chat_id(effective_chat_id)
             self.bot_controller.set_owner_chat_id(effective_chat_id)

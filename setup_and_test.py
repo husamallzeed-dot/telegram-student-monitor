@@ -61,21 +61,14 @@ async def verify_and_send_test(bot_token: str, chat_id: str) -> tuple[bool, str,
 
         detected_chat_id = chat_id.strip().strip('"').strip("'")
         if not detected_chat_id:
-            upd_resp = await client.get(f"{base}/getUpdates")
-            if upd_resp.status_code == 200 and upd_resp.json().get("ok"):
-                results = upd_resp.json().get("result", [])
-                for item in reversed(results):
-                    msg = item.get("message") or item.get("channel_post") or {}
-                    chat = msg.get("chat") or {}
-                    if chat.get("id") is not None:
-                        detected_chat_id = str(chat["id"])
-                        break
-
-        if not detected_chat_id:
+            # Do NOT auto-detect the owner from getUpdates: the latest
+            # /start may belong to a client, which would silently make
+            # that client the bot owner. main.py sets the owner from the
+            # primary account itself, so leaving this blank is correct.
             return (
-                False,
+                True,
                 bot_username,
-                f"البوت @{bot_username} صالح! افتحه الآن واضغط Start أو أرسل رسالة واحدة ثم أعد تشغيل السكربت لاكتشاف Chat ID تلقائيًا.",
+                "",
             )
 
         test_msg = (
@@ -138,7 +131,13 @@ async def main() -> None:
         )
         if bot_ok:
             values["ALERT_BOT_CHAT_ID"] = info_msg
-            info_msg = f"تم التحقق من @{bot_username} وإرسال رسالة تجربة حقيقية إلى chat_id={values['ALERT_BOT_CHAT_ID']}"
+            if info_msg:
+                info_msg = f"تم التحقق من @{bot_username} وإرسال رسالة تجربة حقيقية إلى chat_id={values['ALERT_BOT_CHAT_ID']}"
+            else:
+                info_msg = (
+                    f"تم التحقق من @{bot_username}. سيُضبط مالك البوت تلقائيًا "
+                    "من الحساب الأساسي عند تشغيل main.py (لا حاجة لاكتشافه من آخر رسالة)."
+                )
 
     _write_env(values)
     print("ENV_SAVED: .env (chmod 600)")

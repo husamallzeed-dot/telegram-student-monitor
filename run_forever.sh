@@ -40,12 +40,17 @@ elif command -v python >/dev/null 2>&1; then
   PYTHON_BIN="python"
 fi
 
+export APP_VERSION="$(git -C "$APP_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+
 RESTART_DELAY=5
 while true; do
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting student monitor..."
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting student monitor (version=$APP_VERSION)..."
   date '+%Y-%m-%d %H:%M:%S' > "$APP_DIR/logs/watchdog.txt"
   START_TS="$(date +%s)"
-  "$PYTHON_BIN" "$APP_DIR/main.py"
+  # 9>&- : the child must not inherit the flock fd, otherwise an orphaned
+  # main.py keeps the lock after this supervisor is killed and the updated
+  # supervisor exits immediately, leaving the old process in charge.
+  "$PYTHON_BIN" "$APP_DIR/main.py" 9>&-
   EXIT_CODE=$?
   END_TS="$(date +%s)"
   RUNTIME=$((END_TS - START_TS))

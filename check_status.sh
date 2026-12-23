@@ -48,6 +48,7 @@ if isinstance(pid, int):
         alive = False
 
 print(f"heartbeat: قبل {int(age)} ثانية · PID={pid} · العملية {'حية ✅' if alive else 'غير موجودة ⚠️'}")
+print(f"نسخة الكود الشغالة: {data.get('version') or 'unknown'} · مالك البوت: {data.get('owner_chat_id') or 'غير معروف'}")
 print(f"الحالة: {'متوقف مؤقتًا ⏸' if data.get('paused') else 'يراقب 🟢'}")
 accounts = data.get("accounts") or []
 active = data.get("accounts_active", 0)

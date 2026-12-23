@@ -116,21 +116,111 @@ echo "==> 3/3 إعادة تشغيل البوت في الخلفية 24/7..."
 if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true
 fi
-# Restart is intentional here so the updated code takes effect. Only this
-# app's tmux session / main.py are stopped; other Python jobs are untouched.
+
+# Remember the old process so we can prove a NEW one replaced it. A fresh
+# heartbeat alone is not proof: the old process may still be writing it.
+OLD_PID="$("$PYTHON_BIN" -c 'import json,pathlib; print(json.loads(pathlib.Path("logs/heartbeat.json").read_text()).get("pid") or "")' 2>/dev/null || true)"
+EXPECTED_VERSION="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+RESTART_EPOCH="$(date +%s)"
+
+# Stop ONLY this app's supervisor + main.py, wherever they were started
+# from (tmux, Boot, or manually with a relative path). Matching by cwd or
+# by absolute path avoids killing unrelated Python jobs, and killing the
+# supervisor together with main.py prevents it restarting the old code.
+stop_app_processes() {
+  "$PYTHON_BIN" - "$APP_DIR" "$1" <<'PY'
+import os, signal, sys
+from pathlib import Path
+app_dir, sig_name = sys.argv[1], sys.argv[2]
+sig = signal.SIGKILL if sig_name == "KILL" else signal.SIGTERM
+me = os.getpid()
+for proc in Path("/proc").iterdir():
+    if not proc.name.isdigit() or int(proc.name) == me:
+        continue
+    try:
+        cmd = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="ignore")
+        cwd = os.readlink(proc / "cwd")
+    except OSError:
+        continue
+    is_main = "main.py" in cmd and (app_dir in cmd or cwd == app_dir)
+    is_supervisor = "run_forever.sh" in cmd and (app_dir in cmd or cwd == app_dir)
+    if is_main or is_supervisor:
+        try:
+            os.kill(int(proc.name), sig)
+        except OSError:
+            pass
+PY
+}
+
 tmux kill-session -t monitor 2>/dev/null || true
+stop_app_processes TERM
 pkill -f "$APP_DIR/main.py" 2>/dev/null || true
-sleep 2
+# Wait for the old processes (and the flock they may hold) to actually die.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if [[ -z "$OLD_PID" ]] || ! kill -0 "$OLD_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
+  echo "⚠️ العملية القديمة (PID=$OLD_PID) لم تتوقف — إيقاف قسري..."
+  stop_app_processes KILL
+  sleep 2
+fi
+# Clear a stale fallback lockdir left by a killed supervisor.
+if [[ -d "$APP_DIR/logs/run_forever.lockdir" ]]; then
+  LOCK_PID="$(cat "$APP_DIR/logs/run_forever.lockdir/pid" 2>/dev/null || true)"
+  if [[ -z "$LOCK_PID" ]] || ! kill -0 "$LOCK_PID" 2>/dev/null; then
+    rm -rf "$APP_DIR/logs/run_forever.lockdir"
+  fi
+fi
+
 tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
-sleep 3
+
+# Wait until the heartbeat proves the new code is running: written after
+# this restart, by a different PID, with the expected git version.
+echo "⏳ انتظار إثبات أن النسخة الجديدة ($EXPECTED_VERSION) هي الشغالة..."
+NEW_OK=""
+for _ in $(seq 1 45); do
+  sleep 2
+  if "$PYTHON_BIN" - "$OLD_PID" "$EXPECTED_VERSION" "$RESTART_EPOCH" <<'PY'
+import json, sys
+from datetime import datetime
+from pathlib import Path
+old_pid, expected, epoch = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    data = json.loads(Path("logs/heartbeat.json").read_text(encoding="utf-8"))
+    ts = datetime.fromisoformat(str(data["timestamp"])).timestamp()
+except Exception:
+    raise SystemExit(1)
+ok = (
+    ts >= epoch
+    and str(data.get("pid") or "") != str(old_pid)
+    and (expected == "unknown" or data.get("version") == expected)
+)
+raise SystemExit(0 if ok else 1)
+PY
+  then
+    NEW_OK="yes"
+    break
+  fi
+  if ! tmux has-session -t monitor 2>/dev/null; then
+    break
+  fi
+done
 
 echo ""
-if tmux has-session -t monitor 2>/dev/null; then
-  echo "🎉 تم التحديث وإعادة التشغيل بنجاح (يعمل الآن 24/7 في الخلفية)!"
+if [[ -n "$NEW_OK" ]]; then
+  echo "🎉 تم التحديث وإعادة التشغيل بنجاح — النسخة الجديدة ($EXPECTED_VERSION) هي الشغالة الآن 24/7!"
 else
-  echo "⚠️ لم يتم التأكد من عمل جلسة tmux. شغّل يدوياً: ./run_forever.sh"
+  echo "❌ لم يثبت أن النسخة الجديدة تعمل (قد تكون القديمة ما زالت شغالة أو الجديدة عالقة عند تسجيل الدخول)."
+  echo "   افحص: tmux attach -t monitor   ثم   ./check_status.sh"
+  echo "   نسخة الكود المتوقعة: $EXPECTED_VERSION"
 fi
 "$APP_DIR/check_status.sh" || true
+if [[ -z "$NEW_OK" ]]; then
+  exit 1
+fi
 echo "• لفحص النبض والحسابات: ./check_status.sh"
 echo "• لمشاهدة السجل المباشر: tmux attach -t monitor"
 echo "• للخروج بدون إيقاف: Ctrl+B ثم D"

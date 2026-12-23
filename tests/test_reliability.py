@@ -130,6 +130,25 @@ class TestWatchdogScripts(unittest.TestCase):
         text = (ROOT / "check_status.sh").read_text(encoding="utf-8")
         self.assertIn("heartbeat.json", text)
         self.assertIn("الحسابات النشطة", text)
+        self.assertIn("نسخة الكود الشغالة", text)
+
+    def test_child_does_not_inherit_flock_fd(self) -> None:
+        text = (ROOT / "run_forever.sh").read_text(encoding="utf-8")
+        self.assertIn('"$APP_DIR/main.py" 9>&-', text)
+        self.assertIn("APP_VERSION", text)
+
+    def test_update_proves_new_process_and_version(self) -> None:
+        text = (ROOT / "update_termux.sh").read_text(encoding="utf-8")
+        self.assertIn("OLD_PID", text)
+        self.assertIn("EXPECTED_VERSION", text)
+        self.assertIn("stop_app_processes", text)
+        self.assertIn("لم يثبت أن النسخة الجديدة تعمل", text)
+
+    def test_owner_never_auto_detected_from_latest_message(self) -> None:
+        setup = (ROOT / "setup_and_test.py").read_text(encoding="utf-8")
+        self.assertNotIn("/getUpdates", setup)
+        main = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("effective_chat_id = str(me.id)", main)
 
 
 if __name__ == "__main__":

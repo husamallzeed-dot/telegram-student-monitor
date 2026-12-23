@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from matcher import normalize_text
+from matcher import core_tokens, normalize_text
 
 
 class AlertStorage:
@@ -150,6 +150,19 @@ class AlertStorage:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_alerts_owner_hash ON alerts(owner_telegram_id,text_hash,created_at)"
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS alert_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_telegram_id INTEGER NOT NULL DEFAULT 0,
+                    alert_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('positive','negative')),
+                    message_text TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(owner_telegram_id, alert_id)
+                )
+                """
+            )
         try:
             os.chmod(self.db_path, stat.S_IRUSR | stat.S_IWUSR)
         except OSError:
@@ -238,6 +251,79 @@ class AlertStorage:
                     (1 if handled else 0, int(alert_id), int(owner_telegram_id)),
                 )
             return cur.rowcount > 0
+
+
+    def add_feedback(self, owner_telegram_id: int, alert_id: int, kind: str, message_text: str) -> int:
+        if kind not in {"positive", "negative"}:
+            raise ValueError(kind)
+        now = datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO alert_feedback(owner_telegram_id,alert_id,kind,message_text,created_at)
+                VALUES (?,?,?,?,?)
+                ON CONFLICT(owner_telegram_id,alert_id) DO UPDATE SET
+                    kind=excluded.kind, message_text=excluded.message_text, created_at=excluded.created_at
+                """,
+                (int(owner_telegram_id), int(alert_id), kind, message_text, now),
+            )
+            row = self._conn.execute(
+                "SELECT id FROM alert_feedback WHERE owner_telegram_id=? AND alert_id=?",
+                (int(owner_telegram_id), int(alert_id)),
+            ).fetchone()
+            return int(row["id"])
+
+    def delete_feedback(self, owner_telegram_id: int, feedback_id: int) -> bool:
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM alert_feedback WHERE owner_telegram_id=? AND id=?",
+                (int(owner_telegram_id), int(feedback_id)),
+            )
+            return cur.rowcount > 0
+
+    def delete_feedback_for_alert(self, owner_telegram_id: int, alert_id: int) -> bool:
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM alert_feedback WHERE owner_telegram_id=? AND alert_id=?",
+                (int(owner_telegram_id), int(alert_id)),
+            )
+            return cur.rowcount > 0
+
+    def list_feedback(self, owner_telegram_id: int = 0, kind: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        if kind:
+            rows = self._conn.execute(
+                "SELECT * FROM alert_feedback WHERE owner_telegram_id=? AND kind=? ORDER BY id DESC LIMIT ?",
+                (int(owner_telegram_id), kind, int(limit)),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM alert_feedback WHERE owner_telegram_id=? ORDER BY id DESC LIMIT ?",
+                (int(owner_telegram_id), int(limit)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _similarity(text: str, example: str) -> float:
+        a, b = set(core_tokens(text)), set(core_tokens(example))
+        if not a or not b:
+            return 1.0 if normalize_text(text) == normalize_text(example) and normalize_text(text) else 0.0
+        overlap = len(a & b)
+        if overlap < 2:
+            return 1.0 if normalize_text(text) == normalize_text(example) else 0.0
+        # Containment catches greetings/extra words; Jaccard prevents a
+        # short generic phrase from blocking a different important request.
+        return max(overlap / min(len(a), len(b)) * 0.7 + overlap / len(a | b) * 0.3, 0.0)
+
+    def feedback_scores(self, owner_telegram_id: int, text: str) -> tuple[float, float]:
+        """(negative, positive) best similarity for this owner only."""
+        neg = pos = 0.0
+        for row in self.list_feedback(owner_telegram_id, limit=500):
+            score = self._similarity(text, row["message_text"])
+            if row["kind"] == "negative":
+                neg = max(neg, score)
+            else:
+                pos = max(pos, score)
+        return neg, pos
 
     def get_recent_alerts(self, limit: int = 5, owner_telegram_id: int = 0) -> list[dict[str, Any]]:
         rows = self._conn.execute(

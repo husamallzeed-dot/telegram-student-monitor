@@ -43,7 +43,7 @@ class SimpleUiTests(unittest.TestCase):
             self.assertNotIn(removed, text)
         markup = build_alert_markup(alert_id=1, chat_id=-1, message_link="https://t.me/group/1", sender_username="salem")
         labels = [b["text"] for row in markup["inline_keyboard"] for b in row]
-        self.assertEqual(labels, ["فتح الرسالة", "تم التواصل", "كتم المجموعة", "رد جاهز", "القائمة"])
+        self.assertEqual(labels, ["فتح الرسالة", "مناسبة", "استبعاد نهائي", "تم التواصل", "كتم المجموعة", "رد جاهز", "القائمة"])
         callbacks = [b.get("callback_data") for row in markup["inline_keyboard"] for b in row]
         self.assertIn("done:1:-1", callbacks)
         self.assertIn("mute:-1", callbacks)

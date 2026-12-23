@@ -26,6 +26,7 @@ from matcher import (
     VALID_SENSITIVITY,
     VALID_STRICTNESS,
     MatchOptions,
+    MatchResult,
     StudentLeadMatcher,
     detect_links,
 )
@@ -493,6 +494,21 @@ class StudentMonitorApp:
                 self.total_match_ms += (time.perf_counter() - t0) * 1000.0
                 self.messages_scanned += 1
                 acc.messages_scanned += 1
+                neg_score, pos_score = self.storage.feedback_scores(acc.owner_telegram_id, text)
+                if neg_score >= 0.74:
+                    logger.debug("مستبعدة نهائيًا بتقييم صاحبها في %s", chat_id)
+                    return
+                if pos_score >= 0.52 and not str(result.excluded_reason).startswith(("competitor", "exclude_word")):
+                    if result.matched:
+                        result.score = min(10, result.score + 3)
+                        result.confidence = "عالية"
+                    else:
+                        result = MatchResult(
+                            matched=True, score=8, confidence="عالية",
+                            categories=["مشابه لطلب مناسب"],
+                            ai_reason="مشابه لرسالة قيّمتها مناسبة",
+                            reason="مشابه لرسالة قيّمتها مناسبة",
+                        )
                 if not result.matched:
                     if result.excluded_reason:
                         logger.debug("استبعاد في %s (%s)", chat_id, result.excluded_reason)

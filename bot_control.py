@@ -730,6 +730,7 @@ class AlertBotController:
                 ],
                 [
                     {"text": "الذكاء الاصطناعي", "callback_data": "smart"},
+                    {"text": "المستبعدات", "callback_data": "fb_list"},
                 ],
                 [
                     {"text": "تنبيه تجريبي", "callback_data": "test_alert"},
@@ -881,7 +882,8 @@ class AlertBotController:
              {"text": "حساباتي", "callback_data": "c_accounts"}],
             [{"text": "كلماتي", "callback_data": "c_kw"},
              {"text": "اختبار رسالة", "callback_data": "c_test"}],
-            [{"text": "الذكاء الاصطناعي", "callback_data": "c_smart"}],
+            [{"text": "الذكاء الاصطناعي", "callback_data": "c_smart"},
+             {"text": "المستبعدات", "callback_data": "c_fb_list"}],
             [{"text": "▶ استئناف" if paused else "❚❚ إيقاف مؤقت",
               "callback_data": "c_resume" if paused else "c_pause"},
              {"text": "حالتي", "callback_data": "c_menu"}],
@@ -980,6 +982,50 @@ class AlertBotController:
                 count += 1
         return count
 
+
+    def _build_feedback_view(self, owner_id: int, prefix: str = "") -> tuple[str, dict[str, Any]]:
+        rows = self.app.storage.list_feedback(owner_id, "negative", limit=20)
+        lines = [brand_header("المستبعدات"), "لن تصلك هذه الرسائل ولا المشابهة لها بدرجة عالية."]
+        buttons: list[list[dict[str, str]]] = []
+        if not rows:
+            lines.append("\nلا يوجد استبعاد نهائي بعد.")
+        for i, row in enumerate(rows, 1):
+            lines.append(f"\n{i}. {html.escape(str(row['message_text'])[:180])}")
+            buttons.append([{"text": f"حذف الاستبعاد {i}", "callback_data": f"{prefix}fb_del:{int(row['id'])}"}])
+        buttons.append([{"text": "‹ رجوع", "callback_data": "c_menu" if prefix else "settings"}])
+        return "\n".join(lines), {"inline_keyboard": buttons}
+
+    async def _apply_feedback(self, cb: dict[str, Any], owner_id: int, data: str, msg_id: int | None, chat_id: str | int | None = None) -> bool:
+        if not data.startswith(("fb_pos:", "fb_neg:", "fb_undo:")):
+            return False
+        cb_id = cb.get("id", "")
+        parts = data.split(":")
+        if len(parts) != 3:
+            await self.answer_cb(cb_id, "زر غير صالح", show_alert=True); return True
+        alert_id, alert_chat_id = int(parts[1]), int(parts[2])
+        row = self.app.storage.get_alert(alert_id)
+        if not row or int(row.get("owner_telegram_id") or 0) != int(owner_id):
+            await self.answer_cb(cb_id, "هذا التنبيه ليس لك", show_alert=True); return True
+        if parts[0] == "fb_undo":
+            self.app.storage.delete_feedback_for_alert(owner_id, alert_id)
+            feedback, note = "", "تم التراجع، ستعود الرسائل المشابهة."
+        else:
+            feedback = "positive" if parts[0] == "fb_pos" else "negative"
+            self.app.storage.add_feedback(owner_id, alert_id, feedback, str(row.get("message_text") or ""))
+            note = ("تم، سيركز البوت على المشابه لها ويجلب منه أكثر." if feedback == "positive"
+                    else "تم الاستبعاد النهائي، لن تصلك هي ولا المشابهة لها بدرجة عالية.")
+        msg = cb.get("message") or {}
+        old_rows = (msg.get("reply_markup") or {}).get("inline_keyboard", [])
+        msg_link = next((b.get("url") for r in old_rows for b in r if "فتح" in b.get("text", "") and b.get("url")), None)
+        markup = build_alert_markup(alert_id=alert_id, chat_id=alert_chat_id, message_link=msg_link,
+                                    sender_username=None, handled=bool(row.get("handled")), feedback=feedback)
+        if owner_id:
+            markup["inline_keyboard"][-1][-1] = {"text": "القائمة", "callback_data": "c_menu"}
+        if msg_id:
+            await self.edit_reply_markup(msg_id, markup, chat_id=chat_id)
+        await self.answer_cb(cb_id, note, show_alert=True)
+        return True
+
     # --- Callback handlers ---
     async def _handle_callback(self, cb: dict[str, Any]) -> None:
         cb_id = cb.get("id", "")
@@ -997,6 +1043,15 @@ class AlertBotController:
             return
 
         # Alert-attached buttons
+        if await self._apply_feedback(cb, 0, data, msg_id):
+            return
+        if data == "fb_list" or data.startswith("fb_del:"):
+            await self.answer_cb(cb_id)
+            if data.startswith("fb_del:"):
+                self.app.storage.delete_feedback(0, int(data.split(":", 1)[1]))
+            text, markup = self._build_feedback_view(0)
+            await self._nav(msg_id, text, markup)
+            return
         if data.startswith("done:") or data.startswith("undone:"):
             parts = data.split(":")
             if len(parts) == 3:
@@ -1622,6 +1677,15 @@ class AlertBotController:
         self.app.storage.ensure_client(client_id, sender.get("username") or "", name)
         chat = str(client_id)
 
+        if await self._apply_feedback(cb, client_id, data, msg_id, chat_id=chat):
+            return
+        if data == "c_fb_list" or data.startswith("c_fb_del:"):
+            await self.answer_cb(cb_id)
+            if data.startswith("c_fb_del:"):
+                self.app.storage.delete_feedback(client_id, int(data.split(":", 1)[1]))
+            text, markup = self._build_feedback_view(client_id, prefix="c_")
+            await self._nav(msg_id, text, markup, chat_id=chat)
+            return
         # Alert buttons: only the alert's owner may act.
         if data.startswith(("done:", "undone:", "mute:", "tpl:")):
             if data.startswith(("done:", "undone:")):

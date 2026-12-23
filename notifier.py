@@ -70,6 +70,7 @@ def build_alert_markup(
     message_link: str | None,
     sender_username: str | None,
     handled: bool = False,
+    feedback: str = "",
 ) -> dict[str, Any]:
     del sender_username
     rows: list[list[dict[str, str]]] = []
@@ -77,6 +78,16 @@ def build_alert_markup(
         rows.append([{"text": "فتح الرسالة", "url": message_link}])
     done_label = "تم التواصل ✓" if handled else "تم التواصل"
     done_data = f"undone:{alert_id}:{chat_id}" if handled else f"done:{alert_id}:{chat_id}"
+    if feedback == "negative":
+        rows.append([
+            {"text": "مستبعدة نهائيًا ✓", "callback_data": f"fb_undo:{alert_id}:{chat_id}"},
+            {"text": "تراجع", "callback_data": f"fb_undo:{alert_id}:{chat_id}"},
+        ])
+    else:
+        rows.append([
+            {"text": "مناسبة ✓" if feedback == "positive" else "مناسبة", "callback_data": f"fb_pos:{alert_id}:{chat_id}"},
+            {"text": "استبعاد نهائي", "callback_data": f"fb_neg:{alert_id}:{chat_id}"},
+        ])
     rows.append([
         {"text": done_label, "callback_data": done_data},
         {"text": "كتم المجموعة", "callback_data": f"mute:{chat_id}"},

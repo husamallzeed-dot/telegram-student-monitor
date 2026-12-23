@@ -369,7 +369,7 @@ class TestUpgradedAccuracyAndUI(unittest.TestCase):
         markup = build_alert_markup(
             alert_id=1, chat_id=-1001, message_link="https://t.me/cs_group/77", sender_username="salem"
         )
-        self.assertEqual(len(markup["inline_keyboard"]), 3)
+        self.assertEqual(len(markup["inline_keyboard"]), 4)
         self.assertIn("50%", progress_bar(1, 2))
         self.assertIn("8/10", score_bar(8))
         self.assertIn("2026-12-23", format_yemen_time(datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)))

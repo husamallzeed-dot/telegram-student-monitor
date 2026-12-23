@@ -282,7 +282,7 @@ _CONCEPTS: dict[str, set[str]] = {
         "يكتب", "تكتب", "يشرح", "تشرح", "يصمم", "تصمم", "يترجم", "تترجم",
         "يبرمج", "ينفذ", "ينجز", "يجهز", "يعد", "يحضر", "يلخص", "يراجع",
         "يدرس", "يذاكر", "يخلص", "تخلص", "ينهي", "يكمل", "يضبط", "يساعد", "يساعدني", "يشتغل", "يقدر", "تقدر",
-        "يعرف", "تعرف", "solve", "do", "write", "explain", "make", "finish",
+        "يعرف", "تعرف", "يطلع", "تطلع", "يجهز", "تجهز", "يعدل", "تعدل", "ينسق", "تنسق", "solve", "do", "write", "explain", "make", "finish",
         "y7l", "yswi",
     },
     "task": {
@@ -290,7 +290,9 @@ _CONCEPTS: dict[str, set[str]] = {
         "بحوث", "مشروع", "مشاريع", "تقرير", "تقارير", "عرض", "بوربوينت",
         "برزنتيشن", "اختبار", "اختبارات", "امتحان", "كويز", "شيت", "لاب",
         "برمجه", "كود", "موقع", "تطبيق", "تصميم", "بوستر", "ترجمه", "تلخيص",
-        "ملخص", "مقال", "ماده", "مواد", "سيره", "ذاتيه", "تحليل", "احصائي", "homework",
+        "ملخص", "مقال", "ماده", "مواد", "سيره", "ذاتيه", "تحليل", "احصائي", "spss",
+        "عذر", "اعذار", "صحتي", "باركود", "ورقي", "مرافق", "مرافقه", "مريض",
+        "ماجستير", "دكتوراه", "رساله", "خطه", "دراسات", "عليا", "homework",
         "assignment", "project", "report", "essay", "exam", "quiz", "task",
         "wajb", "wajbat",
     },
@@ -303,7 +305,7 @@ _OFFER_WORDS = {
     "احجز", "الحجز", "للطلب", "اطلب", "فوري", "جاهز", "جاهزه", "مختصون",
     "متخصصون", "دكاتره", "مهندسين", "خبره", "جوده", "دقه", "فل", "مارك",
 }
-_INFO_QUESTION_WORDS = {"متى", "وين", "اين", "كم", "كيف", "ليش", "لماذا"}
+_INFO_QUESTION_WORDS = {"متى", "متي", "وين", "اين", "كم", "كيف", "ليش", "لماذا"}
 
 
 def _stem_token(token: str) -> str:
@@ -451,12 +453,23 @@ def semantic_request(normalized: str, sensitivity: str = "balanced") -> tuple[bo
             matched = False
         score = 7 if strong else 5
     else:  # balanced
+        strong_tasks = {
+            "واجب", "واجبات", "مشروع", "مشاريع", "تكليف", "تكاليف", "عذر",
+            "اعذار", "صحتي", "باركود", "مرافق", "ماجستير", "دكتوراه", "رساله",
+        }
+        want_task = want and any(
+            _token_variants(t) & strong_tasks for t in hits.get("task", [])
+        )
         matched = bool(
-            (want and action)
+            (want and (action or person))
+            or want_task
             or (person and action)
-            or (want and person)
             or (question and action)
         )
+        # Info questions stay out: «احد يعرف متى تسليم الواجب؟»
+        tokens = set(normalized.split()) | {_stem_token(t) for t in normalized.split()}
+        if tokens & _INFO_QUESTION_WORDS and not want:
+            matched = False
         score = 8 if strong else 6
     return matched, (reason if matched else ""), (score if matched else 0)
 

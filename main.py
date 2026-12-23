@@ -132,6 +132,8 @@ class ManagedAccount:
     last_error: str = ""
     reconnect_attempts: int = 0
     next_reconnect_monotonic: float = 0.0
+    last_probe_monotonic: float = 0.0
+    probe_failures: int = 0
 
 
 class StudentMonitorApp:
@@ -161,7 +163,7 @@ class StudentMonitorApp:
             session,
             settings.api_id,
             settings.api_hash,
-            connection_retries=-1,
+            connection_retries=3,
             retry_delay=5,
             auto_reconnect=True,
         )
@@ -375,6 +377,19 @@ class StudentMonitorApp:
                 "paused": self.storage.is_paused(),
                 "accounts_active": self.active_accounts_count(),
                 "accounts": self.accounts_status_snapshot(),
+                "bot_polling_failures": getattr(
+                    self.bot_controller, "consecutive_failures", 0
+                ),
+                "bot_last_success_age_seconds": (
+                    round(
+                        time.monotonic()
+                        - self.bot_controller.last_success_monotonic,
+                        1,
+                    )
+                    if self.bot_controller is not None
+                    and self.bot_controller.last_success_monotonic
+                    else None
+                ),
             }
             tmp_path = logs_dir / "heartbeat.json.tmp"
             tmp_path.write_text(
@@ -803,7 +818,7 @@ class StudentMonitorApp:
             session_base,
             self.settings.api_id,
             self.settings.api_hash,
-            connection_retries=-1,
+            connection_retries=3,
             retry_delay=5,
             auto_reconnect=True,
         )
@@ -861,9 +876,59 @@ class StudentMonitorApp:
                 logger.warning("%s", reason)
                 self.account_warnings.append(reason)
 
+    async def _probe_account(self, acc: ManagedAccount) -> bool:
+        """Verify a seemingly connected client really answers Telegram.
+
+        After a network drop Telethon can keep reporting ``is_connected()``
+        for a dead socket. A short real request exposes that; disconnecting
+        then lets the normal supervisor path rebuild the connection as soon
+        as the network is back, instead of waiting forever.
+        """
+        if not acc.client.is_connected():
+            return False
+        now = time.monotonic()
+        if now - acc.last_probe_monotonic < 45:
+            return True
+        acc.last_probe_monotonic = now
+        try:
+            me = await asyncio.wait_for(acc.client.get_me(), timeout=15)
+            if me is None:
+                raise ConnectionError("لم يرد تيليجرام على فحص الاتصال")
+            acc.probe_failures = 0
+            acc.last_error = ""
+            return True
+        except Exception as exc:
+            acc.probe_failures += 1
+            acc.last_error = f"انقطع الاتصال: {exc}"
+            logger.warning(
+                "فحص اتصال الحساب «%s» فشل (%s) — سيُعاد ربطه تلقائيًا.",
+                acc.label,
+                exc,
+            )
+            try:
+                await asyncio.wait_for(acc.client.disconnect(), timeout=10)
+            except Exception:
+                pass
+            return False
+
+    async def _probe_connected_accounts(self) -> None:
+        targets = [
+            acc
+            for acc in list(self.accounts.values())
+            if acc.enabled
+            and acc.client.is_connected()
+            and self.storage.is_subscription_active(acc.owner_telegram_id)
+        ]
+        if targets:
+            await asyncio.gather(
+                *(self._probe_account(acc) for acc in targets),
+                return_exceptions=True,
+            )
+
     async def reconnect_all_accounts(self) -> tuple[int, list[str]]:
         warnings: list[str] = []
         reconnected = 0
+        await self._probe_connected_accounts()
 
         primary = self.accounts.get("primary")
         if primary is not None and not primary.client.is_connected():
@@ -918,12 +983,20 @@ class StudentMonitorApp:
             primary.last_error = str(exc)
             return False, f"تعذر إعادة اتصال الحساب الأساسي: {exc}"
 
+    async def _disconnect_account(self, acc: ManagedAccount) -> tuple[bool, str]:
+        try:
+            await asyncio.wait_for(acc.client.disconnect(), timeout=10)
+        except Exception:
+            pass
+        return True, ""
+
     async def _supervise_accounts(self) -> None:
         """Keep every enabled account connected; one failure stops nobody."""
         if self._supervising_accounts:
             return
         self._supervising_accounts = True
         try:
+            await self._probe_connected_accounts()
             now = time.monotonic()
             jobs: list[tuple[str, object]] = []
 
@@ -938,7 +1011,12 @@ class StudentMonitorApp:
                 if not self.storage.is_subscription_active(int(row.get("owner_telegram_id") or 0)):
                     acc = self.accounts.get(f"sec_{int(row['id'])}")
                     if acc is not None and acc.client.is_connected():
-                        jobs.append((f"expire_{int(row['id'])}", acc.client.disconnect()))
+                        jobs.append(
+                            (
+                                f"expire_{int(row['id'])}",
+                                self._disconnect_account(acc),
+                            )
+                        )
                     continue
                 key = f"sec_{int(row['id'])}"
                 existing = self.accounts.get(key)
@@ -968,7 +1046,7 @@ class StudentMonitorApp:
                         primary.next_reconnect_monotonic = 0.0
                     else:
                         primary.reconnect_attempts += 1
-                        delay = min(300, 15 * (2 ** min(primary.reconnect_attempts - 1, 5)))
+                        delay = min(60, 10 * (2 ** min(primary.reconnect_attempts - 1, 3)))
                         primary.next_reconnect_monotonic = time.monotonic() + delay
                         logger.warning("%s (محاولة أخرى بعد %ds)", reason, delay)
                     continue
@@ -977,7 +1055,7 @@ class StudentMonitorApp:
                 else:
                     attempts, _ = self._account_retry_state.get(key, (0, 0.0))
                     attempts += 1
-                    delay = min(300, 15 * (2 ** min(attempts - 1, 5)))
+                    delay = min(60, 10 * (2 ** min(attempts - 1, 3)))
                     self._account_retry_state[key] = (
                         attempts,
                         time.monotonic() + delay,
@@ -993,7 +1071,8 @@ class StudentMonitorApp:
     async def _activity_watchdog(self) -> None:
         while True:
             try:
-                await self._supervise_accounts()
+                self.write_heartbeat()
+                await asyncio.wait_for(self._supervise_accounts(), timeout=120)
                 self.write_heartbeat()
                 # 1. Auto-resume timed pause if expired
                 until = self.storage.get_pause_until()
@@ -1058,6 +1137,7 @@ class StudentMonitorApp:
             await asyncio.sleep(30)
 
     async def run(self) -> None:
+        self.write_heartbeat()
         await self.client.start()
         me = await self.client.get_me()
         self.me_id = me.id

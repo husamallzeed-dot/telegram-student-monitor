@@ -142,6 +142,9 @@ class AlertBotController:
         self.base_url = f"https://api.telegram.org/bot{self.token}"
         self._http: httpx.AsyncClient | None = None
         self._offset = 0
+        self.consecutive_failures = 0
+        self.last_success_monotonic = 0.0
+        self._webhook_cleared = False
         self._stop_event = asyncio.Event()
         self._pending_by_chat: dict[str, PendingFlow] = {}
 
@@ -184,25 +187,42 @@ class AlertBotController:
             )
         return self._http
 
+    async def _reset_http(self) -> None:
+        http, self._http = self._http, None
+        if http is not None:
+            try:
+                await asyncio.wait_for(http.aclose(), timeout=5)
+            except Exception:
+                pass
+
     async def _api(self, method: str, payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
         try:
             http = await self._get_http()
             resp = await http.post(f"{self.base_url}/{method}", json=payload or {})
             data = resp.json()
             if resp.status_code == 200 and data.get("ok"):
+                self.consecutive_failures = 0
+                self.last_success_monotonic = time.monotonic()
                 return data
             desc = str(data.get("description", ""))
             if "message is not modified" in desc.lower():
+                self.consecutive_failures = 0
+                self.last_success_monotonic = time.monotonic()
                 return data
+            self.consecutive_failures += 1
             logger.warning("Bot API %s failed (%s): %s", method, resp.status_code, desc)
             return None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self.consecutive_failures += 1
             err_text = str(exc)
             if self.token:
                 err_text = err_text.replace(self.token, "***")
             logger.warning("Bot API %s error: %s", method, err_text)
+            # A pooled connection can stay dead after the network returns.
+            # Drop it so the next poll opens a fresh one.
+            await self._reset_http()
             return None
 
     async def send(
@@ -350,8 +370,15 @@ class AlertBotController:
 
     async def run(self) -> None:
         logger.info("تم تشغيل لوحة التحكم التفاعلية داخل بوت التنبيهات.")
-        await self._api("deleteWebhook", {"drop_pending_updates": False})
         while not self._stop_event.is_set():
+            if not self._webhook_cleared:
+                cleared = await self._api(
+                    "deleteWebhook", {"drop_pending_updates": False}
+                )
+                self._webhook_cleared = cleared is not None
+                if not self._webhook_cleared:
+                    await asyncio.sleep(min(30, 3 * max(1, self.consecutive_failures)))
+                    continue
             for pending_chat, flow in list(self._pending_by_chat.items()):
                 if flow.expired():
                     await self._clear_pending(pending_chat, remove_temp_session=True)
@@ -368,7 +395,7 @@ class AlertBotController:
                 },
             )
             if not data:
-                await asyncio.sleep(3)
+                await asyncio.sleep(min(30, 3 * max(1, self.consecutive_failures)))
                 continue
 
             for upd in data.get("result", []):
@@ -2253,7 +2280,7 @@ class AlertBotController:
             session_base,
             self.app.settings.api_id,
             self.app.settings.api_hash,
-            connection_retries=-1,
+            connection_retries=3,
             retry_delay=5,
             auto_reconnect=True,
         )

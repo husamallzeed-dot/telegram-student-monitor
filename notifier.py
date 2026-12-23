@@ -201,6 +201,13 @@ class AlertNotifier:
             if self.settings.alert_bot_token:
                 err_text = err_text.replace(self.settings.alert_bot_token, "***")
             logger.exception("فشل إرسال التنبيه عبر بوت Telegram: %s", err_text)
+            # Do not keep a dead pooled connection after a network drop.
+            http, self._http = self._http, None
+            if http is not None:
+                try:
+                    await http.aclose()
+                except Exception:
+                    pass
             return False
 
     async def close(self) -> None:

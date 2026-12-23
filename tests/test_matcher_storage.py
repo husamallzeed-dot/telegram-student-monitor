@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import unittest
@@ -11,13 +12,35 @@ from storage import AlertStorage
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_KEYWORDS = ROOT / "keywords.json"
+SEED_KEYWORDS = {
+    "require_intent": True,
+    "strictness": "balanced",
+    "strong_intent_words": ["بمقابل", "يحللي", "يسويلي"],
+    "intent_words": ["احتاج", "ابي", "ابغى", "مساعدة", "مطلوب", "مين", "احد"],
+    "ambiguous_keywords": ["فاينل", "ملخص", "تجميعات"],
+    "categories": {
+        "واجبات": ["واجب", "واجبات"],
+        "مشاريع": ["مشروع", "مشاريع"],
+        "بحوث وتقارير": ["بحث", "تقرير"],
+        "اختبارات وشرح": ["فاينل", "اختبار"],
+    },
+    "strong_phrases": [],
+    "noise_phrases": ["متى الاختبار", "موقع الجامعة", "ملخص", "تجميعات", "متى الكويز", "قاعة الاختبار", "حفل التخرج"],
+    "exclude_words": ["نقدم", "متوفر", "خدمات طلابية", "فريق متخصص", "تواصل معنا", "نعمل"],
+}
+
+
+def write_seed_keywords(path: Path) -> None:
+    path.write_text(json.dumps(SEED_KEYWORDS, ensure_ascii=False), encoding="utf-8")
+
+
 
 
 class TestArabicMatcher(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.kw_path = Path(self.tmpdir.name) / "keywords.json"
-        shutil.copy(DEFAULT_KEYWORDS, self.kw_path)
+        write_seed_keywords(self.kw_path)
         self.matcher = StudentLeadMatcher(self.kw_path, ignore_competitor_ads=True)
 
     def tearDown(self) -> None:
@@ -90,6 +113,14 @@ class TestArabicMatcher(unittest.TestCase):
         reloaded2 = StudentLeadMatcher(self.kw_path)
         res2 = reloaded2.match("احتاج مساعدة في لابفيو")
         self.assertFalse(res2.matched)
+
+    def test_clear_all_keywords_keeps_structure(self) -> None:
+        self.assertGreater(self.matcher.clear_all_keywords(), 0)
+        reloaded = StudentLeadMatcher(self.kw_path)
+        self.assertEqual(reloaded.stats()["keywords"], 0)
+        self.assertEqual(reloaded.stats()["strong_phrases"], 0)
+        self.assertEqual(reloaded.stats()["exclude_words"], 0)
+        self.assertTrue(all(not words for words in reloaded.categories.values()))
 
     def test_add_and_remove_exclude_persistence(self) -> None:
         self.assertTrue(self.matcher.add_exclude("مكتب الإبداع"))
@@ -216,7 +247,7 @@ class TestUpgradedAccuracyAndUI(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.kw_path = Path(self.tmpdir.name) / "keywords.json"
-        shutil.copy(DEFAULT_KEYWORDS, self.kw_path)
+        write_seed_keywords(self.kw_path)
         self.matcher = StudentLeadMatcher(self.kw_path, ignore_competitor_ads=True)
         self.storage = AlertStorage(Path(self.tmpdir.name) / "upgrade.db")
 

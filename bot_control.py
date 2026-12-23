@@ -540,7 +540,7 @@ class AlertBotController:
             f"• <b>سياق الضجيج (أسئلة عامة):</b> {st['noise_phrases']} عبارة\n"
             f"• <b>استبعاد إعلانات المنافسين:</b> {st['exclude_words']} عبارة\n"
             f"{DIVIDER}\n"
-            "اختر قسماً للتصفح أو التعديل:"
+            "اختر قسماً للتصفح أو التعديل. الفهم الذكي قد يلتقط بدون كلمات؛ أوقفه من الإعدادات للتدريب بالكلمات فقط:"
         )
         rows: list[list[dict[str, str]]] = [
             [
@@ -563,6 +563,7 @@ class AlertBotController:
                 {"text": "◆ اختبار رسالة", "callback_data": "test_msg"},
                 {"text": "‹ الرئيسية", "callback_data": "menu"},
             ],
+            [{"text": "✕ حذف كل كلماتي", "callback_data": "clear_kw_ask"}],
         ]
         return text, {"inline_keyboard": rows}
 
@@ -1133,6 +1134,21 @@ class AlertBotController:
                     ]
                 },
             )
+        elif data == "clear_kw_ask":
+            await self.answer_cb(cb_id)
+            await self._nav(
+                msg_id,
+                "✕ <b>حذف كل كلماتك؟</b>\n\nسيُحذف كل ما درّبته من كلمات وعبارات واستبعادات، وتبقى الحسابات والاشتراكات والإعدادات كما هي.",
+                {"inline_keyboard": [
+                    [{"text": "✕ نعم، احذف الكل", "callback_data": "clear_kw"}],
+                    [{"text": "‹ إلغاء", "callback_data": "kw_hub"}],
+                ]},
+            )
+        elif data == "clear_kw":
+            removed = self.app.matcher.clear_all_keywords()
+            await self.answer_cb(cb_id, f"تم حذف {removed} كلمة/عبارة ✓")
+            text, markup = self._build_kw_hub()
+            await self._nav(msg_id, text, markup)
         elif data == "groups":
             await self.answer_cb(cb_id, "جارٍ جلب المجموعات...")
             await self._send_groups()
@@ -1693,12 +1709,42 @@ class AlertBotController:
                 "✦ <b>كلماتك الخاصة</b>\n"
                 f"{DIVIDER}\n"
                 f"• كلمات: {st['keywords']} · قوية: {st['strong_phrases']} · استبعاد: {st['exclude_words']}\n"
-                "تعديلاتك تؤثر في حساباتك فقط ولا تؤثر في أي عميل آخر.",
+                "تعديلاتك تؤثر في حساباتك فقط. الفهم الذكي قد يلتقط بدون كلمات؛ أوقفه من الإعدادات للتدريب بالكلمات فقط.",
                 {"inline_keyboard": [
                     [{"text": "＋ إضافة كلمة", "callback_data": "c_add_kw"},
                      {"text": "✕ حذف كلمة", "callback_data": "c_del_kw"}],
                     [{"text": "◇ إضافة استبعاد", "callback_data": "c_add_ex"},
                      {"text": "◆ اختبار", "callback_data": "c_test"}],
+                    [{"text": "✕ حذف كل كلماتي", "callback_data": "c_clear_kw_ask"}],
+                    [{"text": "‹ الرئيسية", "callback_data": "c_menu"}],
+                ]},
+                chat_id=chat,
+            )
+        elif data == "c_clear_kw_ask":
+            await self.answer_cb(cb_id)
+            await self._nav(
+                msg_id,
+                "✕ <b>حذف كل كلماتك؟</b>\n\nسيُحذف كل ما درّبته فقط، وتبقى حساباتك واشتراكك وإعداداتك كما هي.",
+                {"inline_keyboard": [
+                    [{"text": "✕ نعم، احذف الكل", "callback_data": "c_clear_kw"}],
+                    [{"text": "‹ إلغاء", "callback_data": "c_kw"}],
+                ]},
+                chat_id=chat,
+            )
+        elif data == "c_clear_kw":
+            removed = self.app.get_matcher(client_id).clear_all_keywords()
+            await self.answer_cb(cb_id, f"تم حذف {removed} كلمة/عبارة ✓")
+            # Reopen the client's own keyword page with fresh counts.
+            matcher = self.app.get_matcher(client_id)
+            st = matcher.stats()
+            await self._nav(
+                msg_id,
+                "✦ <b>كلماتك الخاصة</b>\n"
+                f"{DIVIDER}\n"
+                f"• كلمات: {st['keywords']} · قوية: {st['strong_phrases']} · استبعاد: {st['exclude_words']}\n"
+                "ابدأ تدريب البوت بكلماتك من الصفر.",
+                {"inline_keyboard": [
+                    [{"text": "＋ إضافة كلمة", "callback_data": "c_add_kw"}],
                     [{"text": "‹ الرئيسية", "callback_data": "c_menu"}],
                 ]},
                 chat_id=chat,

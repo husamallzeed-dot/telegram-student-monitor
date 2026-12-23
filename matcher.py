@@ -742,6 +742,24 @@ class StudentLeadMatcher:
             self.save()
         return removed_from
 
+    def clear_all_keywords(self) -> int:
+        """Remove every user-trained word/phrase, keeping settings and structure."""
+        removed = (
+            len(self.strong_intent_words) + len(self.intent_words)
+            + len(self.ambiguous_keywords) + len(self.strong_phrases)
+            + len(self.noise_phrases) + len(self.exclude_words)
+            + sum(len(words) for words in self.categories.values())
+        )
+        self.strong_intent_words = []
+        self.intent_words = []
+        self.ambiguous_keywords = []
+        self.categories = {category: [] for category in self.categories}
+        self.strong_phrases = []
+        self.noise_phrases = []
+        self.exclude_words = []
+        self.save()
+        return removed
+
     def add_exclude(self, phrase: str) -> bool:
         cleaned = phrase.strip()
         if not cleaned:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import json
 import shutil
 import tempfile
 import unittest
@@ -12,13 +13,35 @@ from storage import AlertStorage
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_KEYWORDS = ROOT / "keywords.json"
+SEED_KEYWORDS = {
+    "require_intent": True,
+    "strictness": "balanced",
+    "strong_intent_words": ["بمقابل", "يحللي", "يسويلي"],
+    "intent_words": ["احتاج", "ابي", "ابغى", "مساعدة", "مطلوب", "مين", "احد"],
+    "ambiguous_keywords": ["فاينل", "ملخص", "تجميعات"],
+    "categories": {
+        "واجبات": ["واجب", "واجبات"],
+        "مشاريع": ["مشروع", "مشاريع"],
+        "بحوث وتقارير": ["بحث", "تقرير"],
+        "اختبارات وشرح": ["فاينل", "اختبار"],
+    },
+    "strong_phrases": [],
+    "noise_phrases": ["متى الاختبار", "موقع الجامعة", "ملخص", "تجميعات", "متى الكويز", "قاعة الاختبار", "حفل التخرج"],
+    "exclude_words": ["نقدم", "متوفر", "خدمات طلابية", "فريق متخصص", "تواصل معنا", "نعمل"],
+}
+
+
+def write_seed_keywords(path: Path) -> None:
+    path.write_text(json.dumps(SEED_KEYWORDS, ensure_ascii=False), encoding="utf-8")
+
+
 
 
 class SmartMatcherBase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.kw_path = Path(self.tmpdir.name) / "keywords.json"
-        shutil.copy(DEFAULT_KEYWORDS, self.kw_path)
+        write_seed_keywords(self.kw_path)
         self.matcher = StudentLeadMatcher(self.kw_path, ignore_competitor_ads=True)
 
     def tearDown(self) -> None:
@@ -154,7 +177,7 @@ class TestLinkUnderstanding(SmartMatcherBase):
         self.assertIn("رابط تليجرام", res.categories)
 
         kw2 = Path(self.tmpdir.name) / "kw2.json"
-        shutil.copy(DEFAULT_KEYWORDS, kw2)
+        write_seed_keywords(kw2)
         matcher = StudentLeadMatcher(
             kw2,
             options=MatchOptions(whatsapp_links=False, telegram_invite_links=False),

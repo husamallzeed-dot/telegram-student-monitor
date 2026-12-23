@@ -192,21 +192,16 @@ class TestLinkUnderstanding(SmartMatcherBase):
         )
         self.assertFalse(res.matched)
 
-    def test_alert_shows_link_type_and_reason(self) -> None:
+    def test_alert_is_simple_without_reason(self) -> None:
         res = self.matcher.match("ابي احد يحل واجبات chat.whatsapp.com/AbCdEfGh1234")
         html = format_alert_html(
             chat_title="قروب", sender_name="طالب", sender_id=1,
             sender_username=None, message_text="ابي احد يحل واجبات",
             message_link=None, result=res, show_reason=True,
         )
-        self.assertIn("رابط واتساب", html)
-        self.assertIn("سبب الالتقاط", html)
-        hidden = format_alert_html(
-            chat_title="قروب", sender_name="طالب", sender_id=1,
-            sender_username=None, message_text="ابي احد يحل واجبات",
-            message_link=None, result=res, show_reason=False,
-        )
-        self.assertNotIn("سبب الالتقاط", hidden)
+        self.assertIn("طلب جديد", html)
+        self.assertNotIn("سبب الالتقاط", html)
+        self.assertNotIn("رابط واتساب", html)
 
 
 class TestPerClientSmartSettings(unittest.TestCase):

@@ -684,7 +684,7 @@ class StudentLeadMatcher:
             if hit.label not in matched_keywords:
                 matched_keywords.append(hit.label)
         if semantic_ok and not matched_categories:
-            matched_categories.append("طلب مفهوم ذكيًا")
+            matched_categories.append("طلب")
         if example_ok and "مثال مدرّب" not in matched_categories:
             matched_categories.append("مثال مدرّب")
 

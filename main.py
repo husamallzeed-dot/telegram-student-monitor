@@ -96,7 +96,7 @@ def get_sender_info(sender) -> tuple[int | None, str, str | None, bool]:
     return None, "مستخدم غير معروف", None, False
 
 
-HELP_TEXT = """✦ <b>الرفيق الأكاديمي · أوامر الإدارة</b>
+HELP_TEXT = """<b>أوامر الإدارة</b>
 (تُرسل فقط داخل <b>الرسائل المحفوظة</b> ولا يراها أي شخص)
 
 • <code>.status</code> — عرض حالة المراقبة وإحصائيات اليوم والإجمالي
@@ -575,17 +575,17 @@ class StudentMonitorApp:
                     )
                 total_accounts = 1 + len(self.storage.list_accounts_for_owner(0))
                 msg = (
-                    f"✦ <b>حالة البوت:</b> {state_str}\n"
-                    f"◆ <b>الحسابات النشطة:</b> {self.active_accounts_count()}/{total_accounts}\n"
+                    f"<b>حالة البوت:</b> {state_str}\n"
+                    f"<b>الحسابات النشطة:</b> {self.active_accounts_count()}/{total_accounts}\n"
                     + "\n".join(acc_lines)
                     + "\n"
-                    f"◆ <b>مستوى الدقة:</b> {html.escape(strict_str)}\n"
-                    f"◆ <b>وضع المراقبة:</b> {mode_str}\n"
-                    f"✦ <b>التنبيهات عبر:</b> {html.escape(delivery_str)}\n"
-                    f"◆ <b>تنبيهات اليوم (UTC):</b> {stats['today']}\n"
-                    f"◆ <b>إجمالي التنبيهات:</b> {stats['total']}\n"
-                    f"✦ <b>عدد التصنيفات:</b> {len(self.matcher.categories)}\n"
-                    f"◇ <b>عبارات الاستبعاد:</b> {len(self.matcher.exclude_words)}"
+                    f"<b>حساسية الالتقاط:</b> {html.escape(strict_str)}\n"
+                    f"<b>وضع المراقبة:</b> {mode_str}\n"
+                    f"<b>التنبيهات عبر:</b> {html.escape(delivery_str)}\n"
+                    f"<b>تنبيهات اليوم (UTC):</b> {stats['today']}\n"
+                    f"<b>إجمالي التنبيهات:</b> {stats['total']}\n"
+                    f"<b>عدد التصنيفات:</b> {len(self.matcher.categories)}\n"
+                    f"<b>عبارات الاستبعاد:</b> {len(self.matcher.exclude_words)}"
                 )
                 await event.reply(msg, parse_mode="html")
             elif cmd == ".pause":
@@ -595,7 +595,7 @@ class StudentMonitorApp:
                 self.storage.set_paused(False)
                 await event.reply("● تم استئناف مراقبة المجموعات.", parse_mode="html")
             elif cmd == ".groups":
-                lines = ["◆ <b>المجموعات الموجودة في حسابك:</b>\n"]
+                lines = ["<b>المجموعات الموجودة في حسابك:</b>\n"]
                 count = 0
                 monitor_chans = self.get_monitor_channels()
                 async for dialog in self.client.iter_dialogs():
@@ -618,10 +618,10 @@ class StudentMonitorApp:
                 if chunk.strip():
                     await event.reply(chunk, parse_mode="html")
             elif cmd == ".keywords":
-                lines = ["✦ <b>الكلمات المفتاحية حسب التصنيف:</b>\n"]
+                lines = ["<b>الكلمات المفتاحية حسب التصنيف:</b>\n"]
                 for cat, words in self.matcher.categories.items():
                     lines.append(f"<b>• {html.escape(cat)}:</b> {html.escape('، '.join(words))}")
-                lines.append(f"\n<b>◇ الاستبعادات:</b> {html.escape('، '.join(self.matcher.exclude_words[:25]))}")
+                lines.append(f"\n<b>الاستبعادات:</b> {html.escape('، '.join(self.matcher.exclude_words[:25]))}")
                 if len(self.matcher.exclude_words) > 25:
                     lines.append(f"(+{len(self.matcher.exclude_words) - 25} عبارة أخرى في keywords.json)")
                 await event.reply("\n".join(lines)[:4000], parse_mode="html")
@@ -637,7 +637,7 @@ class StudentMonitorApp:
                 if self.matcher.add_keyword(keyword, category=category):
                     await event.reply(f"✓ تمت إضافة <b>{html.escape(keyword)}</b> إلى تصنيف <b>{html.escape(category)}</b>.", parse_mode="html")
                 else:
-                    await event.reply("◆ هذه الكلمة موجودة مسبقًا أو غير صالحة.")
+                    await event.reply("هذه الكلمة موجودة مسبقًا أو غير صالحة.")
             elif cmd == ".del":
                 if not arg:
                     await event.reply("الاستخدام: <code>.del كلمة</code>", parse_mode="html")
@@ -646,15 +646,15 @@ class StudentMonitorApp:
                 if removed:
                     await event.reply(f"✕ تم حذف <b>{html.escape(arg)}</b> من: {html.escape('، '.join(removed))}", parse_mode="html")
                 else:
-                    await event.reply("◇ لم يتم العثور على هذه الكلمة.")
+                    await event.reply("لم يتم العثور على هذه الكلمة.")
             elif cmd == ".exclude":
                 if not arg:
                     await event.reply("الاستخدام: <code>.exclude عبارة</code>", parse_mode="html")
                     return
                 if self.matcher.add_exclude(arg):
-                    await event.reply(f"◇ تمت إضافة عبارة الاستبعاد: <b>{html.escape(arg)}</b>", parse_mode="html")
+                    await event.reply(f"تمت إضافة عبارة الاستبعاد: <b>{html.escape(arg)}</b>", parse_mode="html")
                 else:
-                    await event.reply("◆ هذه العبارة موجودة مسبقًا.")
+                    await event.reply("هذه العبارة موجودة مسبقًا.")
             elif cmd == ".unexclude":
                 if not arg:
                     await event.reply("الاستخدام: <code>.unexclude عبارة</code>", parse_mode="html")
@@ -662,7 +662,7 @@ class StudentMonitorApp:
                 if self.matcher.remove_exclude(arg):
                     await event.reply(f"✓ تمت إزالة عبارة الاستبعاد: <b>{html.escape(arg)}</b>", parse_mode="html")
                 else:
-                    await event.reply("◇ لم يتم العثور على هذه العبارة.")
+                    await event.reply("لم يتم العثور على هذه العبارة.")
             elif cmd == ".reload":
                 self.matcher.load()
                 await event.reply("↻ تم إعادة تحميل ملف <code>keywords.json</code> بنجاح.", parse_mode="html")
@@ -677,7 +677,7 @@ class StudentMonitorApp:
                 )
                 if res.matched:
                     await event.reply(
-                        f"✓ <b>مطابقة!</b> ({res.score}/10) — الدقة: <b>{html.escape(res.confidence)}</b>\n"
+                        f"✓ <b>مطابقة!</b> ({res.score}/10) — حساسية الالتقاط: <b>{html.escape(res.confidence)}</b>\n"
                         f"التصنيف: {html.escape(' • '.join(res.categories))}\n"
                         f"الكلمات: {html.escape('، '.join(res.strong_phrases + res.keywords))}\n"
                         f"التفصيل: {html.escape(res.score_breakdown or '—')}",
@@ -1129,7 +1129,7 @@ class StudentMonitorApp:
             if banner_ok and self.account_warnings:
                 warn_lines = "\n".join(f"• {html.escape(w)}" for w in self.account_warnings)
                 await self.bot_controller.send(
-                    f"◇ <b>تنبيه بخصوص الحسابات الإضافية:</b>\n\n{warn_lines}"
+                    f"<b>تنبيه بخصوص الحسابات الإضافية:</b>\n\n{warn_lines}"
                 )
             elif not banner_ok:
                 bot_hint = f"@{bot_username}" if bot_username else "بوت التنبيهات"
@@ -1145,7 +1145,7 @@ class StudentMonitorApp:
                     )
                     await self.client.send_message(
                         "me",
-                        "◇ <b>تذكير لتفعيل الأزرار والتحكم من البوت:</b>\n\n"
+                        "<b>تذكير لتفعيل الأزرار والتحكم من البوت:</b>\n\n"
                         "البوت يعمل الآن ويراقب المجموعات، لكن لم نستطع إرسال رسالة البداية إلى بوت التنبيهات.\n"
                         f"{link_line}\n\n"
                         "بمجرد الضغط على <b>Start</b> ستظهر لك لوحة التحكم بالأزرار وتتحول جميع التنبيهات إلى البوت تلقائياً.",

@@ -8,25 +8,21 @@ from datetime import datetime, timedelta, timezone
 YEMEN_TZ = timezone(timedelta(hours=3))
 
 # --- Luxury brand identity (Telegram text UI) ---
-BRAND_NAME = "الرفيق الأكاديمي"
-BRAND_NAME_EN = "Academic Companion"
-BRAND_MARK = "✦"
-BRAND_TAGLINE = "رصدٌ ذكي · تنبيهٌ فوري · حضورٌ يليق بك"
-LUX_DIVIDER = "─ ─ ─ ✦ ─ ─ ─"
-LUX_RULE = "━━━━━━━━ ✦ ━━━━━━━━"
+BRAND_NAME = "بوت مراقبة الطلبات"
+BRAND_NAME_EN = "بوت مراقبة الطلبات"
+BRAND_MARK = ""
+BRAND_TAGLINE = ""
+LUX_DIVIDER = ""
+LUX_RULE = ""
 
 
 def brand_header(subtitle: str = "") -> str:
-    """Elegant, consistent header for Telegram HTML messages."""
-    lines = [f"{BRAND_MARK} <b>{BRAND_NAME}</b> {BRAND_MARK}"]
-    if subtitle:
-        lines.append(f"<i>{subtitle}</i>")
-    lines.append(LUX_DIVIDER)
-    return "\n".join(lines)
+    """عنوان بسيط وواضح لرسائل البوت."""
+    return f"<b>{subtitle}</b>" if subtitle else "<b>القائمة</b>"
 
 
 def brand_footer() -> str:
-    return f"{LUX_DIVIDER}\n<i>{BRAND_TAGLINE}</i>"
+    return ""
 
 # Calm OLED-friendly ANSI palette (disabled automatically when non-TTY or NO_COLOR is set)
 _USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
@@ -126,10 +122,10 @@ def render_startup_banner(
     rows = [
         "",
         teal(f"╭{line}╮"),
-        f"{teal('│')}  {bold(amber('✦'))} {bold('Academic Companion')}  {muted('· الرفيق الأكاديمي')}  {teal('│')}",
+        f"{teal('│')}  {bold(amber(''))} {bold('بوت مراقبة الطلبات')}  {muted('· بوت مراقبة الطلبات')}  {teal('│')}",
         teal(f"├{line}┤"),
         f"  {muted('الحسابات')}  : {emerald(f'{accounts_active}/{accounts_total} متصل')}",
-        f"  {muted('الدقة')}     : {teal(strictness_label)}",
+        f"  {muted('الحساسية')}     : {teal(strictness_label)}",
         f"  {muted('القاموس')}   : {kw_stats['keywords']} كلمة · {kw_stats['strong_phrases']} عبارة قوية · {kw_stats['exclude_words']} استبعاد",
         f"  {muted('المراقبة')}  : {mode_ar}",
         f"  {muted('التنبيهات')} : {delivery_mode}",

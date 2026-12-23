@@ -64,26 +64,26 @@ def main_menu_markup(paused: bool, accounts_count: int | None = None) -> dict[st
         if paused
         else {"text": "❚❚ إيقاف مؤقت", "callback_data": "pause_menu"}
     )
-    acc_label = f"◆ الحسابات · {accounts_count}" if accounts_count is not None else "◆ الحسابات"
+    acc_label = f"الحسابات · {accounts_count}" if accounts_count is not None else "الحسابات"
     return {
         "inline_keyboard": [
             [
-                {"text": "✦ الحالة والأداء", "callback_data": "status"},
-                {"text": "◆ ملخص اليوم", "callback_data": "summary"},
+                {"text": "الحالة", "callback_data": "status"},
+                {"text": "ملخص اليوم", "callback_data": "summary"},
             ],
             [
-                {"text": "✦ الكلمات والدقة", "callback_data": "kw_hub"},
-                {"text": "◆ اختبار رسالة", "callback_data": "test_msg"},
+                {"text": "الكلمات", "callback_data": "kw_hub"},
+                {"text": "اختبار رسالة", "callback_data": "test_msg"},
             ],
             [
                 {"text": acc_label, "callback_data": "accounts"},
-                {"text": "◆ المجموعات", "callback_data": "groups"},
+                {"text": "المجموعات", "callback_data": "groups"},
             ],
             [
                 pause_btn,
-                {"text": "✦ الإعدادات", "callback_data": "settings"},
+                {"text": "التحكم", "callback_data": "settings"},
             ],
-            [{"text": "✦ العملاء والاشتراكات ✦", "callback_data": "clients"}],
+            [{"text": "العملاء والاشتراكات ", "callback_data": "clients"}],
         ]
     }
 
@@ -324,7 +324,7 @@ class AlertBotController:
             {"command": "menu", "description": "فتح لوحة التحكم"},
             {"command": "status", "description": "حالة المراقبة والأداء"},
             {"command": "summary", "description": "ملخص آخر 24 ساعة"},
-            {"command": "keywords", "description": "إدارة الكلمات والدقة"},
+            {"command": "keywords", "description": "إدارة الكلمات"},
             {"command": "test", "description": "اختبار رسالة على الفلتر"},
             {"command": "accounts", "description": "الحسابات المربوطة / إضافة رقم"},
             {"command": "clients", "description": "العملاء والاشتراكات (للمالك)"},
@@ -356,7 +356,7 @@ class AlertBotController:
                 if flow.expired():
                     await self._clear_pending(pending_chat, remove_temp_session=True)
                     await self.send_to(
-                        pending_chat, "◇ انتهت مهلة العملية السابقة وتم إلغاؤها تلقائياً."
+                        pending_chat, "انتهت مهلة العملية السابقة وتم إلغاؤها تلقائياً."
                     )
 
             data = await self._api(
@@ -415,13 +415,13 @@ class AlertBotController:
         else:
             state_line = "● <b>الحالة</b>   يراقب الآن بنشاط"
 
-        subtitle = "لوحة المالك · يعمل الآن" if startup else "لوحة المالك"
+        subtitle = "القائمة · يعمل الآن" if startup else "القائمة"
         text = (
             f"{brand_header(subtitle)}\n"
             f"{state_line}\n"
-            f"◆ <b>حساباتك</b>   {active_acc}/{total_acc} متصل   ·   <b>العملاء</b>   {clients_count}\n"
-            f"◆ <b>دقة الفلتر</b>   {strict_label}\n"
-            f"✦ <b>فرص اليوم</b>   {stats['today']}   "
+            f"<b>حساباتك</b>   {active_acc}/{total_acc} متصل   ·   <b>العملاء</b>   {clients_count}\n"
+            f"<b>حساسية الالتقاط</b>   {strict_label}\n"
+            f"<b>طلبات اليوم</b>   {stats['today']}   "
             f"<code>{progress_bar(stats['handled_today'], stats['today'])}</code>\n"
             f"{brand_footer()}"
         )
@@ -474,23 +474,23 @@ class AlertBotController:
         acc_block = "\n".join(acc_lines) if acc_lines else "  —"
 
         return (
-            f"{brand_header('الحالة والأداء')}\n"
+            f"{brand_header('الحالة')}\n"
             f"{DIVIDER}\n"
             f"• <b>الحالة:</b> {state_str}\n"
             f"• <b>مدة التشغيل:</b> {uptime}\n"
             f"• <b>آخر رسالة وصلت:</b> {last_msg_str}\n"
             f"• <b>وضع المراقبة:</b> {mode_str}\n"
-            f"• <b>دقة الفلتر:</b> {html.escape(strict_label)}\n"
+            f"• <b>حساسية الالتقاط:</b> {html.escape(strict_label)}\n"
             f"• <b>السرعة:</b> {avg_ms:.2f} مللي ثانية ⚡\n"
             f"• <b>رسائل مفحوصة:</b> {self.app.messages_scanned}\n"
             f"{DIVIDER}\n"
-            f"◆ <b>اليوم:</b> {stats['today']} عميل  (تم التواصل: {stats['handled_today']})\n"
-            f"✦ <code>{progress_bar(stats['handled_today'], stats['today'])}</code>\n"
-            f"◆ <b>الإجمالي:</b> {stats['total']}  ·  "
-            f"◇ <b>مكتومة:</b> {muted_count}\n"
-            f"✦ <b>القاموس:</b> {kw_s['keywords']} كلمة · {kw_s['strong_phrases']} قوية · {kw_s['exclude_words']} استبعاد\n"
+            f"<b>اليوم:</b> {stats['today']} عميل  (تم التواصل: {stats['handled_today']})\n"
+            f"<code>{progress_bar(stats['handled_today'], stats['today'])}</code>\n"
+            f"<b>الإجمالي:</b> {stats['total']}  ·  "
+            f"<b>مكتومة:</b> {muted_count}\n"
+            f"<b>القاموس:</b> {kw_s['keywords']} كلمة · {kw_s['strong_phrases']} قوية · {kw_s['exclude_words']} استبعاد\n"
             f"{DIVIDER}\n"
-            f"<b>◆ أداء الحسابات:</b>\n{acc_block}"
+            f"<b>الحسابات:</b>\n{acc_block}"
         )
 
     def _build_summary_text(self) -> str:
@@ -506,13 +506,13 @@ class AlertBotController:
             cats = " · ".join(f"{html.escape(c)} ({n})" for c, n in s["top_categories"])
             lines.append(f"• <b>أكثر التصنيفات:</b> {cats}")
         if s["top_groups"]:
-            lines.append(f"\n{DIVIDER}\n◆ <b>أنشط المجموعات:</b>")
+            lines.append(f"\n{DIVIDER}\n<b>أنشط المجموعات:</b>")
             for g, n in s["top_groups"]:
                 lines.append(f"  • {html.escape(g)} ({n})")
 
         recent = self.app.storage.get_recent_alerts(limit=5)
         if recent:
-            lines.append(f"\n{DIVIDER}\n◆ <b>آخر 5 عملاء:</b>")
+            lines.append(f"\n{DIVIDER}\n<b>آخر 5 عملاء:</b>")
             for r in recent:
                 mark = "✓" if r.get("handled") else "🆕"
                 chat = html.escape((r.get("chat_title") or "مجموعة")[:26])
@@ -524,7 +524,7 @@ class AlertBotController:
                     lines.append(f"  {mark} {chat} — {cats}")
         else:
             lines.append("\nلا توجد تنبيهات مسجّلة في آخر 24 ساعة.")
-        lines.append(f"\n<i>◆ {format_yemen_time()} (توقيت اليمن)</i>")
+        lines.append(f"\n<i>{format_yemen_time()} (توقيت اليمن)</i>")
         return "\n".join(lines)
 
     def _build_kw_hub(self) -> tuple[str, dict[str, Any]]:
@@ -532,36 +532,36 @@ class AlertBotController:
         strict = self.app.get_strictness()
         strict_label = STRICTNESS_LABELS.get(strict, strict)
         text = (
-            f"{brand_header('الكلمات والدقة')}\n"
+            f"{brand_header('الكلمات')}\n"
             f"{DIVIDER}\n"
-            f"◆ <b>مستوى الدقة الحالي:</b> {html.escape(strict_label)}\n\n"
+            f"<b>حساسية الالتقاط الحالية:</b> {html.escape(strict_label)}\n\n"
             f"• <b>التصنيفات:</b> {st['categories']} ({st['keywords']} كلمة)\n"
             f"• <b>العبارات القوية:</b> {st['strong_phrases']} عبارة\n"
             f"• <b>سياق الضجيج (أسئلة عامة):</b> {st['noise_phrases']} عبارة\n"
             f"• <b>استبعاد إعلانات المنافسين:</b> {st['exclude_words']} عبارة\n"
             f"• <b>أمثلة مدرّبة:</b> {st.get('examples', 0)} مثال\n"
             f"{DIVIDER}\n"
-            "اختر قسماً للتصفح أو التعديل. الفهم الذكي قد يلتقط بدون كلمات؛ أوقفه من الإعدادات للتدريب بالكلمات فقط:"
+            "اختر قسماً للتصفح أو التعديل. فهم الطلب قد يلتقط بدون كلمات؛ أوقفه من التحكم للتدريب بالكلمات فقط:"
         )
         rows: list[list[dict[str, str]]] = [
             [
-                {"text": "◆ تغيير الدقة", "callback_data": "strict_menu"},
-                {"text": "◆ تصفح التصنيفات", "callback_data": "kw_cats"},
+                {"text": "حساسية الالتقاط", "callback_data": "strict_menu"},
+                {"text": "تصفح التصنيفات", "callback_data": "kw_cats"},
             ],
             [
                 {"text": "＋ إضافة كلمة", "callback_data": "add_kw"},
                 {"text": "✕ حذف كلمة", "callback_data": "del_kw"},
             ],
             [
-                {"text": "✦ عبارات قوية", "callback_data": "list_strong"},
-                {"text": "◇ عبارات الضجيج", "callback_data": "list_noise"},
+                {"text": "عبارات قوية", "callback_data": "list_strong"},
+                {"text": "عبارات تُتجاهل", "callback_data": "list_noise"},
             ],
             [
-                {"text": "◇ استبعاد إعلانات", "callback_data": "list_ex"},
+                {"text": "استبعاد إعلانات", "callback_data": "list_ex"},
                 {"text": "↻ إعادة تحميل", "callback_data": "reload_kw"},
             ],
             [
-                {"text": "◆ اختبار رسالة", "callback_data": "test_msg"},
+                {"text": "اختبار رسالة", "callback_data": "test_msg"},
                 {"text": "‹ الرئيسية", "callback_data": "menu"},
             ],
             [{"text": "✕ حذف كل كلماتي", "callback_data": "clear_kw_ask"}],
@@ -581,18 +581,18 @@ class AlertBotController:
             [{"text": f"✕ حذف {i + 1}", "callback_data": f"{prefix}ex_del:{i}"}]
             for i in range(len(examples))
         ]
-        rows.append([{"text": "✦ علّم البوت مثالًا", "callback_data": f"{prefix}teach_ex"}])
+        rows.append([{"text": "علّم البوت مثالًا", "callback_data": f"{prefix}teach_ex"}])
         rows.append([{"text": "‹ رجوع", "callback_data": "c_kw" if prefix else "kw_hub"}])
         return "\n".join(lines), {"inline_keyboard": rows}
 
     def _build_strictness_view(self) -> tuple[str, dict[str, Any]]:
         cur = self.app.get_strictness()
         text = (
-            "◆ <b>ضبط دقة الفلتر</b>\n"
+            "<b>ضبط حساسية الالتقاط</b>\n"
             f"{DIVIDER}\n"
             "• <b>صارم:</b> يلتقط فقط الطلبات الواضحة جداً (مثل: «مين يسويلي»، «بمقابل»، «احتاج احد يحل»). أقل إزعاج!\n"
             "• <b>متوازن (موصى به):</b> يلتقط الطلبات الحقيقية ويحجب الأسئلة العامة مثل «متى الاختبار» أو «ابي موقع الجامعة».\n"
-            "• <b>شامل:</b> يلتقط كل الإشارات الممكنة بما فيها الكلمات العامة (قد تظهر بعض النتائج المحتملة)."
+            "• <b>شامل:</b> يلتقط طلبات أكثر بما فيها الكلمات العامة (قد تظهر بعض النتائج المحتملة)."
         )
 
         def btn(key: str, title: str) -> dict[str, str]:
@@ -601,7 +601,7 @@ class AlertBotController:
 
         markup = {
             "inline_keyboard": [
-                [btn("strict", "◆ صارم (أدق)")],
+                [btn("strict", "صارم (أدق)")],
                 [btn("balanced", "⚖️ متوازن (موصى به)")],
                 [btn("broad", "🌐 شامل (أكثر)")],
                 [{"text": "‹ إدارة الكلمات", "callback_data": "kw_hub"}],
@@ -610,7 +610,7 @@ class AlertBotController:
         return text, markup
 
     def _build_kw_categories_view(self) -> tuple[str, dict[str, Any]]:
-        lines = ["◆ <b>اختر تصنيفاً لعرض كلماته وتعديلها:</b>\n"]
+        lines = ["<b>اختر تصنيفاً لعرض كلماته وتعديلها:</b>\n"]
         rows: list[list[dict[str, str]]] = []
         row: list[dict[str, str]] = []
         for cat, words in self.app.matcher.categories.items():
@@ -635,7 +635,7 @@ class AlertBotController:
         words = self.app.matcher.categories.get(category, [])
         chips = " ".join(f"<code>{html.escape(w)}</code>" for w in words) if words else "—"
         text = (
-            f"◆ <b>تصنيف: {html.escape(category)}</b> ({len(words)} كلمة)\n"
+            f"<b>تصنيف: {html.escape(category)}</b> ({len(words)} كلمة)\n"
             f"{DIVIDER}\n"
             f"{chips}"
         )
@@ -648,7 +648,7 @@ class AlertBotController:
         rows.append(top_row)
         rows.append(
             [
-                {"text": "◆ التصنيفات", "callback_data": "kw_cats"},
+                {"text": "التصنيفات", "callback_data": "kw_cats"},
                 {"text": "‹ إدارة الكلمات", "callback_data": "kw_hub"},
             ]
         )
@@ -664,9 +664,9 @@ class AlertBotController:
         strict_short = STRICTNESS_SHORT.get(self.app.get_strictness(), "متوازن")
 
         text = (
-            f"{brand_header('الإعدادات')}\n"
+            f"{brand_header('التحكم')}\n"
             f"{DIVIDER}\n"
-            f"• <b>دقة الفلتر:</b> {strict_short}\n"
+            f"• <b>حساسية الالتقاط:</b> {strict_short}\n"
             f"• <b>فلترة إعلانات المنافسين:</b> {'✓ مفعّلة' if comp else '✕ معطّلة'}\n"
             f"• <b>مراقبة القنوات:</b> {'✓ مفعّلة' if chans else '✕ مجموعات فقط'}\n"
             f"• <b>ملخص يومي (9م اليمن):</b> {'✓ مفعّل' if daily else '✕ معطّل'}\n"
@@ -677,7 +677,7 @@ class AlertBotController:
         markup = {
             "inline_keyboard": [
                 [
-                    {"text": f"◆ الدقة: {strict_short}", "callback_data": "strict_menu"},
+                    {"text": f"حساسية الالتقاط: {strict_short}", "callback_data": "strict_menu"},
                     {
                         "text": f"المنافسين: {'✓' if comp else '✕'}",
                         "callback_data": "tog_comp",
@@ -698,14 +698,14 @@ class AlertBotController:
                     {"text": f"التكرار: {dedup_h}س", "callback_data": "cyc_dedup"},
                 ],
                 [
-                    {"text": "◆ تعديل الرد السريع", "callback_data": "set_tpl"},
-                    {"text": f"◇ المكتومة ({muted_cnt})", "callback_data": "muted_list"},
+                    {"text": "تعديل الرد السريع", "callback_data": "set_tpl"},
+                    {"text": f"المكتومة ({muted_cnt})", "callback_data": "muted_list"},
                 ],
                 [
-                    {"text": "✦ الفهم الذكي والروابط", "callback_data": "smart"},
+                    {"text": "الفهم والروابط", "callback_data": "smart"},
                 ],
                 [
-                    {"text": "✦ تنبيه تجريبي", "callback_data": "test_alert"},
+                    {"text": "تنبيه تجريبي", "callback_data": "test_alert"},
                     {"text": "‹ الرئيسية", "callback_data": "menu"},
                 ],
             ]
@@ -719,14 +719,13 @@ class AlertBotController:
         back = "c_menu" if client else "settings"
         sens_label = SENSITIVITY_LABELS.get(opts.sensitivity, opts.sensitivity)
         text = (
-            f"{brand_header('الفهم الذكي والروابط')}\n"
+            f"{brand_header('الفهم والروابط')}\n"
             f"{DIVIDER}\n"
             "يفهم صياغات مثل «ابي احد يحل واجبات» وبدائلها، وروابط واتساب ودعوات تليجرام حتى لو مكسّرة بمسافات.\n\n"
-            f"• <b>الفهم الذكي:</b> {'✓ مفعّل' if opts.smart_enabled else '✕ معطّل'}\n"
+            f"• <b>فهم الطلب:</b> {'✓ مفعّل' if opts.smart_enabled else '✕ معطّل'}\n"
             f"• <b>روابط واتساب:</b> {'✓' if opts.whatsapp_links else '✕'}\n"
             f"• <b>روابط دعوة تليجرام:</b> {'✓' if opts.telegram_invite_links else '✕'}\n"
             f"• <b>الحساسية:</b> {html.escape(sens_label)}\n"
-            f"• <b>سبب الالتقاط في التنبيه:</b> {'✓ يظهر' if opts.show_reason else '✕ مخفي'}\n"
             f"{DIVIDER}\n"
             "إعداداتك هنا تخص حساباتك فقط."
         )
@@ -734,10 +733,9 @@ class AlertBotController:
             return {"text": f"{label}: {'✓' if on else '✕'}",
                     "callback_data": f"{pre}tog_{name}"}
         rows = [
-            [tog("✦ الفهم الذكي", opts.smart_enabled, "smart")],
+            [tog("فهم الطلب", opts.smart_enabled, "smart")],
             [tog("روابط واتساب", opts.whatsapp_links, "wa"),
              tog("دعوة تليجرام", opts.telegram_invite_links, "tg")],
-            [tog("سبب الالتقاط", opts.show_reason, "reason")],
             [
                 {"text": ("✓ " if opts.sensitivity == "conservative" else "") + "محافظة",
                  "callback_data": f"{pre}set_sens:conservative"},
@@ -746,7 +744,7 @@ class AlertBotController:
                 {"text": ("✓ " if opts.sensitivity == "broad" else "") + "واسعة",
                  "callback_data": f"{pre}set_sens:broad"},
             ],
-            [{"text": "◆ اختبار رسالة", "callback_data": "c_test" if client else "test_msg"},
+            [{"text": "اختبار رسالة", "callback_data": "c_test" if client else "test_msg"},
              {"text": "‹ رجوع", "callback_data": back}],
         ]
         return text, {"inline_keyboard": rows}
@@ -829,7 +827,7 @@ class AlertBotController:
         if storage.is_subscription_active(client_id):
             return f"● <b>اشتراكك مفعّل</b> حتى <b>{format_yemen_time(expires)}</b> <i>(اليمن)</i>"
         if expires:
-            return f"◇ <b>اشتراكك منتهٍ أو موقوف</b> · كان حتى {format_yemen_time(expires)}"
+            return f"<b>اشتراكك منتهٍ أو موقوف</b> · كان حتى {format_yemen_time(expires)}"
         return "○ <b>اشتراكك غير مفعّل بعد</b> · اربط حسابك ثم تواصل مع المشغّل للتفعيل"
 
     def _build_client_home(self, client_id: int) -> tuple[str, dict[str, Any]]:
@@ -839,21 +837,21 @@ class AlertBotController:
         text = (
             f"{brand_header('حسابك الخاص')}\n"
             f"{self._client_status_line(client_id)}\n"
-            f"◆ <b>حساباتك المربوطة</b>   {len(accounts)}\n"
-            f"✦ <b>تنبيهات اليوم</b>   {stats['today']}   ·   <b>الإجمالي</b>   {stats['total']}\n"
+            f"<b>حساباتك المربوطة</b>   {len(accounts)}\n"
+            f"<b>تنبيهات اليوم</b>   {stats['today']}   ·   <b>الإجمالي</b>   {stats['total']}\n"
             f"{'❚❚ المراقبة موقوفة منك مؤقتًا' if paused else '● المراقبة تعمل لحسابك'}\n"
             f"{brand_footer()}\n"
             "<i>تنبيهاتك تصلك هنا فقط، ولا ترى بيانات أي عميل آخر.</i>"
         )
         markup = {"inline_keyboard": [
-            [{"text": "✦ ربط حسابي", "callback_data": "c_link"},
-             {"text": "◆ حساباتي", "callback_data": "c_accounts"}],
-            [{"text": "✦ كلماتي", "callback_data": "c_kw"},
-             {"text": "◆ اختبار رسالة", "callback_data": "c_test"}],
-            [{"text": "✦ الفهم الذكي والروابط ✦", "callback_data": "c_smart"}],
+            [{"text": "ربط حسابي", "callback_data": "c_link"},
+             {"text": "حساباتي", "callback_data": "c_accounts"}],
+            [{"text": "كلماتي", "callback_data": "c_kw"},
+             {"text": "اختبار رسالة", "callback_data": "c_test"}],
+            [{"text": "الفهم والروابط ", "callback_data": "c_smart"}],
             [{"text": "▶ استئناف" if paused else "❚❚ إيقاف مؤقت",
               "callback_data": "c_resume" if paused else "c_pause"},
-             {"text": "◆ حالتي", "callback_data": "c_menu"}],
+             {"text": "حالتي", "callback_data": "c_menu"}],
         ]}
         return text, markup
 
@@ -878,7 +876,7 @@ class AlertBotController:
                  "callback_data": f"c_acc_{'off' if enabled else 'on'}:{int(row['id'])}"},
                 {"text": "✕ حذف الربط", "callback_data": f"c_rm_ask:{int(row['id'])}"},
             ])
-        buttons.append([{"text": "✦ ربط حساب", "callback_data": "c_link"},
+        buttons.append([{"text": "ربط حساب", "callback_data": "c_link"},
                         {"text": "‹ الرئيسية", "callback_data": "c_menu"}])
         return "\n".join(lines), {"inline_keyboard": buttons}
 
@@ -895,14 +893,14 @@ class AlertBotController:
             expires = self.app.storage.subscription_expires_at(cid)
             name = html.escape(client.get("display_name") or "عميل")
             uname = f"@{html.escape(client['username'])}" if client.get("username") else "بدون معرف"
-            state = f"● حتى {format_yemen_time(expires)}" if active else "◇ غير مفعّل/منتهٍ"
+            state = f"● حتى {format_yemen_time(expires)}" if active else "غير مفعّل/منتهٍ"
             lines.append(
                 f"\n<b>{name}</b> · {uname}\n"
                 f"   ID: <code>{cid}</code> · حسابات: {len(accounts)} · {state}"
             )
             rows.append([
                 {"text": "✓ تفعيل/تجديد 30 يوم", "callback_data": f"sub_act:{cid}:30"},
-                {"text": "◆ مدة أخرى", "callback_data": f"sub_days:{cid}"},
+                {"text": "مدة أخرى", "callback_data": f"sub_days:{cid}"},
             ])
             rows.append([
                 {"text": "❚❚ إيقاف", "callback_data": f"sub_stop:{cid}"},
@@ -921,8 +919,8 @@ class AlertBotController:
         await self.send_to(
             client_id,
             f"{brand_header('اشتراكك مفعّل')}\n"
-            f"✦ <b>المدة</b>   {days} يومًا\n"
-            f"◆ <b>ينتهي في</b>   <b>{format_yemen_time(expires)}</b> <i>(اليمن)</i>\n"
+            f"<b>المدة</b>   {days} يومًا\n"
+            f"<b>ينتهي في</b>   <b>{format_yemen_time(expires)}</b> <i>(اليمن)</i>\n"
             "إذا كان حسابك مربوطًا فالمراقبة تعمل الآن، وتنبيهاتك تصلك هنا فقط.",
             reply_markup=self._build_client_home(client_id)[1],
         )
@@ -1007,14 +1005,14 @@ class AlertBotController:
                 title=real_title or f"مجموعة {target_chat_id}",
                 owner_telegram_id=0,
             )
-            await self.answer_cb(cb_id, "◇ تم كتم المجموعة ولن تصلك تنبيهاتها.", show_alert=True)
+            await self.answer_cb(cb_id, "تم كتم المجموعة ولن تصلك تنبيهاتها.", show_alert=True)
             return
 
         if data.startswith("tpl:"):
             tpl = self.app.storage.get_state("reply_template", DEFAULT_REPLY_TEMPLATE)
             await self.answer_cb(cb_id)
             await self.send(
-                "◆ <b>اضغط على النص لنسخه ثم أرسله للعميل يدوياً:</b>\n\n"
+                "<b>اضغط على النص لنسخه ثم أرسله للعميل يدوياً:</b>\n\n"
                 f"<code>{html.escape(tpl)}</code>"
             )
             return
@@ -1053,7 +1051,7 @@ class AlertBotController:
                     "inline_keyboard": [
                         [
                             {"text": "↻ تحديث", "callback_data": "status"},
-                            {"text": "◆ ملخص اليوم", "callback_data": "summary"},
+                            {"text": "ملخص اليوم", "callback_data": "summary"},
                         ],
                         [{"text": "‹ الرئيسية", "callback_data": "menu"}],
                     ]
@@ -1105,7 +1103,7 @@ class AlertBotController:
             extra = f"\n<i>(+{len(items) - 40} عبارة أخرى في keywords.json)</i>" if len(items) > 40 else ""
             await self._nav(
                 msg_id,
-                f"✦ <b>العبارات القوية ({len(items)})</b>\n{DIVIDER}\n{body}{extra}",
+                f"<b>العبارات القوية ({len(items)})</b>\n{DIVIDER}\n{body}{extra}",
                 {
                     "inline_keyboard": [
                         [
@@ -1123,7 +1121,7 @@ class AlertBotController:
             extra = f"\n<i>(+{len(items) - 40} عبارة أخرى في keywords.json)</i>" if len(items) > 40 else ""
             await self._nav(
                 msg_id,
-                f"◇ <b>سياق الضجيج والأسئلة العامة ({len(items)})</b>\n{DIVIDER}\n{body}{extra}",
+                f"<b>عبارات تُتجاهل ({len(items)})</b>\n{DIVIDER}\n{body}{extra}",
                 {
                     "inline_keyboard": [
                         [
@@ -1141,7 +1139,7 @@ class AlertBotController:
             extra = f"\n<i>(+{len(items) - 40} عبارة أخرى في keywords.json)</i>" if len(items) > 40 else ""
             await self._nav(
                 msg_id,
-                f"◇ <b>عبارات استبعاد إعلانات المنافسين ({len(items)})</b>\n{DIVIDER}\n{body}{extra}",
+                f"<b>عبارات استبعاد إعلانات المنافسين ({len(items)})</b>\n{DIVIDER}\n{body}{extra}",
                 {
                     "inline_keyboard": [
                         [
@@ -1157,7 +1155,7 @@ class AlertBotController:
             await self._clear_pending(remove_temp_session=True)
             self._pending = PendingFlow(step="teach_ex")
             await self.send(
-                "✦ أرسل جملة مثال ليتعلمها البوت، مثل:\n<code>ابي احد يحل واجبات</code>\n"
+                "أرسل جملة مثال ليتعلمها البوت، مثل:\n<code>ابي احد يحل واجبات</code>\n"
                 "سيفهم المشابه لها: «احتاج احد يحل واجب»، «ابي احد يسوي واجب»…",
                 reply_markup=cancel_markup("kw_hub"),
             )
@@ -1174,7 +1172,7 @@ class AlertBotController:
             await self.answer_cb(cb_id)
             await self._nav(
                 msg_id,
-                "✕ <b>حذف كل كلماتك؟</b>\n\nسيُحذف كل ما درّبته من كلمات وعبارات واستبعادات، وتبقى الحسابات والاشتراكات والإعدادات كما هي.",
+                "✕ <b>حذف كل كلماتك؟</b>\n\nسيُحذف كل ما درّبته من كلمات وعبارات واستبعادات، وتبقى الحسابات والاشتراكات والتحكم كما هي.",
                 {"inline_keyboard": [
                     [{"text": "✕ نعم، احذف الكل", "callback_data": "clear_kw"}],
                     [{"text": "‹ إلغاء", "callback_data": "kw_hub"}],
@@ -1217,7 +1215,7 @@ class AlertBotController:
             cat = data.split(":", 1)[1]
             self._pending = PendingFlow(step="add_kw", data={"category": cat})
             await self.send(
-                f"✦ أرسل الكلمة المراد إضافتها إلى تصنيف <b>{html.escape(cat)}</b>:",
+                f"أرسل الكلمة المراد إضافتها إلى تصنيف <b>{html.escape(cat)}</b>:",
                 reply_markup=cancel_markup(),
             )
         elif data == "del_kw":
@@ -1230,7 +1228,7 @@ class AlertBotController:
             await self._clear_pending(remove_temp_session=True)
             self._pending = PendingFlow(step="add_ex")
             await self.send(
-                "◇ أرسل العبارة الإعلانية التي تريد استبعادها (لإعلانات المنافسين):",
+                "أرسل العبارة الإعلانية التي تريد استبعادها (لإعلانات المنافسين):",
                 reply_markup=cancel_markup(),
             )
         elif data == "del_ex":
@@ -1243,7 +1241,7 @@ class AlertBotController:
             await self._clear_pending(remove_temp_session=True)
             self._pending = PendingFlow(step="add_strong")
             await self.send(
-                "✦ أرسل العبارة القوية (مثل: <code>مين يصمملي بوستر</code>):",
+                "أرسل العبارة القوية (مثل: <code>مين يصمملي بوستر</code>):",
                 reply_markup=cancel_markup(),
             )
         elif data == "del_strong":
@@ -1256,20 +1254,20 @@ class AlertBotController:
             await self._clear_pending(remove_temp_session=True)
             self._pending = PendingFlow(step="add_noise")
             await self.send(
-                "◇ أرسل عبارة الضجيج/السؤال العام لحجبها (مثل: <code>متى تسليم الدرجات</code>):",
+                "أرسل عبارة تريد تجاهلها لحجبها (مثل: <code>متى تسليم الدرجات</code>):",
                 reply_markup=cancel_markup(),
             )
         elif data == "del_noise":
             await self.answer_cb(cb_id)
             await self._clear_pending(remove_temp_session=True)
             self._pending = PendingFlow(step="del_noise")
-            await self.send("✕ أرسل عبارة الضجيج التي تريد حذفها:", reply_markup=cancel_markup())
+            await self.send("✕ أرسل عبارة تُتجاهل التي تريد حذفها:", reply_markup=cancel_markup())
         elif data == "test_msg":
             await self.answer_cb(cb_id)
             await self._clear_pending(remove_temp_session=True)
             self._pending = PendingFlow(step="test_msg")
             await self.send(
-                "◆ <b>اختبار دقة الفلتر</b>\n\n"
+                "<b>اختبار حساسية الالتقاط</b>\n\n"
                 "أرسل نص أي رسالة الآن وسأخبرك فوراً: هل سيُرسل تنبيه؟ ما درجة الثقة؟ ولماذا قُبلت أو استُبعدت!",
                 reply_markup=cancel_markup(),
             )
@@ -1279,7 +1277,7 @@ class AlertBotController:
             self._pending = PendingFlow(step="set_tpl")
             current = self.app.storage.get_state("reply_template", DEFAULT_REPLY_TEMPLATE)
             await self.send(
-                "◆ <b>تعديل نص الرد السريع</b>\n\n"
+                "<b>تعديل نص الرد السريع</b>\n\n"
                 f"النص الحالي:\n<code>{html.escape(current)}</code>\n\n"
                 "أرسل النص الجديد الآن:",
                 reply_markup=cancel_markup(),
@@ -1394,8 +1392,8 @@ class AlertBotController:
             if not muted:
                 await self._nav(
                     msg_id,
-                    "◇ لا توجد مجموعات مكتومة من الأزرار.",
-                    back_menu_markup("settings", "‹ الإعدادات"),
+                    "لا توجد مجموعات مكتومة من الأزرار.",
+                    back_menu_markup("settings", "‹ التحكم"),
                 )
                 return
             rows = [
@@ -1407,10 +1405,10 @@ class AlertBotController:
                 ]
                 for m in muted[:20]
             ]
-            rows.append([{"text": "‹ الإعدادات", "callback_data": "settings"}])
+            rows.append([{"text": "‹ التحكم", "callback_data": "settings"}])
             await self._nav(
                 msg_id,
-                "◇ <b>المجموعات المتجاهلة:</b>\nاضغط على أي مجموعة لإعادة مراقبتها:",
+                "<b>المجموعات المتجاهلة:</b>\nاضغط على أي مجموعة لإعادة مراقبتها:",
                 {"inline_keyboard": rows},
             )
         elif data.startswith("unmute:"):
@@ -1422,7 +1420,7 @@ class AlertBotController:
                 await self._nav(
                     msg_id,
                     "🔊 تمت إعادة تفعيل المجموعة! لا توجد مجموعات مكتومة الآن.",
-                    back_menu_markup("settings", "‹ الإعدادات"),
+                    back_menu_markup("settings", "‹ التحكم"),
                 )
             else:
                 rows = [
@@ -1434,10 +1432,10 @@ class AlertBotController:
                     ]
                     for m in muted[:20]
                 ]
-                rows.append([{"text": "‹ الإعدادات", "callback_data": "settings"}])
+                rows.append([{"text": "‹ التحكم", "callback_data": "settings"}])
                 await self._nav(
                     msg_id,
-                    "◇ <b>المجموعات المتجاهلة:</b>",
+                    "<b>المجموعات المتجاهلة:</b>",
                     {"inline_keyboard": rows},
                 )
         elif data == "reload_kw":
@@ -1449,10 +1447,10 @@ class AlertBotController:
             text, markup = self._build_kw_hub()
             await self._nav(msg_id, text, markup)
         elif data == "test_alert":
-            await self.answer_cb(cb_id, "تم الإرسال ✦")
+            await self.answer_cb(cb_id, "تم الإرسال ")
             await self.send(
-                "✦ <b>تنبيه تجريبي بصوت!</b>\nإذا وصلك هذا الإشعار بصوت، فالبوت يعمل بشكل ممتاز.",
-                reply_markup=back_menu_markup("settings", "‹ الإعدادات"),
+                "<b>تنبيه تجريبي بصوت!</b>\nإذا وصلك هذا الإشعار بصوت، فالبوت يعمل بشكل ممتاز.",
+                reply_markup=back_menu_markup("settings", "‹ التحكم"),
             )
         elif data == "accounts":
             await self.answer_cb(cb_id)
@@ -1466,7 +1464,7 @@ class AlertBotController:
             if reconn:
                 extra += f"\n\n✓ تمت إعادة ربط {reconn} حساب بنجاح."
             if warns:
-                extra += "\n\n◇ " + "\n◇ ".join(html.escape(w) for w in warns[:4])
+                extra += "\n\n" + "\n".join(html.escape(w) for w in warns[:4])
             await self._nav(msg_id, text + extra, markup)
         elif data.startswith("acc_off:"):
             acc_id = int(data.split(":", 1)[1])
@@ -1493,7 +1491,7 @@ class AlertBotController:
             await self._clear_pending(remove_temp_session=True)
             self._pending = PendingFlow(step="acc_phone")
             await self.send(
-                "◆ <b>إضافة حساب تليجرام جديد للمراقبة</b>\n"
+                "<b>إضافة حساب تليجرام جديد للمراقبة</b>\n"
                 f"{DIVIDER}\n"
                 "أرسل <b>رقم الهاتف</b> مع رمز الدولة مثل:\n"
                 "<code>+9677XXXXXXXX</code> أو <code>+9665XXXXXXXX</code>\n\n"
@@ -1508,7 +1506,7 @@ class AlertBotController:
             label = html.escape(row["label"]) if row else f"#{acc_id}"
             await self._nav(
                 msg_id,
-                f"◇ <b>تأكيد حذف الحساب</b>\n\nهل تريد فصل وحذف <b>{label}</b> نهائياً؟",
+                f"<b>تأكيد حذف الحساب</b>\n\nهل تريد فصل وحذف <b>{label}</b> نهائياً؟",
                 {
                     "inline_keyboard": [
                         [
@@ -1547,7 +1545,7 @@ class AlertBotController:
             await self.answer_cb(cb_id)
             self._pending = PendingFlow(step="sub_days", data={"client_id": cid})
             await self.send(
-                f"◆ أرسل عدد أيام التفعيل/التجديد للعميل <code>{cid}</code> (مثال: 30):",
+                f"أرسل عدد أيام التفعيل/التجديد للعميل <code>{cid}</code> (مثال: 30):",
                 reply_markup=cancel_markup("clients"),
             )
         elif data.startswith("sub_stop:"):
@@ -1561,7 +1559,7 @@ class AlertBotController:
             await self.answer_cb(cb_id)
             await self._nav(
                 msg_id,
-                f"◇ حذف ربط العميل <code>{cid}</code> نهائيًا وحذف جلساته؟",
+                f"حذف ربط العميل <code>{cid}</code> نهائيًا وحذف جلساته؟",
                 {"inline_keyboard": [[
                     {"text": "✕ نعم، احذف", "callback_data": f"sub_del:{cid}"},
                     {"text": "إلغاء", "callback_data": "clients"},
@@ -1615,7 +1613,7 @@ class AlertBotController:
                     sender_username=sender_uname, handled=handled,
                 )
                 # Client menu instead of owner menu
-                markup["inline_keyboard"][-1][-1] = {"text": "✦ قائمتي", "callback_data": "c_menu"}
+                markup["inline_keyboard"][-1][-1] = {"text": "القائمة", "callback_data": "c_menu"}
                 if msg_id:
                     await self.edit_reply_markup(msg_id, markup, chat_id=chat)
                 await self.answer_cb(cb_id, "تم التحديث ✓")
@@ -1626,7 +1624,7 @@ class AlertBotController:
                 self.app.storage.add_excluded_chat(
                     target, title=title or f"مجموعة {target}", owner_telegram_id=client_id
                 )
-                await self.answer_cb(cb_id, "◇ تم كتم المجموعة عندك فقط", show_alert=True)
+                await self.answer_cb(cb_id, "تم كتم المجموعة عندك فقط", show_alert=True)
                 return
             alert_id = int(data.split(":", 1)[1])
             row = self.app.storage.get_alert(alert_id)
@@ -1634,7 +1632,7 @@ class AlertBotController:
                 await self.answer_cb(cb_id, "هذا التنبيه ليس لك", show_alert=True); return
             tpl = self.app.storage.get_state(f"client:{client_id}:reply_template", DEFAULT_REPLY_TEMPLATE)
             await self.answer_cb(cb_id)
-            await self.send_to(chat, f"◆ <b>رد سريع للنسخ:</b>\n\n<code>{html.escape(tpl)}</code>")
+            await self.send_to(chat, f"<b>رد سريع للنسخ:</b>\n\n<code>{html.escape(tpl)}</code>")
             return
 
         if data in {"c_menu", "menu"}:
@@ -1661,7 +1659,7 @@ class AlertBotController:
                 "ولا تشارك كودك مع أي شخص آخر. يمكنك حذف الربط والجلسة نهائيًا من «حساباتي» في أي وقت.\n\n"
                 "لن تبدأ المراقبة قبل تفعيل اشتراكك من المشغّل، وتتوقف تلقائيًا عند انتهائه.",
                 {"inline_keyboard": [[
-                    {"text": "✦ أوافق · ابدأ الربط", "callback_data": "c_link_yes"},
+                    {"text": "أوافق · ابدأ الربط", "callback_data": "c_link_yes"},
                     {"text": "إلغاء", "callback_data": "c_menu"},
                 ]]},
                 chat_id=chat,
@@ -1674,7 +1672,7 @@ class AlertBotController:
             ))
             await self.send_to(
                 chat,
-                "◆ أرسل <b>رقم هاتف حسابك</b> مع رمز الدولة مثل <code>+9677XXXXXXXX</code>.\n"
+                "أرسل <b>رقم هاتف حسابك</b> مع رمز الدولة مثل <code>+9677XXXXXXXX</code>.\n"
                 "سيصلك كود تحقق من تليجرام، ورسائل الكود/2FA تُحذف من المحادثة فورًا.",
                 reply_markup=cancel_markup("c_cancel"),
             )
@@ -1687,7 +1685,7 @@ class AlertBotController:
                 await self.answer_cb(cb_id)
                 await self._nav(
                     msg_id,
-                    f"◇ حذف ربط <b>{html.escape(row['label'])}</b> وجلسته نهائيًا؟",
+                    f"حذف ربط <b>{html.escape(row['label'])}</b> وجلسته نهائيًا؟",
                     {"inline_keyboard": [[
                         {"text": "✕ نعم، احذف", "callback_data": f"c_rm:{acc_id}"},
                         {"text": "إلغاء", "callback_data": "c_accounts"},
@@ -1742,17 +1740,17 @@ class AlertBotController:
             st = matcher.stats()
             await self._nav(
                 msg_id,
-                "✦ <b>كلماتك الخاصة</b>\n"
+                "<b>كلماتك الخاصة</b>\n"
                 f"{DIVIDER}\n"
                 f"• كلمات: {st['keywords']} · قوية: {st['strong_phrases']} · استبعاد: {st['exclude_words']} · أمثلة: {st.get('examples', 0)}\n"
-                "تعديلاتك تؤثر في حساباتك فقط. الفهم الذكي قد يلتقط بدون كلمات؛ أوقفه من الإعدادات للتدريب بالكلمات فقط.",
+                "تعديلاتك تؤثر في حساباتك فقط. فهم الطلب قد يلتقط بدون كلمات؛ أوقفه من التحكم للتدريب بالكلمات فقط.",
                 {"inline_keyboard": [
                     [{"text": "＋ إضافة كلمة", "callback_data": "c_add_kw"},
                      {"text": "✕ حذف كلمة", "callback_data": "c_del_kw"}],
-                    [{"text": "◇ إضافة استبعاد", "callback_data": "c_add_ex"},
-                     {"text": "◆ اختبار", "callback_data": "c_test"}],
-                    [{"text": "✦ علّم البوت مثالًا", "callback_data": "c_teach_ex"},
-                     {"text": "◆ أمثلتي", "callback_data": "c_list_examples"}],
+                    [{"text": "إضافة استبعاد", "callback_data": "c_add_ex"},
+                     {"text": "اختبار", "callback_data": "c_test"}],
+                    [{"text": "علّم البوت مثالًا", "callback_data": "c_teach_ex"},
+                     {"text": "أمثلتي", "callback_data": "c_list_examples"}],
                     [{"text": "✕ حذف كل كلماتي", "callback_data": "c_clear_kw_ask"}],
                     [{"text": "‹ الرئيسية", "callback_data": "c_menu"}],
                 ]},
@@ -1764,7 +1762,7 @@ class AlertBotController:
             self._set_pending(chat, PendingFlow(step="c_teach_ex", data={"owner_telegram_id": client_id}))
             await self.send_to(
                 chat,
-                "✦ أرسل جملة مثال ليتعلمها البوت عندك فقط، مثل:\n<code>ابي احد يحل واجبات</code>",
+                "أرسل جملة مثال ليتعلمها البوت عندك فقط، مثل:\n<code>ابي احد يحل واجبات</code>",
                 reply_markup=cancel_markup("c_cancel"),
             )
         elif data == "c_list_examples":
@@ -1795,7 +1793,7 @@ class AlertBotController:
             st = matcher.stats()
             await self._nav(
                 msg_id,
-                "✦ <b>كلماتك الخاصة</b>\n"
+                "<b>كلماتك الخاصة</b>\n"
                 f"{DIVIDER}\n"
                 f"• كلمات: {st['keywords']} · قوية: {st['strong_phrases']} · استبعاد: {st['exclude_words']} · أمثلة: {st.get('examples', 0)}\n"
                 "ابدأ تدريب البوت بكلماتك من الصفر.",
@@ -1812,8 +1810,8 @@ class AlertBotController:
             prompts = {
                 "c_add_kw": "＋ أرسل الكلمة لإضافتها إلى كلماتك:",
                 "c_del_kw": "✕ أرسل الكلمة لحذفها من كلماتك:",
-                "c_add_ex": "◇ أرسل عبارة الاستبعاد الخاصة بك:",
-                "c_test": "◆ أرسل نص رسالة لاختباره على كلماتك:",
+                "c_add_ex": "أرسل عبارة الاستبعاد الخاصة بك:",
+                "c_test": "أرسل نص رسالة لاختباره على كلماتك:",
             }
             await self.send_to(chat, prompts[data], reply_markup=cancel_markup("c_cancel"))
         else:
@@ -1877,7 +1875,7 @@ class AlertBotController:
             if pending is not None:
                 if pending.expired():
                     await self._clear_pending(incoming_chat_id, remove_temp_session=True)
-                    await self.send_to(incoming_chat_id, "◇ انتهت مهلة العملية السابقة.")
+                    await self.send_to(incoming_chat_id, "انتهت مهلة العملية السابقة.")
                     return
                 await self._handle_pending_input(text, msg_id, incoming_chat_id)
                 return
@@ -1902,7 +1900,7 @@ class AlertBotController:
         if self._pending is not None:
             if self._pending.expired():
                 await self._clear_pending(remove_temp_session=True)
-                await self.send("◇ انتهت مهلة العملية السابقة.")
+                await self.send("انتهت مهلة العملية السابقة.")
                 return
             await self._handle_pending_input(text, msg_id, self.owner_chat_id)
             return
@@ -1942,7 +1940,7 @@ class AlertBotController:
         elif cmd == "/add":
             if not arg:
                 self._pending = PendingFlow(step="add_kw", data={"category": "مخصصة"})
-                await self.send("✦ أرسل الكلمة لإضافتها:", reply_markup=cancel_markup())
+                await self.send("أرسل الكلمة لإضافتها:", reply_markup=cancel_markup())
                 return
             await self._do_add_keyword(arg, "مخصصة")
         elif cmd == "/del":
@@ -1954,21 +1952,21 @@ class AlertBotController:
         elif cmd == "/exclude":
             if not arg:
                 self._pending = PendingFlow(step="add_ex")
-                await self.send("◇ أرسل العبارة لاستبعادها:", reply_markup=cancel_markup())
+                await self.send("أرسل العبارة لاستبعادها:", reply_markup=cancel_markup())
                 return
             await self._do_add_exclude(arg)
         elif cmd in {"/teach", "/example"}:
             if not arg:
                 self._pending = PendingFlow(step="teach_ex")
-                await self.send("✦ أرسل جملة مثال ليتعلمها البوت:", reply_markup=cancel_markup())
+                await self.send("أرسل جملة مثال ليتعلمها البوت:", reply_markup=cancel_markup())
                 return
             ok = self.app.matcher.add_example(arg)
-            await self.send("✓ تعلّم البوت مثالك وسيفهم المشابه له." if ok else "◆ أرسل جملة كاملة أو المثال موجود مسبقًا.",
-                            reply_markup=back_menu_markup("list_examples", "◆ أمثلتي"))
+            await self.send("✓ تعلّم البوت مثالك وسيفهم المشابه له." if ok else "أرسل جملة كاملة أو المثال موجود مسبقًا.",
+                            reply_markup=back_menu_markup("list_examples", "أمثلتي"))
         elif cmd == "/test":
             if not arg:
                 self._pending = PendingFlow(step="test_msg")
-                await self.send("◆ أرسل نص الرسالة للاختبار:", reply_markup=cancel_markup())
+                await self.send("أرسل نص الرسالة للاختبار:", reply_markup=cancel_markup())
                 return
             await self._do_test_message(arg)
         elif cmd == "/clients":
@@ -2015,34 +2013,34 @@ class AlertBotController:
         elif step == "del_ex":
             self._pending = None
             ok = self.app.matcher.remove_exclude(text)
-            msg = f"✕ تمت إزالة الاستبعاد: <b>{html.escape(text)}</b>" if ok else "◇ لم يتم العثور على العبارة."
+            msg = f"✕ تمت إزالة الاستبعاد: <b>{html.escape(text)}</b>" if ok else "لم يتم العثور على العبارة."
             await self.send(msg, reply_markup=back_menu_markup("list_ex", "‹ الاستبعادات"))
         elif step == "add_strong":
             self._pending = None
             ok = self.app.matcher.add_strong_phrase(text)
-            msg = f"✦ تمت إضافة العبارة القوية: <b>{html.escape(text)}</b>" if ok else "◆ موجودة مسبقاً."
+            msg = f"تمت إضافة العبارة القوية: <b>{html.escape(text)}</b>" if ok else "موجودة مسبقاً."
             await self.send(msg, reply_markup=back_menu_markup("list_strong", "‹ العبارات القوية"))
         elif step == "del_strong":
             self._pending = None
             ok = self.app.matcher.remove_strong_phrase(text)
-            msg = f"✕ تمت إزالة العبارة القوية: <b>{html.escape(text)}</b>" if ok else "◇ لم يتم العثور على العبارة."
+            msg = f"✕ تمت إزالة العبارة القوية: <b>{html.escape(text)}</b>" if ok else "لم يتم العثور على العبارة."
             await self.send(msg, reply_markup=back_menu_markup("list_strong", "‹ العبارات القوية"))
         elif step == "add_noise":
             self._pending = None
             ok = self.app.matcher.add_noise_phrase(text)
-            msg = f"◇ تمت إضافة عبارة الضجيج: <b>{html.escape(text)}</b>" if ok else "◆ موجودة مسبقاً."
-            await self.send(msg, reply_markup=back_menu_markup("list_noise", "‹ عبارات الضجيج"))
+            msg = f"تمت إضافة عبارة تُتجاهل: <b>{html.escape(text)}</b>" if ok else "موجودة مسبقاً."
+            await self.send(msg, reply_markup=back_menu_markup("list_noise", "‹ عبارات تُتجاهل"))
         elif step == "del_noise":
             self._pending = None
             ok = self.app.matcher.remove_noise_phrase(text)
-            msg = f"✕ تمت إزالة عبارة الضجيج: <b>{html.escape(text)}</b>" if ok else "◇ لم يتم العثور على العبارة."
-            await self.send(msg, reply_markup=back_menu_markup("list_noise", "‹ عبارات الضجيج"))
+            msg = f"✕ تمت إزالة عبارة تُتجاهل: <b>{html.escape(text)}</b>" if ok else "لم يتم العثور على العبارة."
+            await self.send(msg, reply_markup=back_menu_markup("list_noise", "‹ عبارات تُتجاهل"))
         elif step == "teach_ex":
             self._pending = None
             ok = self.app.matcher.add_example(text)
             msg = (f"✓ تعلّم البوت مثالك: <b>{html.escape(text.strip())}</b>\n"
-                   "سيفهم المشابه له مع تحية أو كلمات زائدة.") if ok else "◆ أرسل جملة كاملة من كلمتين على الأقل، أو المثال موجود مسبقًا."
-            await self.send(msg, reply_markup=back_menu_markup("list_examples", "◆ أمثلتي"))
+                   "سيفهم المشابه له مع تحية أو كلمات زائدة.") if ok else "أرسل جملة كاملة من كلمتين على الأقل، أو المثال موجود مسبقًا."
+            await self.send(msg, reply_markup=back_menu_markup("list_examples", "أمثلتي"))
         elif step == "test_msg":
             self._pending = None
             await self._do_test_message(text)
@@ -2051,14 +2049,14 @@ class AlertBotController:
             self.app.storage.set_state("reply_template", text.strip())
             await self.send(
                 "✓ تم تحديث نص الرد السريع بنجاح.",
-                reply_markup=back_menu_markup("settings", "‹ الإعدادات"),
+                reply_markup=back_menu_markup("settings", "‹ التحكم"),
             )
         elif step == "sub_days":
             cid = int(flow.data.get("client_id") or 0)
             self._set_pending(chat_id, None)
             days_raw = "".join(ch for ch in text.translate(_PHONE_DIGIT_MAP) if ch.isdigit())
             if not cid or not days_raw or int(days_raw) < 1:
-                await self.send("◇ أرسل عدد أيام صحيحًا مثل 30.", reply_markup=back_menu_markup("clients", "◆ العملاء"))
+                await self.send("أرسل عدد أيام صحيحًا مثل 30.", reply_markup=back_menu_markup("clients", "العملاء"))
                 return
             expires = await self._activate_client_and_notify(cid, int(days_raw))
             t, m = self._build_clients_view()
@@ -2069,22 +2067,22 @@ class AlertBotController:
             matcher = self.app.get_matcher(client_id)
             if step == "c_add_kw":
                 ok = matcher.add_keyword(text.strip(), category="مخصصة")
-                msg = "✓ أُضيفت إلى كلماتك الخاصة." if ok else "◆ موجودة مسبقًا أو غير صالحة."
+                msg = "✓ أُضيفت إلى كلماتك الخاصة." if ok else "موجودة مسبقًا أو غير صالحة."
             elif step == "c_del_kw":
                 removed = matcher.remove_keyword(text.strip())
-                msg = "✕ حُذفت من كلماتك." if removed else "◇ لم أجدها في كلماتك."
+                msg = "✕ حُذفت من كلماتك." if removed else "لم أجدها في كلماتك."
             elif step == "c_teach_ex":
                 ok = matcher.add_example(text.strip())
-                msg = "✓ تعلّم البوت مثالك عندك فقط، وسيفهم المشابه له." if ok else "◆ أرسل جملة كاملة من كلمتين على الأقل، أو المثال موجود مسبقًا."
+                msg = "✓ تعلّم البوت مثالك عندك فقط، وسيفهم المشابه له." if ok else "أرسل جملة كاملة من كلمتين على الأقل، أو المثال موجود مسبقًا."
             elif step == "c_add_ex":
                 ok = matcher.add_exclude(text.strip())
-                msg = "◇ أُضيف الاستبعاد عندك فقط." if ok else "◆ موجود مسبقًا."
+                msg = "أُضيف الاستبعاد عندك فقط." if ok else "موجود مسبقًا."
             else:
                 res = matcher.match(text, min_length=self.app.get_min_message_length(),
                                     strictness=self.app.get_strictness_for(client_id))
                 msg = (
                     f"✓ <b>مطابقة</b> ({res.score}/10) — {html.escape(' · '.join(res.categories))}"
-                    + (f"\n✦ {html.escape(res.reason)}" if res.reason else "")
+                    + (f"\n{html.escape(res.reason)}" if res.reason else "")
                     if res.matched else
                     f"✕ <b>لن يصلك تنبيه</b> — {html.escape(res.excluded_reason or 'لا مطابقة')}"
                 )
@@ -2115,7 +2113,7 @@ class AlertBotController:
             )
         else:
             await self.send(
-                "◆ هذه الكلمة موجودة مسبقاً أو غير صالحة.",
+                "هذه الكلمة موجودة مسبقاً أو غير صالحة.",
                 reply_markup=back_menu_markup("kw_hub", "‹ إدارة الكلمات"),
             )
 
@@ -2128,19 +2126,19 @@ class AlertBotController:
             )
         else:
             await self.send(
-                "◇ لم يتم العثور على هذه الكلمة.",
+                "لم يتم العثور على هذه الكلمة.",
                 reply_markup=back_menu_markup("kw_hub", "‹ إدارة الكلمات"),
             )
 
     async def _do_add_exclude(self, raw: str) -> None:
         if self.app.matcher.add_exclude(raw):
             await self.send(
-                f"◇ تمت إضافة عبارة الاستبعاد: <b>{html.escape(raw)}</b>",
+                f"تمت إضافة عبارة الاستبعاد: <b>{html.escape(raw)}</b>",
                 reply_markup=back_menu_markup("list_ex", "‹ الاستبعادات"),
             )
         else:
             await self.send(
-                "◆ هذه العبارة موجودة مسبقاً.",
+                "هذه العبارة موجودة مسبقاً.",
                 reply_markup=back_menu_markup("list_ex", "‹ الاستبعادات"),
             )
 
@@ -2168,8 +2166,8 @@ class AlertBotController:
                 reply_markup={
                     "inline_keyboard": [
                         [
-                            {"text": "◆ اختبار أخرى", "callback_data": "test_msg"},
-                            {"text": "◆ تغيير الدقة", "callback_data": "strict_menu"},
+                            {"text": "اختبار أخرى", "callback_data": "test_msg"},
+                            {"text": "حساسية الالتقاط", "callback_data": "strict_menu"},
                         ],
                         [{"text": "‹ الرئيسية", "callback_data": "menu"}],
                     ]
@@ -2185,8 +2183,8 @@ class AlertBotController:
                 reply_markup={
                     "inline_keyboard": [
                         [
-                            {"text": "◆ اختبار أخرى", "callback_data": "test_msg"},
-                            {"text": "✦ الكلمات والدقة", "callback_data": "kw_hub"},
+                            {"text": "اختبار أخرى", "callback_data": "test_msg"},
+                            {"text": "الكلمات", "callback_data": "kw_hub"},
                         ],
                         [{"text": "‹ الرئيسية", "callback_data": "menu"}],
                     ]
@@ -2194,7 +2192,7 @@ class AlertBotController:
             )
 
     async def _send_groups(self) -> None:
-        lines = ["◆ <b>المجموعات المراقبة في جميع حساباتك:</b>\n"]
+        lines = ["<b>المجموعات المراقبة في جميع حساباتك:</b>\n"]
         total = 0
         monitor_chans = self.app.get_monitor_channels()
         for acc in self.app.accounts.values():
@@ -2209,9 +2207,9 @@ class AlertBotController:
                         acc_lines.append(f"• {title}\n  <code>{full_id}</code>")
                         total += 1
             except Exception as exc:
-                lines.append(f"<b>◆ {html.escape(acc.label)}:</b> تعذر الجلب ({html.escape(str(exc)[:60])})\n")
+                lines.append(f"<b>{html.escape(acc.label)}:</b> تعذر الجلب ({html.escape(str(exc)[:60])})\n")
                 continue
-            lines.append(f"<b>◆ {html.escape(acc.label)} ({len(acc_lines)}):</b>")
+            lines.append(f"<b>{html.escape(acc.label)} ({len(acc_lines)}):</b>")
             lines.extend(acc_lines[:40])
             if len(acc_lines) > 40:
                 lines.append(f"<i>(+{len(acc_lines) - 40} مجموعة أخرى)</i>")
@@ -2240,7 +2238,7 @@ class AlertBotController:
         if not phone.startswith("+") or len(phone) < 9:
             await self.send_to(
                 chat_id,
-                "◇ تأكد من كتابة الرقم مع رمز الدولة مثل: <code>+9677XXXXXXXX</code>",
+                "تأكد من كتابة الرقم مع رمز الدولة مثل: <code>+9677XXXXXXXX</code>",
                 reply_markup=cancel,
             )
             return
@@ -2318,7 +2316,7 @@ class AlertBotController:
         clean = raw_code.translate(_PHONE_DIGIT_MAP)
         code = "".join(ch for ch in clean if ch.isdigit())
         if not code:
-            await self.send_to(chat_id, "◇ أرسل أرقام كود التحقق فقط.", reply_markup=cancel)
+            await self.send_to(chat_id, "أرسل أرقام كود التحقق فقط.", reply_markup=cancel)
             return
 
         client = flow.temp_client
@@ -2347,13 +2345,13 @@ class AlertBotController:
             )
             return
         except PhoneCodeInvalidError:
-            await self.send_to(chat_id, "◇ كود التحقق غير صحيح. جرّب كتابته مرة أخرى:", reply_markup=cancel)
+            await self.send_to(chat_id, "كود التحقق غير صحيح. جرّب كتابته مرة أخرى:", reply_markup=cancel)
             return
         except PhoneCodeExpiredError:
             await self._clear_pending(chat_id, remove_temp_session=True)
             await self.send_to(
                 chat_id,
-                "◇ انتهت صلاحية الكود. أعد «إضافة حساب جديد».",
+                "انتهت صلاحية الكود. أعد «إضافة حساب جديد».",
                 reply_markup=back,
             )
             return
@@ -2380,7 +2378,7 @@ class AlertBotController:
         try:
             user = await client.sign_in(password=password)
         except PasswordHashInvalidError:
-            await self.send_to(chat_id, "◇ كلمة مرور التحقق بخطوتين غير صحيحة. حاول مجدداً:", reply_markup=cancel)
+            await self.send_to(chat_id, "كلمة مرور التحقق بخطوتين غير صحيحة. حاول مجدداً:", reply_markup=cancel)
             return
         except FloodWaitError as exc:
             await self._clear_pending(chat_id, remove_temp_session=True)
@@ -2432,7 +2430,7 @@ class AlertBotController:
             reason = "هذا هو الحساب الأساسي المربوط مسبقاً!" if already_primary else "هذا الحساب مربوط مسبقاً ولا يمكن ربطه مرة أخرى."
             await self.send_to(
                 chat_id,
-                f"◆ <b>{reason}</b>",
+                f"<b>{reason}</b>",
                 reply_markup=back,
             )
             return

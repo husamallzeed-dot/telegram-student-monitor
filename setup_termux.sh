@@ -75,7 +75,7 @@ EOF
 
 install_botupdate_command
 
-echo "==> 3/5 تجهيز ملف الإعدادات (.env)..."
+echo "==> 3/5 تجهيز ملف التحكم (.env)..."
 if [[ ! -f "$APP_DIR/.env" ]]; then
   read -r -p "أدخل API_ID: " IN_API_ID
   read -r -p "أدخل API_HASH: " IN_API_HASH

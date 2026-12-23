@@ -361,10 +361,10 @@ class TestUpgradedAccuracyAndUI(unittest.TestCase):
             account_label="حساب 2 (علي)",
             timestamp=datetime(2026, 12, 23, 12, 30, tzinfo=timezone.utc),
         )
-        self.assertIn("دقة عالية", html_msg)
+        self.assertIn("طلب جديد", html_msg)
         self.assertIn("03:30 م", html_msg)  # 12:30 UTC == 15:30 Yemen (UTC+3)
         self.assertIn("حساب 2 (علي)", html_msg)
-        self.assertIn("<code>", html_msg)
+        self.assertNotIn("دقة عالية", html_msg)
 
         markup = build_alert_markup(
             alert_id=1, chat_id=-1001, message_link="https://t.me/cs_group/77", sender_username="salem"
@@ -383,7 +383,7 @@ class TestUpgradedAccuracyAndUI(unittest.TestCase):
             today_alerts=4,
             total_alerts=25,
         )
-        self.assertIn("Academic Companion", banner)
+        self.assertIn("بوت مراقبة الطلبات", banner)
 
 
 if __name__ == "__main__":

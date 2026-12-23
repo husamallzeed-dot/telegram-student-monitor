@@ -5,10 +5,11 @@ import html
 import json
 import logging
 import os
+import shutil
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -115,6 +116,7 @@ class ManagedAccount:
     username: str = ""
     display_name: str = ""
     enabled: bool = True
+    owner_telegram_id: int = 0
     messages_scanned: int = 0
     alerts_caught: int = 0
     last_message_monotonic: float = 0.0
@@ -165,6 +167,7 @@ class StudentMonitorApp:
         self._account_retry_state: dict[str, tuple[int, float]] = {}
         self._supervising_accounts = False
         self._connecting_accounts: set[str] = set()
+        self._client_matchers: dict[int, StudentLeadMatcher] = {}
 
         # Runtime activity metrics
         self.started_monotonic = time.monotonic()
@@ -194,6 +197,77 @@ class StudentMonitorApp:
         self.storage.set_state("filter_strictness", mode)
         return True
 
+    # --- Per-client settings / matcher isolation (owner id 0 = operator) ---
+    def _client_key(self, owner_telegram_id: int, name: str) -> str:
+        return f"client:{int(owner_telegram_id)}:{name}"
+
+    def is_paused_for(self, owner_telegram_id: int = 0) -> bool:
+        if int(owner_telegram_id) == 0:
+            return self.storage.is_paused()
+        return self.storage.get_bool_state(self._client_key(owner_telegram_id, "paused"), False)
+
+    def set_paused_for(self, owner_telegram_id: int, paused: bool) -> None:
+        if int(owner_telegram_id) == 0:
+            self.storage.set_paused(paused)
+        else:
+            self.storage.set_bool_state(self._client_key(owner_telegram_id, "paused"), paused)
+
+    def get_matcher(self, owner_telegram_id: int = 0) -> StudentLeadMatcher:
+        owner = int(owner_telegram_id)
+        if owner == 0:
+            return self.matcher
+        cached = self._client_matchers.get(owner)
+        if cached is not None:
+            return cached
+        accounts_dir = ROOT / "accounts"
+        accounts_dir.mkdir(exist_ok=True)
+        try:
+            os.chmod(accounts_dir, 0o700)
+        except OSError:
+            pass
+        kw_file = accounts_dir / f"client_{owner}_keywords.json"
+        if not kw_file.exists():
+            base = Path(self.settings.keywords_file)
+            if not base.is_absolute():
+                base = ROOT / base
+            if base.exists():
+                shutil.copyfile(base, kw_file)
+            else:
+                kw_file.write_text('{"categories": {}, "exclude_words": []}\n', encoding="utf-8")
+            try:
+                os.chmod(kw_file, 0o600)
+            except OSError:
+                pass
+        strict = self.storage.get_state(self._client_key(owner, "strictness"), "balanced").lower()
+        if strict not in VALID_STRICTNESS:
+            strict = "balanced"
+        matcher = StudentLeadMatcher(
+            keywords_file=kw_file,
+            ignore_competitor_ads=self.storage.get_bool_state(
+                self._client_key(owner, "ignore_competitor_ads"), True
+            ),
+            strictness=strict,
+        )
+        self._client_matchers[owner] = matcher
+        return matcher
+
+    def get_strictness_for(self, owner_telegram_id: int = 0) -> str:
+        return self.get_matcher(owner_telegram_id).strictness
+
+    def set_strictness_for(self, owner_telegram_id: int, mode: str) -> bool:
+        if not self.get_matcher(owner_telegram_id).set_strictness(mode):
+            return False
+        if int(owner_telegram_id) == 0:
+            self.storage.set_state("filter_strictness", mode)
+        else:
+            self.storage.set_state(self._client_key(owner_telegram_id, "strictness"), mode)
+        return True
+
+    def monitoring_allowed(self, acc: ManagedAccount) -> bool:
+        if not acc.enabled or self.is_paused_for(acc.owner_telegram_id):
+            return False
+        return self.storage.is_subscription_active(acc.owner_telegram_id)
+
     def active_accounts_count(self) -> int:
         return sum(
             1 for a in self.accounts.values() if a.enabled and a.client.is_connected()
@@ -211,6 +285,8 @@ class StudentMonitorApp:
                     "label": acc.label,
                     "primary": acc.is_primary,
                     "enabled": acc.enabled,
+                    "owner_telegram_id": acc.owner_telegram_id,
+                    "subscription_active": self.storage.is_subscription_active(acc.owner_telegram_id),
                     "connected": bool(acc.client.is_connected()),
                     "messages_scanned": acc.messages_scanned,
                     "alerts_caught": acc.alerts_caught,
@@ -228,6 +304,8 @@ class StudentMonitorApp:
                     "label": row["label"],
                     "primary": False,
                     "enabled": bool(row.get("enabled", 1)),
+                    "owner_telegram_id": int(row.get("owner_telegram_id") or 0),
+                    "subscription_active": self.storage.is_subscription_active(int(row.get("owner_telegram_id") or 0)),
                     "connected": False,
                     "messages_scanned": 0,
                     "alerts_caught": 0,
@@ -256,14 +334,22 @@ class StudentMonitorApp:
         except Exception as exc:  # heartbeat must never kill monitoring
             logger.debug("تعذر كتابة heartbeat: %s", exc)
 
-    def _should_monitor_chat(self, chat_id: int, is_channel: bool) -> bool:
-        if is_channel and not self.get_monitor_channels():
+    def _should_monitor_chat(
+        self, chat_id: int, is_channel: bool, owner_telegram_id: int = 0
+    ) -> bool:
+        owner = int(owner_telegram_id)
+        monitor_channels = (
+            self.get_monitor_channels()
+            if owner == 0
+            else self.storage.get_bool_state(self._client_key(owner, "monitor_channels"), False)
+        )
+        if is_channel and not monitor_channels:
             return False
-        if chat_id in self.settings.excluded_chat_ids:
+        if owner == 0 and chat_id in self.settings.excluded_chat_ids:
             return False
-        if chat_id in self.storage.get_excluded_chat_ids():
+        if chat_id in self.storage.get_excluded_chat_ids(owner):
             return False
-        if self.settings.monitor_mode == "whitelist":
+        if owner == 0 and self.settings.monitor_mode == "whitelist":
             return chat_id in self.settings.allowed_chat_ids
         return True
 
@@ -275,11 +361,9 @@ class StudentMonitorApp:
         @acc.client.on(events.NewMessage(incoming=True))
         async def on_group_message(event: events.NewMessage.Event) -> None:
             try:
-                if not acc.enabled:
+                if not self.monitoring_allowed(acc):
                     return
                 if not (event.is_group or event.is_channel):
-                    return
-                if self.storage.is_paused():
                     return
 
                 now_mono = time.monotonic()
@@ -295,7 +379,7 @@ class StudentMonitorApp:
                 if isinstance(self.settings.alert_target, int) and chat_id == self.settings.alert_target:
                     return
                 is_broadcast_channel = bool(event.is_channel and not event.is_group)
-                if not self._should_monitor_chat(chat_id, is_channel=is_broadcast_channel):
+                if not self._should_monitor_chat(chat_id, is_channel=is_broadcast_channel, owner_telegram_id=acc.owner_telegram_id):
                     return
 
                 # Fast zero-network self check before matching
@@ -304,10 +388,10 @@ class StudentMonitorApp:
 
                 # Match FIRST using pre-compiled regexes (avoids network lookup on 99% of chatter!)
                 t0 = time.perf_counter()
-                result = self.matcher.match(
+                result = self.get_matcher(acc.owner_telegram_id).match(
                     text,
                     min_length=min_len,
-                    strictness=self.get_strictness(),
+                    strictness=self.get_strictness_for(acc.owner_telegram_id),
                 )
                 self.total_match_ms += (time.perf_counter() - t0) * 1000.0
                 self.messages_scanned += 1
@@ -318,7 +402,7 @@ class StudentMonitorApp:
                     return
 
                 dedup_h = self.get_dedup_hours()
-                if self.storage.is_duplicate(text, dedup_h):
+                if self.storage.is_duplicate(text, dedup_h, acc.owner_telegram_id):
                     logger.debug("رسالة مكررة في %s (%s)", chat_id, acc.label)
                     return
 
@@ -353,6 +437,7 @@ class StudentMonitorApp:
                     confidence=result.confidence,
                     message_text=text,
                     account_label=acc.label,
+                    owner_telegram_id=acc.owner_telegram_id,
                 )
                 acc.alerts_caught += 1
 
@@ -374,11 +459,18 @@ class StudentMonitorApp:
                     handled=False,
                 )
 
-                await self.notifier.send_alert(
-                    alert_html,
-                    reply_markup=markup,
-                    fallback_client=acc.client,
-                )
+                if acc.owner_telegram_id:
+                    sent = await self.notifier.send_alert_to_client(
+                        acc.owner_telegram_id, alert_html, reply_markup=markup
+                    )
+                    if not sent:
+                        logger.warning("تعذر إرسال تنبيه للعميل %s", acc.owner_telegram_id)
+                else:
+                    await self.notifier.send_alert(
+                        alert_html,
+                        reply_markup=markup,
+                        fallback_client=acc.client,
+                    )
                 logger.info(
                     "عميل جديد [%s] | %s | %s | %s (%d/10) | %s",
                     acc.label,
@@ -417,6 +509,8 @@ class StudentMonitorApp:
                 strict_str = STRICTNESS_LABELS.get(self.get_strictness(), self.get_strictness())
                 acc_lines = []
                 for item in self.accounts_status_snapshot():
+                    if int(item.get("owner_telegram_id") or 0) != 0:
+                        continue
                     if not item["enabled"]:
                         dot = "⏸"
                     elif item["connected"]:
@@ -427,7 +521,7 @@ class StudentMonitorApp:
                         f"  {dot} {html.escape(str(item['label']))} — "
                         f"فحص {item['messages_scanned']} · التقاط {item['alerts_caught']}"
                     )
-                total_accounts = 1 + len(self.storage.list_all_accounts())
+                total_accounts = 1 + len(self.storage.list_accounts_for_owner(0))
                 msg = (
                     f"📊 <b>حالة البوت:</b> {state_str}\n"
                     f"📲 <b>الحسابات النشطة:</b> {self.active_accounts_count()}/{total_accounts}\n"
@@ -551,6 +645,7 @@ class StudentMonitorApp:
         username: str,
         display_name: str,
         enabled: bool = True,
+        owner_telegram_id: int = 0,
     ) -> None:
         key = f"sec_{db_id}"
         previous = self.accounts.get(key)
@@ -564,6 +659,7 @@ class StudentMonitorApp:
             username=username,
             display_name=display_name,
             enabled=enabled,
+            owner_telegram_id=int(owner_telegram_id),
         )
         if previous is not None:
             acc.messages_scanned = previous.messages_scanned
@@ -637,6 +733,9 @@ class StudentMonitorApp:
             except Exception:
                 pass
 
+        owner_id = int(row.get("owner_telegram_id") or 0)
+        if owner_id and not self.storage.is_subscription_active(owner_id):
+            return False, "اشتراك العميل غير مفعّل أو منتهٍ"
         session_base = row["session_path"]
         session_file = Path(f"{session_base}.session")
         if not session_file.exists():
@@ -672,7 +771,12 @@ class StudentMonitorApp:
                 username=me.username or "",
                 display_name=name,
                 enabled=bool(row.get("enabled", 1)),
+                owner_telegram_id=owner_id,
             )
+            try:
+                os.chmod(session_file, 0o600)
+            except OSError:
+                pass
             return True, ""
         except Exception as exc:
             try:
@@ -683,7 +787,10 @@ class StudentMonitorApp:
 
     async def _load_saved_secondary_accounts(self) -> None:
         self.account_warnings.clear()
-        rows = self.storage.list_all_accounts()
+        rows = [
+            r for r in self.storage.list_all_accounts()
+            if self.storage.is_subscription_active(int(r.get("owner_telegram_id") or 0))
+        ]
         if not rows:
             return
         # Load in parallel: one slow/broken account cannot delay the rest.
@@ -716,6 +823,8 @@ class StudentMonitorApp:
 
         pending_rows = []
         for row in self.storage.list_all_accounts():
+            if not self.storage.is_subscription_active(int(row.get("owner_telegram_id") or 0)):
+                continue
             key = f"sec_{int(row['id'])}"
             existing = self.accounts.get(key)
             if existing is not None and existing.client.is_connected():
@@ -774,6 +883,11 @@ class StudentMonitorApp:
             for row in self.storage.list_all_accounts():
                 if not bool(row.get("enabled", 1)):
                     continue
+                if not self.storage.is_subscription_active(int(row.get("owner_telegram_id") or 0)):
+                    acc = self.accounts.get(f"sec_{int(row['id'])}")
+                    if acc is not None and acc.client.is_connected():
+                        jobs.append((f"expire_{int(row['id'])}", acc.client.disconnect()))
+                    continue
                 key = f"sec_{int(row['id'])}"
                 existing = self.accounts.get(key)
                 if existing is not None and existing.client.is_connected():
@@ -794,6 +908,8 @@ class StudentMonitorApp:
                     ok, reason = False, str(result)
                 else:
                     ok, reason = result
+                if key.startswith("expire_"):
+                    continue
                 if key == "primary" and primary is not None:
                     if ok:
                         primary.reconnect_attempts = 0
@@ -836,6 +952,40 @@ class StudentMonitorApp:
                             "🟢 <b>انتهت مدة الإيقاف المؤقت</b>\nتم استئناف المراقبة على جميع الحسابات تلقائياً!",
                             reply_markup=main_menu_markup(False),
                         )
+
+                # Subscription reminders / expiry (once per expiry date)
+                if self.bot_controller is not None:
+                    now_utc = datetime.now(timezone.utc)
+                    for client in self.storage.list_clients():
+                        cid = int(client["telegram_user_id"])
+                        expires = self.storage.subscription_expires_at(cid)
+                        if expires is None:
+                            continue
+                        key = expires.isoformat()
+                        remaining = expires - now_utc
+                        if client.get("suspended"):
+                            continue
+                        if remaining <= timedelta(0):
+                            if client.get("notified_expired_for") != key:
+                                self.storage.mark_client_notified(cid, "notified_expired_for", key)
+                                await self.bot_controller.send_to(
+                                    cid,
+                                    "⏰ <b>انتهى اشتراكك</b>\nتوقفت مراقبة حساباتك تلقائيًا. "
+                                    "جلستك محفوظة معطّلة للتجديد السريع، أو احذف الربط من القائمة. "
+                                    "تواصل مع المشغّل للتجديد.",
+                                )
+                        elif remaining <= timedelta(days=1):
+                            if client.get("notified_1d_for") != key:
+                                self.storage.mark_client_notified(cid, "notified_1d_for", key)
+                                await self.bot_controller.send_to(
+                                    cid, "⚠️ <b>اشتراكك ينتهي خلال يوم واحد.</b> تواصل مع المشغّل للتجديد."
+                                )
+                        elif remaining <= timedelta(days=3):
+                            if client.get("notified_3d_for") != key:
+                                self.storage.mark_client_notified(cid, "notified_3d_for", key)
+                                await self.bot_controller.send_to(
+                                    cid, "ℹ️ <b>اشتراكك ينتهي خلال 3 أيام.</b> تواصل مع المشغّل للتجديد."
+                                )
 
                 # 2. Optional daily summary at 21:00 Yemen time (UTC+3)
                 if self.bot_controller is not None and self.storage.get_bool_state(

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
+import stat
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,7 +21,7 @@ class AlertStorage:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema()
-        self._excluded_cache: set[int] | None = None
+        self._excluded_cache: dict[int, set[int]] = {}
 
     def _init_schema(self) -> None:
         with self._conn:
@@ -96,17 +98,74 @@ class AlertStorage:
                 """
             )
 
+            # --- Client subscriptions (owner_telegram_id=0 means the operator) ---
+            acc_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(accounts)")}
+            if "owner_telegram_id" not in acc_cols:
+                self._conn.execute(
+                    "ALTER TABLE accounts ADD COLUMN owner_telegram_id INTEGER NOT NULL DEFAULT 0"
+                )
+            alert_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(alerts)")}
+            if "owner_telegram_id" not in alert_cols:
+                self._conn.execute(
+                    "ALTER TABLE alerts ADD COLUMN owner_telegram_id INTEGER NOT NULL DEFAULT 0"
+                )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS clients (
+                    telegram_user_id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    subscription_expires_at TEXT,
+                    suspended INTEGER NOT NULL DEFAULT 0,
+                    notified_3d_for TEXT NOT NULL DEFAULT '',
+                    notified_1d_for TEXT NOT NULL DEFAULT '',
+                    notified_expired_for TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            ex_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(excluded_chats)")}
+            if "owner_telegram_id" not in ex_cols:
+                self._conn.execute("ALTER TABLE excluded_chats RENAME TO excluded_chats_legacy")
+                self._conn.execute(
+                    """
+                    CREATE TABLE excluded_chats (
+                        owner_telegram_id INTEGER NOT NULL DEFAULT 0,
+                        chat_id INTEGER NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        added_at TEXT NOT NULL,
+                        PRIMARY KEY (owner_telegram_id, chat_id)
+                    )
+                    """
+                )
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO excluded_chats(owner_telegram_id,chat_id,title,added_at) "
+                    "SELECT 0,chat_id,title,added_at FROM excluded_chats_legacy"
+                )
+                self._conn.execute("DROP TABLE excluded_chats_legacy")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts(owner_telegram_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alerts_owner_hash ON alerts(owner_telegram_id,text_hash,created_at)"
+            )
+        try:
+            os.chmod(self.db_path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+
     @staticmethod
     def hash_message(text: str) -> str:
         normalized = normalize_text(text)
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
-    def is_duplicate(self, text: str, dedup_hours: int) -> bool:
+    def is_duplicate(self, text: str, dedup_hours: int, owner_telegram_id: int = 0) -> bool:
         digest = self.hash_message(text)
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=dedup_hours)).isoformat()
         row = self._conn.execute(
-            "SELECT 1 FROM alerts WHERE text_hash = ? AND created_at >= ? LIMIT 1",
-            (digest, cutoff),
+            "SELECT 1 FROM alerts WHERE owner_telegram_id = ? AND text_hash = ? AND created_at >= ? LIMIT 1",
+            (int(owner_telegram_id), digest, cutoff),
         ).fetchone()
         return row is not None
 
@@ -125,6 +184,7 @@ class AlertStorage:
         confidence: str,
         message_text: str,
         account_label: str = "",
+        owner_telegram_id: int = 0,
     ) -> int:
         digest = self.hash_message(message_text)
         now = datetime.now(timezone.utc).isoformat()
@@ -135,9 +195,9 @@ class AlertStorage:
                     text_hash, chat_id, chat_title, sender_id, sender_name,
                     sender_username, message_id, message_link, categories,
                     keywords, confidence, message_text, created_at, handled,
-                    account_label
+                    account_label, owner_telegram_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     digest,
@@ -154,34 +214,49 @@ class AlertStorage:
                     message_text,
                     now,
                     account_label,
+                    int(owner_telegram_id),
                 ),
             )
             return int(cur.lastrowid)
 
-    def mark_alert_handled(self, alert_id: int, handled: bool = True) -> None:
-        with self._conn:
-            self._conn.execute(
-                "UPDATE alerts SET handled = ? WHERE id = ?",
-                (1 if handled else 0, alert_id),
-            )
+    def get_alert(self, alert_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_id),)).fetchone()
+        return dict(row) if row else None
 
-    def get_recent_alerts(self, limit: int = 5) -> list[dict[str, Any]]:
+    def mark_alert_handled(
+        self, alert_id: int, handled: bool = True, owner_telegram_id: int | None = None
+    ) -> bool:
+        with self._conn:
+            if owner_telegram_id is None:
+                cur = self._conn.execute(
+                    "UPDATE alerts SET handled = ? WHERE id = ?",
+                    (1 if handled else 0, int(alert_id)),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE alerts SET handled = ? WHERE id = ? AND owner_telegram_id = ?",
+                    (1 if handled else 0, int(alert_id), int(owner_telegram_id)),
+                )
+            return cur.rowcount > 0
+
+    def get_recent_alerts(self, limit: int = 5, owner_telegram_id: int = 0) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT * FROM alerts WHERE owner_telegram_id = ? ORDER BY id DESC LIMIT ?",
+            (int(owner_telegram_id), limit),
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_stats(self) -> dict[str, int]:
+    def get_stats(self, owner_telegram_id: int = 0) -> dict[str, int]:
         today_start = datetime.now(timezone.utc).replace(
             hour=0, minute=0, second=0, microsecond=0
         ).isoformat()
-        total = self._conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+        total = self._conn.execute("SELECT COUNT(*) FROM alerts WHERE owner_telegram_id = ?", (int(owner_telegram_id),)).fetchone()[0]
         today = self._conn.execute(
-            "SELECT COUNT(*) FROM alerts WHERE created_at >= ?", (today_start,)
+            "SELECT COUNT(*) FROM alerts WHERE owner_telegram_id = ? AND created_at >= ?", (int(owner_telegram_id), today_start)
         ).fetchone()[0]
         handled_today = self._conn.execute(
-            "SELECT COUNT(*) FROM alerts WHERE created_at >= ? AND handled = 1",
-            (today_start,),
+            "SELECT COUNT(*) FROM alerts WHERE owner_telegram_id = ? AND created_at >= ? AND handled = 1",
+            (int(owner_telegram_id), today_start),
         ).fetchone()[0]
         return {
             "today": int(today),
@@ -189,11 +264,11 @@ class AlertStorage:
             "total": int(total),
         }
 
-    def get_daily_summary(self, hours: int = 24) -> dict[str, Any]:
+    def get_daily_summary(self, hours: int = 24, owner_telegram_id: int = 0) -> dict[str, Any]:
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
         rows = self._conn.execute(
-            "SELECT chat_title, categories, handled FROM alerts WHERE created_at >= ?",
-            (cutoff,),
+            "SELECT chat_title, categories, handled FROM alerts WHERE owner_telegram_id = ? AND created_at >= ?",
+            (int(owner_telegram_id), cutoff),
         ).fetchall()
         cat_counter: Counter[str] = Counter()
         group_counter: Counter[str] = Counter()
@@ -278,44 +353,48 @@ class AlertStorage:
             self.set_state("pause_until", "")
 
     # --- Dynamic excluded chats (mute noisy groups from alert buttons) ---
-    def get_excluded_chat_ids(self) -> set[int]:
-        if self._excluded_cache is None:
-            rows = self._conn.execute("SELECT chat_id FROM excluded_chats").fetchall()
-            self._excluded_cache = {int(r["chat_id"]) for r in rows}
-        return self._excluded_cache
+    def get_excluded_chat_ids(self, owner_telegram_id: int = 0) -> set[int]:
+        owner = int(owner_telegram_id)
+        if owner not in self._excluded_cache:
+            rows = self._conn.execute(
+                "SELECT chat_id FROM excluded_chats WHERE owner_telegram_id = ?", (owner,)
+            ).fetchall()
+            self._excluded_cache[owner] = {int(r["chat_id"]) for r in rows}
+        return self._excluded_cache[owner]
 
-    def add_excluded_chat(self, chat_id: int, title: str = "") -> bool:
+    def add_excluded_chat(self, chat_id: int, title: str = "", owner_telegram_id: int = 0) -> bool:
         now = datetime.now(timezone.utc).isoformat()
         with self._conn:
             cur = self._conn.execute(
                 """
-                INSERT INTO excluded_chats (chat_id, title, added_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(chat_id) DO UPDATE SET title = COALESCE(NULLIF(excluded.title, ''), excluded_chats.title)
+                INSERT INTO excluded_chats (owner_telegram_id, chat_id, title, added_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(owner_telegram_id, chat_id) DO UPDATE SET title = COALESCE(NULLIF(excluded.title, ''), excluded_chats.title)
                 """,
-                (int(chat_id), title, now),
+                (int(owner_telegram_id), int(chat_id), title, now),
             )
-            self._excluded_cache = None
+            self._excluded_cache.pop(int(owner_telegram_id), None)
             return cur.rowcount > 0
 
-    def remove_excluded_chat(self, chat_id: int) -> bool:
+    def remove_excluded_chat(self, chat_id: int, owner_telegram_id: int = 0) -> bool:
         with self._conn:
             cur = self._conn.execute(
-                "DELETE FROM excluded_chats WHERE chat_id = ?", (int(chat_id),)
+                "DELETE FROM excluded_chats WHERE owner_telegram_id = ? AND chat_id = ?", (int(owner_telegram_id), int(chat_id)),
             )
-            self._excluded_cache = None
+            self._excluded_cache.pop(int(owner_telegram_id), None)
             return cur.rowcount > 0
 
-    def list_excluded_chats(self) -> list[dict[str, Any]]:
+    def list_excluded_chats(self, owner_telegram_id: int = 0) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT chat_id, title, added_at FROM excluded_chats ORDER BY added_at DESC"
+            "SELECT chat_id, title, added_at FROM excluded_chats WHERE owner_telegram_id = ? ORDER BY added_at DESC",
+            (int(owner_telegram_id),),
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_latest_chat_title(self, chat_id: int) -> str:
+    def get_latest_chat_title(self, chat_id: int, owner_telegram_id: int = 0) -> str:
         row = self._conn.execute(
-            "SELECT chat_title FROM alerts WHERE chat_id = ? AND chat_title IS NOT NULL AND chat_title != '' ORDER BY id DESC LIMIT 1",
-            (int(chat_id),),
+            "SELECT chat_title FROM alerts WHERE owner_telegram_id = ? AND chat_id = ? AND chat_title IS NOT NULL AND chat_title != '' ORDER BY id DESC LIMIT 1",
+            (int(owner_telegram_id), int(chat_id)),
         ).fetchone()
         return str(row["chat_title"]) if row else ""
 
@@ -329,15 +408,16 @@ class AlertStorage:
         user_id: int | None,
         username: str,
         display_name: str,
+        owner_telegram_id: int = 0,
     ) -> int:
         now = datetime.now(timezone.utc).isoformat()
         with self._conn:
             cur = self._conn.execute(
                 """
-                INSERT INTO accounts (label, phone, session_path, user_id, username, display_name, enabled, added_at)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                INSERT INTO accounts (label, phone, session_path, user_id, username, display_name, enabled, added_at, owner_telegram_id)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
-                (label, phone, session_path, user_id, username or "", display_name or "", now),
+                (label, phone, session_path, user_id, username or "", display_name or "", now, int(owner_telegram_id)),
             )
             return int(cur.lastrowid)
 
@@ -384,6 +464,106 @@ class AlertStorage:
         with self._conn:
             self._conn.execute("DELETE FROM accounts WHERE id = ?", (int(account_id),))
         return acc
+
+    # --- Client subscriptions ---
+    def ensure_client(self, telegram_user_id: int, username: str = "", display_name: str = "") -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO clients(telegram_user_id,username,display_name,created_at,updated_at)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET
+                  username=CASE WHEN excluded.username!='' THEN excluded.username ELSE clients.username END,
+                  display_name=CASE WHEN excluded.display_name!='' THEN excluded.display_name ELSE clients.display_name END,
+                  updated_at=excluded.updated_at
+                """,
+                (int(telegram_user_id), username or "", display_name or "", now, now),
+            )
+        return self.get_client(telegram_user_id)  # type: ignore[return-value]
+
+    def get_client(self, telegram_user_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM clients WHERE telegram_user_id = ?", (int(telegram_user_id),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_clients(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM clients ORDER BY created_at ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _parse_dt(raw: str | None) -> datetime | None:
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+    def subscription_expires_at(self, telegram_user_id: int) -> datetime | None:
+        client = self.get_client(telegram_user_id)
+        return self._parse_dt(client.get("subscription_expires_at")) if client else None
+
+    def is_subscription_active(self, telegram_user_id: int, now: datetime | None = None) -> bool:
+        if int(telegram_user_id) == 0:
+            return True
+        client = self.get_client(telegram_user_id)
+        if not client or client.get("suspended"):
+            return False
+        expires = self._parse_dt(client.get("subscription_expires_at"))
+        return bool(expires and expires > (now or datetime.now(timezone.utc)))
+
+    def activate_client(self, telegram_user_id: int, days: int = 30, now: datetime | None = None) -> datetime:
+        days = max(1, int(days))
+        now = now or datetime.now(timezone.utc)
+        self.ensure_client(telegram_user_id)
+        current = self.subscription_expires_at(telegram_user_id)
+        base = current if current and current > now and not (self.get_client(telegram_user_id) or {}).get("suspended") else now
+        expires = base + timedelta(days=days)
+        with self._conn:
+            self._conn.execute(
+                "UPDATE clients SET subscription_expires_at=?, suspended=0, "
+                "notified_3d_for='', notified_1d_for='', notified_expired_for='', updated_at=? "
+                "WHERE telegram_user_id=?",
+                (expires.isoformat(), now.isoformat(), int(telegram_user_id)),
+            )
+        return expires
+
+    def stop_client(self, telegram_user_id: int) -> bool:
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE clients SET suspended=1, updated_at=? WHERE telegram_user_id=?",
+                (datetime.now(timezone.utc).isoformat(), int(telegram_user_id)),
+            )
+            return cur.rowcount > 0
+
+    def delete_client(self, telegram_user_id: int) -> bool:
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM clients WHERE telegram_user_id=?", (int(telegram_user_id),)
+            )
+            return cur.rowcount > 0
+
+    def mark_client_notified(self, telegram_user_id: int, field: str, expiry_key: str) -> None:
+        if field not in {"notified_3d_for", "notified_1d_for", "notified_expired_for"}:
+            raise ValueError(field)
+        with self._conn:
+            self._conn.execute(
+                f"UPDATE clients SET {field}=? WHERE telegram_user_id=?",
+                (expiry_key, int(telegram_user_id)),
+            )
+
+    def list_accounts_for_owner(self, owner_telegram_id: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM accounts WHERE owner_telegram_id=? ORDER BY id ASC",
+            (int(owner_telegram_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
 
     def close(self) -> None:
         self._conn.close()

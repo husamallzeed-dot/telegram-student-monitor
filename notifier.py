@@ -187,20 +187,37 @@ class AlertNotifier:
         html_text: str,
         *,
         reply_markup: dict[str, Any] | None = None,
+        chat_id: str | int | None = None,
     ) -> bool:
-        if not self.use_alert_bot:
+        if not self.settings.alert_bot_token:
             return False
-        return await self._send_via_bot(html_text, reply_markup=reply_markup)
+        target = str(chat_id).strip() if chat_id is not None else self.alert_bot_chat_id
+        if not target:
+            return False
+        return await self._send_via_bot(html_text, reply_markup=reply_markup, chat_id=target)
+
+    async def send_alert_to_client(
+        self,
+        client_telegram_id: int,
+        html_text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
+        """Client alerts go only to that client via the bot; never to the owner."""
+        return await self.send_bot_message(
+            html_text, reply_markup=reply_markup, chat_id=int(client_telegram_id)
+        )
 
     async def _send_via_bot(
         self,
         html_text: str,
         *,
         reply_markup: dict[str, Any] | None = None,
+        chat_id: str | int | None = None,
     ) -> bool:
         url = f"https://api.telegram.org/bot{self.settings.alert_bot_token}/sendMessage"
         payload: dict[str, Any] = {
-            "chat_id": self.alert_bot_chat_id,
+            "chat_id": str(chat_id) if chat_id is not None else self.alert_bot_chat_id,
             "text": html_text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,

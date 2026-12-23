@@ -37,6 +37,9 @@ class FakeStorage:
     def is_paused(self) -> bool:
         return False
 
+    def is_subscription_active(self, owner_telegram_id: int = 0) -> bool:
+        return True
+
 
 def bare_app(rows: list[dict]) -> StudentMonitorApp:
     app = StudentMonitorApp.__new__(StudentMonitorApp)

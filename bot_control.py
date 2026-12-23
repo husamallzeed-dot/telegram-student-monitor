@@ -83,6 +83,7 @@ def main_menu_markup(paused: bool, accounts_count: int | None = None) -> dict[st
                 pause_btn,
                 {"text": "⚙️ الإعدادات", "callback_data": "settings"},
             ],
+            [{"text": "👥 العملاء والاشتراكات", "callback_data": "clients"}],
         ]
     }
 
@@ -122,6 +123,7 @@ def _safe_cb(prefix: str, value: str, max_bytes: int = 64) -> str | None:
 @dataclass
 class PendingFlow:
     step: str
+    chat_id: str = ""
     created_at: float = field(default_factory=time.monotonic)
     data: dict[str, Any] = field(default_factory=dict)
     temp_client: TelegramClient | None = None
@@ -141,10 +143,38 @@ class AlertBotController:
         self._http: httpx.AsyncClient | None = None
         self._offset = 0
         self._stop_event = asyncio.Event()
-        self._pending: PendingFlow | None = None
+        self._pending_by_chat: dict[str, PendingFlow] = {}
 
     def set_owner_chat_id(self, chat_id: str | int) -> None:
         self.owner_chat_id = str(chat_id).strip()
+
+    @property
+    def _pending(self) -> PendingFlow | None:
+        return self._pending_by_chat.get(self.owner_chat_id)
+
+    @_pending.setter
+    def _pending(self, flow: PendingFlow | None) -> None:
+        if flow is None:
+            self._pending_by_chat.pop(self.owner_chat_id, None)
+        else:
+            flow.chat_id = flow.chat_id or self.owner_chat_id
+            self._pending_by_chat[self.owner_chat_id] = flow
+
+    def _get_pending(self, chat_id: str | int) -> PendingFlow | None:
+        return self._pending_by_chat.get(str(chat_id))
+
+    def _set_pending(self, chat_id: str | int, flow: PendingFlow | None) -> None:
+        key = str(chat_id)
+        if flow is None:
+            self._pending_by_chat.pop(key, None)
+        else:
+            flow.chat_id = key
+            self._pending_by_chat[key] = flow
+
+    def _is_owner(self, chat_id: str | int, from_id: str | int = "") -> bool:
+        return bool(self.owner_chat_id) and str(chat_id) == self.owner_chat_id and (
+            not from_id or str(from_id) == self.owner_chat_id
+        )
 
     async def _get_http(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -180,9 +210,10 @@ class AlertBotController:
         text: str,
         *,
         reply_markup: dict[str, Any] | None = None,
+        chat_id: str | int | None = None,
     ) -> dict[str, Any] | None:
         payload: dict[str, Any] = {
-            "chat_id": self.owner_chat_id,
+            "chat_id": str(chat_id) if chat_id is not None else self.owner_chat_id,
             "text": text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
@@ -191,15 +222,21 @@ class AlertBotController:
             payload["reply_markup"] = reply_markup
         return await self._api("sendMessage", payload)
 
+    async def send_to(
+        self, chat_id: str | int, text: str, *, reply_markup: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        return await self.send(text, reply_markup=reply_markup, chat_id=chat_id)
+
     async def edit(
         self,
         message_id: int,
         text: str,
         *,
         reply_markup: dict[str, Any] | None = None,
+        chat_id: str | int | None = None,
     ) -> bool:
         payload: dict[str, Any] = {
-            "chat_id": self.owner_chat_id,
+            "chat_id": str(chat_id) if chat_id is not None else self.owner_chat_id,
             "message_id": message_id,
             "text": text,
             "parse_mode": "HTML",
@@ -215,32 +252,37 @@ class AlertBotController:
         msg_id: int | None,
         text: str,
         reply_markup: dict[str, Any] | None = None,
+        chat_id: str | int | None = None,
     ) -> None:
         """Navigate cleanly in-place when possible to avoid cluttering the chat."""
         if msg_id:
-            ok = await self.edit(msg_id, text, reply_markup=reply_markup)
+            ok = await self.edit(msg_id, text, reply_markup=reply_markup, chat_id=chat_id)
             if ok:
                 return
-        await self.send(text, reply_markup=reply_markup)
+        await self.send(text, reply_markup=reply_markup, chat_id=chat_id)
 
     async def edit_reply_markup(
         self,
         message_id: int,
         reply_markup: dict[str, Any],
+        chat_id: str | int | None = None,
     ) -> None:
         await self._api(
             "editMessageReplyMarkup",
             {
-                "chat_id": self.owner_chat_id,
+                "chat_id": str(chat_id) if chat_id is not None else self.owner_chat_id,
                 "message_id": message_id,
                 "reply_markup": reply_markup,
             },
         )
 
-    async def delete_msg(self, message_id: int) -> None:
+    async def delete_msg(self, message_id: int, chat_id: str | int | None = None) -> None:
         await self._api(
             "deleteMessage",
-            {"chat_id": self.owner_chat_id, "message_id": message_id},
+            {
+                "chat_id": str(chat_id) if chat_id is not None else self.owner_chat_id,
+                "message_id": message_id,
+            },
         )
 
     async def answer_cb(self, callback_id: str, text: str = "", show_alert: bool = False) -> None:
@@ -253,11 +295,13 @@ class AlertBotController:
             },
         )
 
-    async def _clear_pending(self, *, remove_temp_session: bool = False) -> None:
-        if self._pending is None:
+    async def _clear_pending(
+        self, chat_id: str | int | None = None, *, remove_temp_session: bool = False
+    ) -> None:
+        key = str(chat_id) if chat_id is not None else self.owner_chat_id
+        flow = self._pending_by_chat.pop(key, None)
+        if flow is None:
             return
-        flow = self._pending
-        self._pending = None
         if flow.temp_client is not None:
             try:
                 await flow.temp_client.disconnect()
@@ -282,6 +326,7 @@ class AlertBotController:
             {"command": "keywords", "description": "إدارة الكلمات والدقة"},
             {"command": "test", "description": "اختبار رسالة على الفلتر"},
             {"command": "accounts", "description": "الحسابات المربوطة / إضافة رقم"},
+            {"command": "clients", "description": "العملاء والاشتراكات (للمالك)"},
             {"command": "groups", "description": "المجموعات المراقبة"},
             {"command": "pause", "description": "إيقاف المراقبة مؤقتاً"},
             {"command": "resume", "description": "استئناف المراقبة"},
@@ -306,9 +351,12 @@ class AlertBotController:
         logger.info("تم تشغيل لوحة التحكم التفاعلية داخل بوت التنبيهات.")
         await self._api("deleteWebhook", {"drop_pending_updates": False})
         while not self._stop_event.is_set():
-            if self._pending and self._pending.expired():
-                await self._clear_pending(remove_temp_session=True)
-                await self.send("⌛ انتهت مهلة العملية السابقة وتم إلغاؤها تلقائياً.")
+            for pending_chat, flow in list(self._pending_by_chat.items()):
+                if flow.expired():
+                    await self._clear_pending(pending_chat, remove_temp_session=True)
+                    await self.send_to(
+                        pending_chat, "⌛ انتهت مهلة العملية السابقة وتم إلغاؤها تلقائياً."
+                    )
 
             data = await self._api(
                 "getUpdates",
@@ -338,7 +386,8 @@ class AlertBotController:
 
     async def stop(self) -> None:
         self._stop_event.set()
-        await self._clear_pending(remove_temp_session=True)
+        for pending_chat in list(self._pending_by_chat):
+            await self._clear_pending(pending_chat, remove_temp_session=True)
         if self._http is not None:
             await self._http.aclose()
             self._http = None
@@ -347,14 +396,16 @@ class AlertBotController:
     def _menu_markup(self) -> dict[str, Any]:
         return main_menu_markup(
             self.app.storage.is_paused(),
-            accounts_count=self.app.active_accounts_count(),
+            accounts_count=sum(1 for a in self.app.accounts.values() if a.owner_telegram_id == 0 and a.enabled and a.client.is_connected()),
         )
 
     def _build_home_view(self, *, startup: bool = False) -> tuple[str, dict[str, Any]]:
         paused = self.app.storage.is_paused()
         stats = self.app.storage.get_stats()
-        active_acc = self.app.active_accounts_count()
-        total_acc = 1 + len(self.app.storage.list_all_accounts())
+        owner_accounts = [a for a in self.app.accounts.values() if a.owner_telegram_id == 0]
+        active_acc = sum(1 for a in owner_accounts if a.enabled and a.client.is_connected())
+        total_acc = 1 + len(self.app.storage.list_accounts_for_owner(0))
+        clients_count = len(self.app.storage.list_clients())
         strict_key = self.app.get_strictness()
         strict_label = STRICTNESS_SHORT.get(strict_key, strict_key)
 
@@ -372,7 +423,7 @@ class AlertBotController:
             f"{header}\n"
             f"{DIVIDER}\n"
             f"{state_line}\n"
-            f"📱 <b>الحسابات:</b> {active_acc}/{total_acc} متصل\n"
+            f"📱 <b>حساباتك:</b> {active_acc}/{total_acc} متصل · 👥 عملاء: {clients_count}\n"
             f"🎯 <b>دقة الفلتر:</b> {strict_label}\n"
             f"📬 <b>عملاء اليوم:</b> {stats['today']}  ·  "
             f"<code>{progress_bar(stats['handled_today'], stats['today'])}</code>\n"
@@ -413,6 +464,8 @@ class AlertBotController:
 
         acc_lines: list[str] = []
         for item in self.app.accounts_status_snapshot():
+            if int(item.get("owner_telegram_id") or 0) != 0:
+                continue
             if not item["enabled"]:
                 dot = "⏸"
             elif item["connected"]:
@@ -662,7 +715,7 @@ class AlertBotController:
             )
 
         # Every secondary account stored in SQLite (active, paused, or disconnected)
-        saved_rows = self.app.storage.list_all_accounts()
+        saved_rows = self.app.storage.list_accounts_for_owner(0)
         for row_data in saved_rows:
             db_id = int(row_data["id"])
             key = f"sec_{db_id}"
@@ -712,22 +765,148 @@ class AlertBotController:
         )
         return "\n".join(lines), {"inline_keyboard": rows}
 
+
+    # --- Client subscriptions ---
+    def _client_status_line(self, client_id: int) -> str:
+        storage = self.app.storage
+        expires = storage.subscription_expires_at(client_id)
+        if storage.is_subscription_active(client_id):
+            return f"🟢 <b>اشتراكك مفعّل</b> حتى <b>{format_yemen_time(expires)}</b> (توقيت اليمن)"
+        if expires:
+            return f"⏰ <b>اشتراكك منتهٍ/موقوف</b> (كان حتى {format_yemen_time(expires)})"
+        return "⚪ <b>اشتراكك غير مفعّل بعد</b> — اربط حسابك ثم تواصل مع المشغّل للتفعيل"
+
+    def _build_client_home(self, client_id: int) -> tuple[str, dict[str, Any]]:
+        accounts = self.app.storage.list_accounts_for_owner(client_id)
+        stats = self.app.storage.get_stats(client_id)
+        paused = self.app.is_paused_for(client_id)
+        text = (
+            "✨ <b>مراقب عملاء الطلاب · حسابك</b>\n"
+            f"{DIVIDER}\n"
+            f"{self._client_status_line(client_id)}\n"
+            f"📱 <b>حساباتك المربوطة:</b> {len(accounts)}\n"
+            f"📬 <b>تنبيهات اليوم:</b> {stats['today']} · الإجمالي {stats['total']}\n"
+            f"{'⏸ المراقبة موقوفة منك مؤقتًا' if paused else '🟢 المراقبة غير موقوفة منك'}\n"
+            f"{DIVIDER}\n"
+            "تنبيهاتك تصلك هنا فقط، ولا ترى بيانات أي عميل آخر."
+        )
+        markup = {"inline_keyboard": [
+            [{"text": "🔗 ربط حسابي", "callback_data": "c_link"},
+             {"text": "📱 حساباتي", "callback_data": "c_accounts"}],
+            [{"text": "🔑 كلماتي", "callback_data": "c_kw"},
+             {"text": "🧪 اختبار رسالة", "callback_data": "c_test"}],
+            [{"text": "▶️ استئناف" if paused else "⏸ إيقاف مؤقت",
+              "callback_data": "c_resume" if paused else "c_pause"},
+             {"text": "🔄 حالتي", "callback_data": "c_menu"}],
+        ]}
+        return text, markup
+
+    def _build_client_accounts(self, client_id: int) -> tuple[str, dict[str, Any]]:
+        rows = self.app.storage.list_accounts_for_owner(client_id)
+        lines = ["📱 <b>حساباتك المربوطة</b>", DIVIDER, self._client_status_line(client_id)]
+        buttons: list[list[dict[str, str]]] = []
+        if not rows:
+            lines.append("\nلا يوجد حساب مربوط بعد. اضغط «ربط حسابي».")
+        for row in rows:
+            acc = self.app.accounts.get(f"sec_{int(row['id'])}")
+            connected = bool(acc and acc.client.is_connected())
+            enabled = bool(row.get("enabled", 1))
+            badge = "🟢" if connected and enabled else ("⏸" if not enabled else "🔴")
+            lines.append(
+                f"\n{badge} <b>{html.escape(row['label'])}</b>\n"
+                f"   {html.escape(row.get('display_name') or '-')} · "
+                f"@{html.escape(row.get('username') or '-')}"
+            )
+            buttons.append([
+                {"text": "⏸ إيقاف" if enabled else "▶️ تشغيل",
+                 "callback_data": f"c_acc_{'off' if enabled else 'on'}:{int(row['id'])}"},
+                {"text": "🗑 حذف الربط", "callback_data": f"c_rm_ask:{int(row['id'])}"},
+            ])
+        buttons.append([{"text": "🔗 ربط حساب", "callback_data": "c_link"},
+                        {"text": "🔙 الرئيسية", "callback_data": "c_menu"}])
+        return "\n".join(lines), {"inline_keyboard": buttons}
+
+    def _build_clients_view(self) -> tuple[str, dict[str, Any]]:
+        clients = self.app.storage.list_clients()
+        lines = ["👥 <b>العملاء والاشتراكات</b>", DIVIDER]
+        rows: list[list[dict[str, str]]] = []
+        if not clients:
+            lines.append("لا يوجد عملاء بعد. أعطِ العميل رابط هذا البوت ليضغط Start ويربط حسابه، ثم فعّله من هنا.")
+        for client in clients[:30]:
+            cid = int(client["telegram_user_id"])
+            accounts = self.app.storage.list_accounts_for_owner(cid)
+            active = self.app.storage.is_subscription_active(cid)
+            expires = self.app.storage.subscription_expires_at(cid)
+            name = html.escape(client.get("display_name") or "عميل")
+            uname = f"@{html.escape(client['username'])}" if client.get("username") else "بدون معرف"
+            state = f"🟢 حتى {format_yemen_time(expires)}" if active else "⏰ غير مفعّل/منتهٍ"
+            lines.append(
+                f"\n<b>{name}</b> · {uname}\n"
+                f"   ID: <code>{cid}</code> · حسابات: {len(accounts)} · {state}"
+            )
+            rows.append([
+                {"text": "✅ تفعيل/تجديد 30 يوم", "callback_data": f"sub_act:{cid}:30"},
+                {"text": "📅 مدة أخرى", "callback_data": f"sub_days:{cid}"},
+            ])
+            rows.append([
+                {"text": "⏸ إيقاف", "callback_data": f"sub_stop:{cid}"},
+                {"text": "🗑 حذف الربط", "callback_data": f"sub_del_ask:{cid}"},
+            ])
+        rows.append([{"text": "🔙 الرئيسية", "callback_data": "menu"}])
+        return "\n".join(lines)[:3900], {"inline_keyboard": rows}
+
+    async def _activate_client_and_notify(self, client_id: int, days: int) -> datetime:
+        expires = self.app.storage.activate_client(client_id, days)
+        # Reconnect saved sessions immediately; supervisor also retries.
+        try:
+            await self.app.reconnect_all_accounts()
+        except Exception:
+            logger.exception("تعذر إعادة ربط حسابات العميل بعد التفعيل")
+        await self.send_to(
+            client_id,
+            f"✅ <b>تم تفعيل اشتراكك لمدة {days} يومًا</b>\n"
+            f"ينتهي في <b>{format_yemen_time(expires)}</b> (توقيت اليمن).\n"
+            "إذا كان حسابك مربوطًا فالمراقبة تعمل الآن، وتنبيهاتك تصلك هنا فقط.",
+            reply_markup=self._build_client_home(client_id)[1],
+        )
+        return expires
+
+    async def _stop_client_and_notify(self, client_id: int) -> None:
+        self.app.storage.stop_client(client_id)
+        for row in self.app.storage.list_accounts_for_owner(client_id):
+            acc = self.app.accounts.get(f"sec_{int(row['id'])}")
+            if acc is not None and acc.client.is_connected():
+                try:
+                    await acc.client.disconnect()
+                except Exception:
+                    pass
+        await self.send_to(
+            client_id,
+            "⏸ <b>تم إيقاف اشتراكك</b>\nتوقفت المراقبة، وجلستك محفوظة معطّلة للتجديد السريع أو حذف الربط من القائمة.",
+        )
+
+    async def _delete_client_links(self, client_id: int) -> int:
+        count = 0
+        for row in self.app.storage.list_accounts_for_owner(client_id):
+            if await self.app.remove_secondary_account(int(row["id"])):
+                count += 1
+        return count
+
     # --- Callback handlers ---
     async def _handle_callback(self, cb: dict[str, Any]) -> None:
         cb_id = cb.get("id", "")
         msg = cb.get("message") or {}
         chat_id = str((msg.get("chat") or {}).get("id", ""))
         from_id = str((cb.get("from") or {}).get("id", ""))
-        if chat_id != self.owner_chat_id and from_id != self.owner_chat_id:
-            logger.warning(
-                "تم تجاهل ضغطة زر من chat_id=%s / from_id=%s (المالك المتوقع=%s).",
-                chat_id,
-                from_id,
-                self.owner_chat_id,
-            )
-            return
         data = cb.get("data", "")
         msg_id = msg.get("message_id")
+        if not self._is_owner(chat_id, from_id):
+            # Private chats only: chat id must equal the pressing user id.
+            if not chat_id.isdigit() or chat_id != from_id:
+                await self.answer_cb(cb_id, "غير متاح هنا", show_alert=True)
+                return
+            await self._handle_client_callback(cb, int(chat_id), data, msg_id)
+            return
 
         # Alert-attached buttons
         if data.startswith("done:") or data.startswith("undone:"):
@@ -735,6 +914,10 @@ class AlertBotController:
             if len(parts) == 3:
                 is_done = parts[0] == "done"
                 alert_id = int(parts[1])
+                alert_row = self.app.storage.get_alert(alert_id)
+                if not alert_row or int(alert_row.get("owner_telegram_id") or 0) != 0:
+                    await self.answer_cb(cb_id, "هذا التنبيه ليس لك", show_alert=True)
+                    return
                 alert_chat_id = int(parts[2])
                 self.app.storage.mark_alert_handled(alert_id, is_done)
                 old_rows = (msg.get("reply_markup") or {}).get("inline_keyboard", [])
@@ -765,6 +948,7 @@ class AlertBotController:
             self.app.storage.add_excluded_chat(
                 target_chat_id,
                 title=real_title or f"مجموعة {target_chat_id}",
+                owner_telegram_id=0,
             )
             await self.answer_cb(cb_id, "🔇 تم كتم المجموعة ولن تصلك تنبيهاتها.", show_alert=True)
             return
@@ -1176,12 +1360,18 @@ class AlertBotController:
             await self._nav(msg_id, text + extra, markup)
         elif data.startswith("acc_off:"):
             acc_id = int(data.split(":", 1)[1])
+            row = self.app.storage.get_account(acc_id)
+            if not row or int(row.get("owner_telegram_id") or 0) != 0:
+                await self.answer_cb(cb_id, "هذا حساب عميل", show_alert=True); return
             self.app.set_secondary_account_enabled(acc_id, False)
             await self.answer_cb(cb_id, "تم إيقاف مراقبة الحساب ⏸")
             text, markup = self._build_accounts_view()
             await self._nav(msg_id, text, markup)
         elif data.startswith("acc_on:"):
             acc_id = int(data.split(":", 1)[1])
+            row = self.app.storage.get_account(acc_id)
+            if not row or int(row.get("owner_telegram_id") or 0) != 0:
+                await self.answer_cb(cb_id, "هذا حساب عميل", show_alert=True); return
             self.app.set_secondary_account_enabled(acc_id, True)
             await self.answer_cb(cb_id, "تم تشغيل مراقبة الحساب ▶️")
             # Reconnect immediately instead of waiting for the supervisor.
@@ -1220,27 +1410,297 @@ class AlertBotController:
             )
         elif data.startswith("rm_acc:"):
             acc_id = int(data.split(":", 1)[1])
+            row = self.app.storage.get_account(acc_id)
+            if not row or int(row.get("owner_telegram_id") or 0) != 0:
+                await self.answer_cb(cb_id, "هذا حساب عميل؛ احذفه من العملاء", show_alert=True)
+                return
             removed = await self.app.remove_secondary_account(acc_id)
             await self.answer_cb(cb_id, "تم الحذف 🗑" if removed else "غير موجود")
             text, markup = self._build_accounts_view()
             await self._nav(msg_id, text, markup)
+        elif data == "clients":
+            await self.answer_cb(cb_id)
+            text, markup = self._build_clients_view()
+            await self._nav(msg_id, text, markup)
+        elif data.startswith("sub_act:"):
+            _, cid_raw, days_raw = data.split(":", 2)
+            cid, days = int(cid_raw), int(days_raw)
+            if not self.app.storage.get_client(cid):
+                await self.answer_cb(cb_id, "العميل غير موجود", show_alert=True)
+                return
+            expires = await self._activate_client_and_notify(cid, days)
+            await self.answer_cb(cb_id, "تم التفعيل ✅")
+            text, markup = self._build_clients_view()
+            await self._nav(msg_id, text + f"\n\n✅ فُعّل العميل <code>{cid}</code> حتى {format_yemen_time(expires)}", markup)
+        elif data.startswith("sub_days:"):
+            cid = int(data.split(":", 1)[1])
+            await self.answer_cb(cb_id)
+            self._pending = PendingFlow(step="sub_days", data={"client_id": cid})
+            await self.send(
+                f"📅 أرسل عدد أيام التفعيل/التجديد للعميل <code>{cid}</code> (مثال: 30):",
+                reply_markup=cancel_markup("clients"),
+            )
+        elif data.startswith("sub_stop:"):
+            cid = int(data.split(":", 1)[1])
+            await self._stop_client_and_notify(cid)
+            await self.answer_cb(cb_id, "تم الإيقاف ⏸")
+            text, markup = self._build_clients_view()
+            await self._nav(msg_id, text, markup)
+        elif data.startswith("sub_del_ask:"):
+            cid = int(data.split(":", 1)[1])
+            await self.answer_cb(cb_id)
+            await self._nav(
+                msg_id,
+                f"⚠️ حذف ربط العميل <code>{cid}</code> نهائيًا وحذف جلساته؟",
+                {"inline_keyboard": [[
+                    {"text": "🗑 نعم، احذف", "callback_data": f"sub_del:{cid}"},
+                    {"text": "إلغاء", "callback_data": "clients"},
+                ]]},
+            )
+        elif data.startswith("sub_del:"):
+            cid = int(data.split(":", 1)[1])
+            count = await self._delete_client_links(cid)
+            self.app.storage.delete_client(cid)
+            await self.send_to(cid, "🗑 تم حذف ربط حسابك وجلساته نهائيًا من الخدمة.")
+            await self.answer_cb(cb_id, f"تم حذف {count} حساب")
+            text, markup = self._build_clients_view()
+            await self._nav(msg_id, text, markup)
         else:
             await self.answer_cb(cb_id)
+
+
+    async def _handle_client_callback(
+        self, cb: dict[str, Any], client_id: int, data: str, msg_id: int | None
+    ) -> None:
+        cb_id = cb.get("id", "")
+        msg = cb.get("message") or {}
+        sender = cb.get("from") or {}
+        name = " ".join(x for x in (sender.get("first_name"), sender.get("last_name")) if x).strip()
+        self.app.storage.ensure_client(client_id, sender.get("username") or "", name)
+        chat = str(client_id)
+
+        # Alert buttons: only the alert's owner may act.
+        if data.startswith(("done:", "undone:", "mute:", "tpl:")):
+            if data.startswith(("done:", "undone:")):
+                parts = data.split(":")
+                if len(parts) != 3:
+                    await self.answer_cb(cb_id, "زر غير صالح", show_alert=True); return
+                alert_id, alert_chat_id = int(parts[1]), int(parts[2])
+                row = self.app.storage.get_alert(alert_id)
+                if not row or int(row.get("owner_telegram_id") or 0) != client_id:
+                    await self.answer_cb(cb_id, "هذا التنبيه ليس لك", show_alert=True); return
+                handled = parts[0] == "done"
+                self.app.storage.mark_alert_handled(alert_id, handled, client_id)
+                old_rows = (msg.get("reply_markup") or {}).get("inline_keyboard", [])
+                msg_link = sender_uname = None
+                for r in old_rows:
+                    for b in r:
+                        u = b.get("url", "")
+                        if "مراسلة" in b.get("text", "") and u.startswith("https://t.me/"):
+                            sender_uname = u.rsplit("/", 1)[-1]
+                        elif "فتح" in b.get("text", "") and u:
+                            msg_link = u
+                markup = build_alert_markup(
+                    alert_id=alert_id, chat_id=alert_chat_id, message_link=msg_link,
+                    sender_username=sender_uname, handled=handled,
+                )
+                # Client menu instead of owner menu
+                markup["inline_keyboard"][-1][-1] = {"text": "⚙️ قائمتي", "callback_data": "c_menu"}
+                if msg_id:
+                    await self.edit_reply_markup(msg_id, markup, chat_id=chat)
+                await self.answer_cb(cb_id, "تم التحديث ✅")
+                return
+            if data.startswith("mute:"):
+                target = int(data.split(":", 1)[1])
+                title = self.app.storage.get_latest_chat_title(target, client_id)
+                self.app.storage.add_excluded_chat(
+                    target, title=title or f"مجموعة {target}", owner_telegram_id=client_id
+                )
+                await self.answer_cb(cb_id, "🔇 تم كتم المجموعة عندك فقط", show_alert=True)
+                return
+            alert_id = int(data.split(":", 1)[1])
+            row = self.app.storage.get_alert(alert_id)
+            if not row or int(row.get("owner_telegram_id") or 0) != client_id:
+                await self.answer_cb(cb_id, "هذا التنبيه ليس لك", show_alert=True); return
+            tpl = self.app.storage.get_state(f"client:{client_id}:reply_template", DEFAULT_REPLY_TEMPLATE)
+            await self.answer_cb(cb_id)
+            await self.send_to(chat, f"📋 <b>رد سريع للنسخ:</b>\n\n<code>{html.escape(tpl)}</code>")
+            return
+
+        if data in {"c_menu", "menu"}:
+            await self.answer_cb(cb_id)
+            await self._clear_pending(chat, remove_temp_session=True)
+            text, markup = self._build_client_home(client_id)
+            await self._nav(msg_id, text, markup, chat_id=chat)
+        elif data == "c_cancel":
+            await self.answer_cb(cb_id, "تم الإلغاء")
+            await self._clear_pending(chat, remove_temp_session=True)
+            text, markup = self._build_client_home(client_id)
+            await self._nav(msg_id, text, markup, chat_id=chat)
+        elif data == "c_accounts":
+            await self.answer_cb(cb_id)
+            text, markup = self._build_client_accounts(client_id)
+            await self._nav(msg_id, text, markup, chat_id=chat)
+        elif data == "c_link":
+            await self.answer_cb(cb_id)
+            await self._nav(
+                msg_id,
+                "🔗 <b>ربط حسابك للمراقبة</b>\n"
+                f"{DIVIDER}\n"
+                "بربطك حسابك أنت توافق على حفظ جلسة تليجرام الخاصة بك على جهاز/خادم المشغّل "
+                "لتشغيل المراقبة وإرسال التنبيهات لك فقط. الجلسة حساسة مثل تسجيل دخول، "
+                "ولا تشارك كودك مع أي شخص آخر. يمكنك حذف الربط والجلسة نهائيًا من «حساباتي» في أي وقت.\n\n"
+                "لن تبدأ المراقبة قبل تفعيل اشتراكك من المشغّل، وتتوقف تلقائيًا عند انتهائه.",
+                {"inline_keyboard": [[
+                    {"text": "✅ أوافق، ابدأ الربط", "callback_data": "c_link_yes"},
+                    {"text": "إلغاء", "callback_data": "c_menu"},
+                ]]},
+                chat_id=chat,
+            )
+        elif data == "c_link_yes":
+            await self.answer_cb(cb_id)
+            await self._clear_pending(chat, remove_temp_session=True)
+            self._set_pending(chat, PendingFlow(
+                step="acc_phone", data={"owner_telegram_id": client_id}
+            ))
+            await self.send_to(
+                chat,
+                "📱 أرسل <b>رقم هاتف حسابك</b> مع رمز الدولة مثل <code>+9677XXXXXXXX</code>.\n"
+                "سيصلك كود تحقق من تليجرام، ورسائل الكود/2FA تُحذف من المحادثة فورًا.",
+                reply_markup=cancel_markup("c_cancel"),
+            )
+        elif data.startswith(("c_acc_off:", "c_acc_on:", "c_rm_ask:", "c_rm:")):
+            acc_id = int(data.rsplit(":", 1)[1])
+            row = self.app.storage.get_account(acc_id)
+            if not row or int(row.get("owner_telegram_id") or 0) != client_id:
+                await self.answer_cb(cb_id, "هذا الحساب ليس لك", show_alert=True); return
+            if data.startswith("c_rm_ask:"):
+                await self.answer_cb(cb_id)
+                await self._nav(
+                    msg_id,
+                    f"⚠️ حذف ربط <b>{html.escape(row['label'])}</b> وجلسته نهائيًا؟",
+                    {"inline_keyboard": [[
+                        {"text": "🗑 نعم، احذف", "callback_data": f"c_rm:{acc_id}"},
+                        {"text": "إلغاء", "callback_data": "c_accounts"},
+                    ]]},
+                    chat_id=chat,
+                )
+                return
+            if data.startswith("c_rm:"):
+                removed = await self.app.remove_secondary_account(acc_id)
+                await self.answer_cb(cb_id, "تم حذف الربط 🗑" if removed else "غير موجود")
+            else:
+                enabled = data.startswith("c_acc_on:")
+                self.app.set_secondary_account_enabled(acc_id, enabled)
+                await self.answer_cb(cb_id, "تم التشغيل ▶️" if enabled else "تم الإيقاف ⏸")
+                if enabled and self.app.storage.is_subscription_active(client_id):
+                    await self.app.reconnect_all_accounts()
+            text, markup = self._build_client_accounts(client_id)
+            await self._nav(msg_id, text, markup, chat_id=chat)
+        elif data == "c_pause":
+            self.app.set_paused_for(client_id, True)
+            await self.answer_cb(cb_id, "تم الإيقاف عندك ⏸")
+            text, markup = self._build_client_home(client_id)
+            await self._nav(msg_id, text, markup, chat_id=chat)
+        elif data == "c_resume":
+            self.app.set_paused_for(client_id, False)
+            await self.answer_cb(cb_id, "تم الاستئناف 🟢")
+            text, markup = self._build_client_home(client_id)
+            await self._nav(msg_id, text, markup, chat_id=chat)
+        elif data == "c_kw":
+            await self.answer_cb(cb_id)
+            matcher = self.app.get_matcher(client_id)
+            st = matcher.stats()
+            await self._nav(
+                msg_id,
+                "🔑 <b>كلماتك الخاصة</b>\n"
+                f"{DIVIDER}\n"
+                f"• كلمات: {st['keywords']} · قوية: {st['strong_phrases']} · استبعاد: {st['exclude_words']}\n"
+                "تعديلاتك تؤثر في حساباتك فقط ولا تؤثر في أي عميل آخر.",
+                {"inline_keyboard": [
+                    [{"text": "➕ إضافة كلمة", "callback_data": "c_add_kw"},
+                     {"text": "🗑 حذف كلمة", "callback_data": "c_del_kw"}],
+                    [{"text": "🚫 إضافة استبعاد", "callback_data": "c_add_ex"},
+                     {"text": "🧪 اختبار", "callback_data": "c_test"}],
+                    [{"text": "🔙 الرئيسية", "callback_data": "c_menu"}],
+                ]},
+                chat_id=chat,
+            )
+        elif data in {"c_add_kw", "c_del_kw", "c_add_ex", "c_test"}:
+            await self.answer_cb(cb_id)
+            await self._clear_pending(chat, remove_temp_session=True)
+            self._set_pending(chat, PendingFlow(step=data, data={"owner_telegram_id": client_id}))
+            prompts = {
+                "c_add_kw": "➕ أرسل الكلمة لإضافتها إلى كلماتك:",
+                "c_del_kw": "🗑 أرسل الكلمة لحذفها من كلماتك:",
+                "c_add_ex": "🚫 أرسل عبارة الاستبعاد الخاصة بك:",
+                "c_test": "🧪 أرسل نص رسالة لاختباره على كلماتك:",
+            }
+            await self.send_to(chat, prompts[data], reply_markup=cancel_markup("c_cancel"))
+        else:
+            await self.answer_cb(cb_id, "هذا الزر غير متاح لحسابك", show_alert=True)
 
     # --- Message handlers ---
     async def _handle_message(self, msg: dict[str, Any]) -> None:
         chat = msg.get("chat") or {}
         incoming_chat_id = str(chat.get("id", ""))
-        if incoming_chat_id != self.owner_chat_id:
-            logger.warning(
-                "تم تجاهل رسالة للبوت من chat_id=%s (المالك المتوقع=%s).",
-                incoming_chat_id,
-                self.owner_chat_id,
-            )
-            return
+        sender = msg.get("from") or {}
+        from_id = str(sender.get("id", ""))
         msg_id = msg.get("message_id", 0)
         text = (msg.get("text") or "").strip()
-        if not text:
+        if not text or chat.get("type") not in {None, "private"}:
+            return
+
+        if not self._is_owner(incoming_chat_id, from_id):
+            if not incoming_chat_id.isdigit() or incoming_chat_id != from_id:
+                return
+            client_id = int(incoming_chat_id)
+            name = " ".join(
+                x for x in (sender.get("first_name"), sender.get("last_name")) if x
+            ).strip()
+            self.app.storage.ensure_client(client_id, sender.get("username") or "", name)
+            pending = self._get_pending(incoming_chat_id)
+            if text.lower() == "/cancel":
+                await self._clear_pending(incoming_chat_id, remove_temp_session=True)
+                t, m = self._build_client_home(client_id)
+                await self.send_to(incoming_chat_id, f"❌ تم الإلغاء.\n\n{t}", reply_markup=m)
+                return
+            if text.startswith("/") and not (
+                pending and pending.step in {"acc_2fa", "c_test"}
+            ):
+                await self._clear_pending(incoming_chat_id, remove_temp_session=True)
+                cmd = text.split(maxsplit=1)[0].lower().split("@", 1)[0]
+                if cmd in {"/start", "/menu", "/help", "/status"}:
+                    t, m = self._build_client_home(client_id)
+                    await self.send_to(incoming_chat_id, t, reply_markup=m)
+                elif cmd == "/accounts":
+                    t, m = self._build_client_accounts(client_id)
+                    await self.send_to(incoming_chat_id, t, reply_markup=m)
+                elif cmd == "/pause":
+                    self.app.set_paused_for(client_id, True)
+                    t, m = self._build_client_home(client_id)
+                    await self.send_to(incoming_chat_id, "⏸ تم إيقاف مراقبتك مؤقتًا.\n\n" + t, reply_markup=m)
+                elif cmd == "/resume":
+                    self.app.set_paused_for(client_id, False)
+                    t, m = self._build_client_home(client_id)
+                    await self.send_to(incoming_chat_id, "🟢 تم استئناف مراقبتك.\n\n" + t, reply_markup=m)
+                else:
+                    t, m = self._build_client_home(client_id)
+                    await self.send_to(
+                        incoming_chat_id,
+                        "هذا الأمر غير متاح لحسابك. استخدم قائمتك:\n\n" + t,
+                        reply_markup=m,
+                    )
+                return
+            if pending is not None:
+                if pending.expired():
+                    await self._clear_pending(incoming_chat_id, remove_temp_session=True)
+                    await self.send_to(incoming_chat_id, "⌛ انتهت مهلة العملية السابقة.")
+                    return
+                await self._handle_pending_input(text, msg_id, incoming_chat_id)
+                return
+            t, m = self._build_client_home(client_id)
+            await self.send_to(incoming_chat_id, t, reply_markup=m)
             return
 
         low = text.lower()
@@ -1262,7 +1722,7 @@ class AlertBotController:
                 await self._clear_pending(remove_temp_session=True)
                 await self.send("⌛ انتهت مهلة العملية السابقة.")
                 return
-            await self._handle_pending_input(text, msg_id)
+            await self._handle_pending_input(text, msg_id, self.owner_chat_id)
             return
 
         t, m = self._build_home_view()
@@ -1321,12 +1781,33 @@ class AlertBotController:
                 await self.send("🧪 أرسل نص الرسالة للاختبار:", reply_markup=cancel_markup())
                 return
             await self._do_test_message(arg)
+        elif cmd == "/clients":
+            t, m = self._build_clients_view()
+            await self.send(t, reply_markup=m)
+        elif cmd in {"/activate", "/renew"}:
+            parts_arg = arg.split()
+            if not parts_arg or not parts_arg[0].isdigit():
+                await self.send("الاستخدام: <code>/activate رقم_العميل 30</code>")
+                return
+            cid = int(parts_arg[0])
+            days = int(parts_arg[1]) if len(parts_arg) > 1 and parts_arg[1].isdigit() else 30
+            if not self.app.storage.get_client(cid):
+                await self.send("العميل غير موجود. اطلب منه فتح البوت والضغط Start أولًا.")
+                return
+            expires = await self._activate_client_and_notify(cid, days)
+            await self.send(f"✅ فُعّل العميل <code>{cid}</code> حتى {format_yemen_time(expires)}")
+        elif cmd == "/stopclient":
+            if not arg.isdigit():
+                await self.send("الاستخدام: <code>/stopclient رقم_العميل</code>"); return
+            await self._stop_client_and_notify(int(arg))
+            await self.send(f"⏸ أُوقف العميل <code>{arg}</code>")
         else:
             t, m = self._build_home_view()
             await self.send(f"أمر غير معروف.\n\n{t}", reply_markup=m)
 
-    async def _handle_pending_input(self, text: str, msg_id: int) -> None:
-        flow = self._pending
+    async def _handle_pending_input(self, text: str, msg_id: int, chat_id: str | None = None) -> None:
+        chat_id = str(chat_id or self.owner_chat_id)
+        flow = self._get_pending(chat_id)
         if flow is None:
             return
         step = flow.step
@@ -1376,16 +1857,49 @@ class AlertBotController:
                 "✅ تم تحديث نص الرد السريع بنجاح.",
                 reply_markup=back_menu_markup("settings", "🔙 الإعدادات"),
             )
+        elif step == "sub_days":
+            cid = int(flow.data.get("client_id") or 0)
+            self._set_pending(chat_id, None)
+            days_raw = "".join(ch for ch in text.translate(_PHONE_DIGIT_MAP) if ch.isdigit())
+            if not cid or not days_raw or int(days_raw) < 1:
+                await self.send("⚠️ أرسل عدد أيام صحيحًا مثل 30.", reply_markup=back_menu_markup("clients", "👥 العملاء"))
+                return
+            expires = await self._activate_client_and_notify(cid, int(days_raw))
+            t, m = self._build_clients_view()
+            await self.send(t + f"\n\n✅ فُعّل العميل <code>{cid}</code> حتى {format_yemen_time(expires)}", reply_markup=m)
+        elif step in {"c_add_kw", "c_del_kw", "c_add_ex", "c_test"}:
+            client_id = int(flow.data.get("owner_telegram_id") or chat_id)
+            self._set_pending(chat_id, None)
+            matcher = self.app.get_matcher(client_id)
+            if step == "c_add_kw":
+                ok = matcher.add_keyword(text.strip(), category="مخصصة")
+                msg = "✅ أُضيفت إلى كلماتك الخاصة." if ok else "ℹ️ موجودة مسبقًا أو غير صالحة."
+            elif step == "c_del_kw":
+                removed = matcher.remove_keyword(text.strip())
+                msg = "🗑 حُذفت من كلماتك." if removed else "⚠️ لم أجدها في كلماتك."
+            elif step == "c_add_ex":
+                ok = matcher.add_exclude(text.strip())
+                msg = "🚫 أُضيف الاستبعاد عندك فقط." if ok else "ℹ️ موجود مسبقًا."
+            else:
+                res = matcher.match(text, min_length=self.app.get_min_message_length(),
+                                    strictness=self.app.get_strictness_for(client_id))
+                msg = (
+                    f"✅ <b>مطابقة</b> ({res.score}/10) — {html.escape(' · '.join(res.categories))}"
+                    if res.matched else
+                    f"❌ <b>لن يصلك تنبيه</b> — {html.escape(res.excluded_reason or 'لا مطابقة')}"
+                )
+            t, m = self._build_client_home(client_id)
+            await self.send_to(chat_id, msg + "\n\n" + t, reply_markup=m)
         elif step == "acc_phone":
-            await self._handle_acc_phone(text)
+            await self._handle_acc_phone(text, chat_id)
         elif step == "acc_code":
             if msg_id:
-                await self.delete_msg(msg_id)
-            await self._handle_acc_code(text)
+                await self.delete_msg(msg_id, chat_id)
+            await self._handle_acc_code(text, chat_id)
         elif step == "acc_2fa":
             if msg_id:
-                await self.delete_msg(msg_id)
-            await self._handle_acc_2fa(text)
+                await self.delete_msg(msg_id, chat_id)
+            await self._handle_acc_2fa(text, chat_id)
 
     # --- Actions ---
     async def _do_add_keyword(self, raw: str, default_cat: str) -> None:
@@ -1484,7 +1998,7 @@ class AlertBotController:
         total = 0
         monitor_chans = self.app.get_monitor_channels()
         for acc in self.app.accounts.values():
-            if not acc.enabled or not acc.client.is_connected():
+            if acc.owner_telegram_id != 0 or not acc.enabled or not acc.client.is_connected():
                 continue
             acc_lines: list[str] = []
             try:
@@ -1516,17 +2030,27 @@ class AlertBotController:
             await self.send(chunk, reply_markup=back_menu_markup())
 
     # --- Secondary account onboarding inside the bot ---
-    async def _handle_acc_phone(self, raw_phone: str) -> None:
+    async def _handle_acc_phone(self, raw_phone: str, chat_id: str | None = None) -> None:
+        chat_id = str(chat_id or self.owner_chat_id)
+        flow0 = self._get_pending(chat_id)
+        owner_id = int((flow0.data.get("owner_telegram_id") if flow0 else 0) or 0)
+        back = back_menu_markup("c_accounts", "🔙 حساباتي") if owner_id else back_menu_markup("accounts", "🔙 الحسابات")
+        cancel = cancel_markup("c_cancel") if owner_id else cancel_markup()
         phone = normalize_phone_input(raw_phone)
         if not phone.startswith("+") or len(phone) < 9:
-            await self.send(
+            await self.send_to(
+                chat_id,
                 "⚠️ تأكد من كتابة الرقم مع رمز الدولة مثل: <code>+9677XXXXXXXX</code>",
-                reply_markup=cancel_markup(),
+                reply_markup=cancel,
             )
             return
 
         ACCOUNTS_DIR.mkdir(exist_ok=True)
-        session_base = str(ACCOUNTS_DIR / f"acc_{int(time.time())}")
+        try:
+            os.chmod(ACCOUNTS_DIR, 0o700)
+        except OSError:
+            pass
+        session_base = str(ACCOUNTS_DIR / f"acc_{owner_id or 'owner'}_{int(time.time() * 1000)}")
         client = TelegramClient(
             session_base,
             self.app.settings.api_id,
@@ -1540,52 +2064,61 @@ class AlertBotController:
             sent = await client.send_code_request(phone)
         except PhoneNumberInvalidError:
             await client.disconnect()
-            await self._clear_pending(remove_temp_session=True)
-            await self.send(
+            await self._clear_pending(chat_id, remove_temp_session=True)
+            await self.send_to(
+                chat_id,
                 "❌ رقم الهاتف غير صحيح. أعد المحاولة من «إضافة حساب جديد».",
-                reply_markup=back_menu_markup("accounts", "🔙 الحسابات"),
+                reply_markup=back,
             )
             return
         except FloodWaitError as exc:
             await client.disconnect()
-            await self._clear_pending(remove_temp_session=True)
-            await self.send(
+            await self._clear_pending(chat_id, remove_temp_session=True)
+            await self.send_to(
+                chat_id,
                 f"⏳ تليجرام طلب الانتظار {exc.seconds} ثانية قبل إعادة المحاولة.",
-                reply_markup=back_menu_markup("accounts", "🔙 الحسابات"),
+                reply_markup=back,
             )
             return
         except Exception as exc:
             await client.disconnect()
-            await self._clear_pending(remove_temp_session=True)
-            await self.send(
+            await self._clear_pending(chat_id, remove_temp_session=True)
+            await self.send_to(
+                chat_id,
                 f"❌ تعذر إرسال كود التحقق: <code>{html.escape(str(exc)[:180])}</code>",
-                reply_markup=back_menu_markup("accounts", "🔙 الحسابات"),
+                reply_markup=back,
             )
             return
 
-        self._pending = PendingFlow(
+        self._set_pending(chat_id, PendingFlow(
             step="acc_code",
             data={
                 "phone": phone,
                 "phone_code_hash": sent.phone_code_hash,
                 "session_base": session_base,
+                "owner_telegram_id": owner_id,
             },
             temp_client=client,
-        )
-        await self.send(
+        ))
+        await self.send_to(
+                chat_id,
             "📩 <b>تم إرسال كود التحقق إلى تطبيق تليجرام لهذا الرقم!</b>\n"
             "أرسل الكود الآن (يمكنك فصله بمسافة مثل <code>12 345</code> وسيتم حذف رسالتك تلقائياً):",
-            reply_markup=cancel_markup(),
+            reply_markup=cancel,
         )
 
-    async def _handle_acc_code(self, raw_code: str) -> None:
-        flow = self._pending
+    async def _handle_acc_code(self, raw_code: str, chat_id: str | None = None) -> None:
+        chat_id = str(chat_id or self.owner_chat_id)
+        flow = self._get_pending(chat_id)
         if flow is None or flow.temp_client is None:
             return
+        owner_id = int(flow.data.get("owner_telegram_id") or 0)
+        back = back_menu_markup("c_accounts", "🔙 حساباتي") if owner_id else back_menu_markup("accounts", "🔙 الحسابات")
+        cancel = cancel_markup("c_cancel") if owner_id else cancel_markup()
         clean = raw_code.translate(_PHONE_DIGIT_MAP)
         code = "".join(ch for ch in clean if ch.isdigit())
         if not code:
-            await self.send("⚠️ أرسل أرقام كود التحقق فقط.", reply_markup=cancel_markup())
+            await self.send_to(chat_id, "⚠️ أرسل أرقام كود التحقق فقط.", reply_markup=cancel)
             return
 
         client = flow.temp_client
@@ -1598,77 +2131,92 @@ class AlertBotController:
         except SessionPasswordNeededError:
             flow.step = "acc_2fa"
             flow.created_at = time.monotonic()
-            await self.send(
+            await self.send_to(
+                chat_id,
                 "🔐 هذا الحساب محمي بكلمة مرور التحقق بخطوتين (2FA).\n"
                 "أرسل كلمة المرور الآن (سيتم حذف رسالتك فوراً):",
-                reply_markup=cancel_markup(),
+                reply_markup=cancel,
             )
             return
         except FloodWaitError as exc:
-            await self._clear_pending(remove_temp_session=True)
-            await self.send(
+            await self._clear_pending(chat_id, remove_temp_session=True)
+            await self.send_to(
+                chat_id,
                 f"⏳ تليجرام طلب الانتظار {exc.seconds} ثانية.",
-                reply_markup=back_menu_markup("accounts", "🔙 الحسابات"),
+                reply_markup=back,
             )
             return
         except PhoneCodeInvalidError:
-            await self.send("⚠️ كود التحقق غير صحيح. جرّب كتابته مرة أخرى:", reply_markup=cancel_markup())
+            await self.send_to(chat_id, "⚠️ كود التحقق غير صحيح. جرّب كتابته مرة أخرى:", reply_markup=cancel)
             return
         except PhoneCodeExpiredError:
-            await self._clear_pending(remove_temp_session=True)
-            await self.send(
+            await self._clear_pending(chat_id, remove_temp_session=True)
+            await self.send_to(
+                chat_id,
                 "⌛ انتهت صلاحية الكود. أعد «إضافة حساب جديد».",
-                reply_markup=back_menu_markup("accounts", "🔙 الحسابات"),
+                reply_markup=back,
             )
             return
         except Exception as exc:
-            await self._clear_pending(remove_temp_session=True)
-            await self.send(
+            await self._clear_pending(chat_id, remove_temp_session=True)
+            await self.send_to(
+                chat_id,
                 f"❌ فشل تسجيل الدخول: <code>{html.escape(str(exc)[:180])}</code>",
-                reply_markup=back_menu_markup("accounts", "🔙 الحسابات"),
+                reply_markup=back,
             )
             return
 
-        await self._finalize_secondary_account(flow, user)
+        await self._finalize_secondary_account(flow, user, chat_id)
 
-    async def _handle_acc_2fa(self, password: str) -> None:
-        flow = self._pending
+    async def _handle_acc_2fa(self, password: str, chat_id: str | None = None) -> None:
+        chat_id = str(chat_id or self.owner_chat_id)
+        flow = self._get_pending(chat_id)
         if flow is None or flow.temp_client is None:
             return
+        owner_id = int(flow.data.get("owner_telegram_id") or 0)
+        back = back_menu_markup("c_accounts", "🔙 حساباتي") if owner_id else back_menu_markup("accounts", "🔙 الحسابات")
+        cancel = cancel_markup("c_cancel") if owner_id else cancel_markup()
         client = flow.temp_client
         try:
             user = await client.sign_in(password=password)
         except PasswordHashInvalidError:
-            await self.send("⚠️ كلمة مرور التحقق بخطوتين غير صحيحة. حاول مجدداً:", reply_markup=cancel_markup())
+            await self.send_to(chat_id, "⚠️ كلمة مرور التحقق بخطوتين غير صحيحة. حاول مجدداً:", reply_markup=cancel)
             return
         except FloodWaitError as exc:
-            await self._clear_pending(remove_temp_session=True)
-            await self.send(
+            await self._clear_pending(chat_id, remove_temp_session=True)
+            await self.send_to(
+                chat_id,
                 f"⏳ تليجرام طلب الانتظار {exc.seconds} ثانية.",
-                reply_markup=back_menu_markup("accounts", "🔙 الحسابات"),
+                reply_markup=back,
             )
             return
         except Exception as exc:
-            await self._clear_pending(remove_temp_session=True)
-            await self.send(
+            await self._clear_pending(chat_id, remove_temp_session=True)
+            await self.send_to(
+                chat_id,
                 f"❌ فشل التحقق: <code>{html.escape(str(exc)[:180])}</code>",
-                reply_markup=back_menu_markup("accounts", "🔙 الحسابات"),
+                reply_markup=back,
             )
             return
 
-        await self._finalize_secondary_account(flow, user)
+        await self._finalize_secondary_account(flow, user, chat_id)
 
-    async def _finalize_secondary_account(self, flow: PendingFlow, user: Any) -> None:
+    async def _finalize_secondary_account(self, flow: PendingFlow, user: Any, chat_id: str | None = None) -> None:
+        chat_id = str(chat_id or flow.chat_id or self.owner_chat_id)
+        owner_id = int(flow.data.get("owner_telegram_id") or 0)
+        back = back_menu_markup("c_accounts", "🔙 حساباتي") if owner_id else back_menu_markup("accounts", "🔙 الحسابات")
         client = flow.temp_client
         session_base = flow.data["session_base"]
         phone = flow.data["phone"]
-        self._pending = None
+        self._set_pending(chat_id, None)
         if client is None:
             return
 
         # Prevent duplicate linking of primary or already-added accounts
-        already_primary = self.app.me_id and user.id == self.app.me_id
+        already_primary = bool(self.app.me_id and user.id == self.app.me_id and owner_id == 0)
         already_saved = self.app.storage.get_account_by_user_id(user.id)
+        if already_saved and int(already_saved.get("owner_telegram_id") or 0) != owner_id:
+            already_saved = {"other_owner": True}  # do not reveal whose it is
         if already_primary or already_saved:
             try:
                 await client.disconnect()
@@ -1681,10 +2229,11 @@ class AlertBotController:
                         p.unlink()
                     except OSError:
                         pass
-            reason = "هذا هو الحساب الأساسي المربوط مسبقاً!" if already_primary else "هذا الحساب مربوط مسبقاً!"
-            await self.send(
+            reason = "هذا هو الحساب الأساسي المربوط مسبقاً!" if already_primary else "هذا الحساب مربوط مسبقاً ولا يمكن ربطه مرة أخرى."
+            await self.send_to(
+                chat_id,
                 f"ℹ️ <b>{reason}</b>",
-                reply_markup=back_menu_markup("accounts", "🔙 الحسابات"),
+                reply_markup=back,
             )
             return
 
@@ -1706,22 +2255,35 @@ class AlertBotController:
             user_id=user.id,
             username=user.username or "",
             display_name=name,
+            owner_telegram_id=owner_id,
         )
-        await self.app.attach_secondary_account(
-            db_id=acc_id,
-            label=label,
-            client=client,
-            user_id=user.id,
-            username=user.username or "",
-            display_name=name,
-            enabled=True,
-        )
-        await self.send(
+        active = self.app.storage.is_subscription_active(owner_id)
+        if active:
+            await self.app.attach_secondary_account(
+                db_id=acc_id,
+                label=label,
+                client=client,
+                user_id=user.id,
+                username=user.username or "",
+                display_name=name,
+                enabled=True,
+                owner_telegram_id=owner_id,
+            )
+        else:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        await self.send_to(
+                chat_id,
             f"✅ <b>تمت إضافة وتشغيل الحساب بنجاح!</b>\n"
             f"{DIVIDER}\n"
             f"• <b>الاسم:</b> {html.escape(name)}\n"
             f"• <b>المعرف:</b> @{html.escape(user.username or '-')}\n"
-            f"• <b>إجمالي الحسابات النشطة:</b> {self.app.active_accounts_count()}\n\n"
-            "الحساب يعمل الآن ويراقب المجموعات مباشرة بدون إعادة تشغيل!",
-            reply_markup=back_menu_markup("accounts", "📱 عرض الحسابات"),
+            + (
+                "الحساب يعمل الآن ويراقب مجموعاتك مباشرة، وتنبيهاتك تصلك هنا فقط!"
+                if active else
+                "تم حفظ الربط معطّلًا. لن تبدأ المراقبة حتى يفعّل المشغّل اشتراكك."
+            ),
+            reply_markup=back,
         )

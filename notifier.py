@@ -31,7 +31,6 @@ def format_alert_html(
     show_reason: bool = True,
 ) -> str:
     """تنبيه مختصر وواضح."""
-    del result, show_reason  # لا نعرض تفاصيل الالتقاط للمستخدم
     ts = format_yemen_time(timestamp)
     safe_chat = html.escape(chat_title or "مجموعة غير معروفة")
     safe_sender = html.escape(sender_name or "مستخدم")
@@ -56,6 +55,8 @@ def format_alert_html(
     ]
     if account_label:
         lines.append(f"<b>الحساب:</b> {html.escape(account_label)}")
+    if show_reason and getattr(result, "ai_reason", ""):
+        lines.append(f"<b>السبب:</b> {html.escape(result.ai_reason)}")
     lines.append(f"<b>الوقت:</b> {ts} (اليمن)")
     if message_link:
         lines.append(f'\n<a href="{html.escape(message_link)}">فتح الرسالة</a>')

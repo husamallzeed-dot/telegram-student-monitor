@@ -79,7 +79,7 @@ class TestSemanticUnderstanding(SmartMatcherBase):
     def test_smart_off_disables_semantic(self) -> None:
         empty = Path(self.tmpdir.name) / "empty2.json"
         empty.write_text(json.dumps({"categories": {}, "exclude_words": []}), encoding="utf-8")
-        matcher = StudentLeadMatcher(empty, options=MatchOptions(smart_enabled=False))
+        matcher = StudentLeadMatcher(empty, options=MatchOptions(smart_enabled=False, ai_enabled=False))
         self.assertFalse(matcher.match("ابي احد يحل واجبات").matched)
 
     def test_sensitivity_levels(self) -> None:

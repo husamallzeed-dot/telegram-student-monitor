@@ -59,6 +59,15 @@ class Settings:
     keywords_file: Path = Path("keywords.json")
     db_path: Path = Path("monitor.db")
     log_level: str = "INFO"
+    ai_provider: str = ""
+    ai_api_key: str = ""
+    ai_model: str = ""
+    ai_base_url: str = "https://api.openai.com/v1"
+    ai_timeout: float = 12.0
+
+    @property
+    def has_external_ai(self) -> bool:
+        return bool(self.ai_api_key and self.ai_model)
 
     @property
     def has_alert_bot_token(self) -> bool:
@@ -122,4 +131,9 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
         keywords_file=Path(os.getenv("KEYWORDS_FILE", "keywords.json")),
         db_path=Path(os.getenv("DB_PATH", "monitor.db")),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+        ai_provider=os.getenv("AI_PROVIDER", "").strip(),
+        ai_api_key=os.getenv("AI_API_KEY", "").strip(),
+        ai_model=os.getenv("AI_MODEL", "").strip(),
+        ai_base_url=os.getenv("AI_BASE_URL", "https://api.openai.com/v1").strip() or "https://api.openai.com/v1",
+        ai_timeout=max(2.0, min(60.0, float(os.getenv("AI_TIMEOUT", "12") or 12))),
     )

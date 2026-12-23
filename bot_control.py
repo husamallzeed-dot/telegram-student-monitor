@@ -729,7 +729,7 @@ class AlertBotController:
                     {"text": f"المكتومة ({muted_cnt})", "callback_data": "muted_list"},
                 ],
                 [
-                    {"text": "الفهم والروابط", "callback_data": "smart"},
+                    {"text": "الذكاء الاصطناعي", "callback_data": "smart"},
                 ],
                 [
                     {"text": "تنبيه تجريبي", "callback_data": "test_alert"},
@@ -746,10 +746,13 @@ class AlertBotController:
         back = "c_menu" if client else "settings"
         sens_label = SENSITIVITY_LABELS.get(opts.sensitivity, opts.sensitivity)
         text = (
-            f"{brand_header('الفهم والروابط')}\n"
+            f"{brand_header('الذكاء الاصطناعي')}\n"
             f"{DIVIDER}\n"
-            "يفهم صياغات مثل «ابي احد يحل واجبات» وبدائلها، وروابط واتساب ودعوات تليجرام حتى لو مكسّرة بمسافات.\n\n"
+            "ذكاء محلي مجاني يفهم طلب الطالب السعودي وفئته، وروابط واتساب ودعوات تليجرام.\n\n"
+            f"• <b>الذكاء المحلي:</b> {'✓ مفعّل' if opts.ai_enabled else '✕ معطّل'}\n"
             f"• <b>فهم الطلب:</b> {'✓ مفعّل' if opts.smart_enabled else '✕ معطّل'}\n"
+            f"• <b>ذكاء خارجي:</b> {'✓ مفعّل' if opts.external_ai_enabled else '✕ معطّل'}"
+            f"{'' if getattr(self.app.settings, 'has_external_ai', False) else ' (يحتاج مفتاحًا في .env)'}\n"
             f"• <b>روابط واتساب:</b> {'✓' if opts.whatsapp_links else '✕'}\n"
             f"• <b>روابط دعوة تليجرام:</b> {'✓' if opts.telegram_invite_links else '✕'}\n"
             f"• <b>الحساسية:</b> {html.escape(sens_label)}\n"
@@ -760,7 +763,10 @@ class AlertBotController:
             return {"text": f"{label}: {'✓' if on else '✕'}",
                     "callback_data": f"{pre}tog_{name}"}
         rows = [
-            [tog("فهم الطلب", opts.smart_enabled, "smart")],
+            [tog("الذكاء المحلي", opts.ai_enabled, "ai"),
+             tog("ذكاء خارجي", opts.external_ai_enabled, "extai")],
+            [tog("فهم الطلب", opts.smart_enabled, "smart"),
+             {"text": "علّم البوت مثالًا", "callback_data": f"{pre}teach_ex"}],
             [tog("روابط واتساب", opts.whatsapp_links, "wa"),
              tog("دعوة تليجرام", opts.telegram_invite_links, "tg")],
             [
@@ -875,7 +881,7 @@ class AlertBotController:
              {"text": "حساباتي", "callback_data": "c_accounts"}],
             [{"text": "كلماتي", "callback_data": "c_kw"},
              {"text": "اختبار رسالة", "callback_data": "c_test"}],
-            [{"text": "الفهم والروابط ", "callback_data": "c_smart"}],
+            [{"text": "الذكاء الاصطناعي", "callback_data": "c_smart"}],
             [{"text": "▶ استئناف" if paused else "❚❚ إيقاف مؤقت",
               "callback_data": "c_resume" if paused else "c_pause"},
              {"text": "حالتي", "callback_data": "c_menu"}],
@@ -1362,13 +1368,15 @@ class AlertBotController:
             await self.answer_cb(cb_id)
             text, markup = self._build_smart_view(0)
             await self._nav(msg_id, text, markup)
-        elif data in {"tog_smart", "tog_wa", "tog_tg", "tog_reason"} or data.startswith("set_sens:"):
+        elif data in {"tog_smart", "tog_wa", "tog_tg", "tog_reason", "tog_ai", "tog_extai"} or data.startswith("set_sens:"):
             opts = self.app.get_smart_options(0)
             mapping = {
                 "tog_smart": ("smart_enabled", not opts.smart_enabled),
                 "tog_wa": ("whatsapp_links", not opts.whatsapp_links),
                 "tog_tg": ("telegram_invite_links", not opts.telegram_invite_links),
                 "tog_reason": ("show_match_reason", not opts.show_reason),
+                "tog_ai": ("ai_enabled", not opts.ai_enabled),
+                "tog_extai": ("external_ai_enabled", not opts.external_ai_enabled),
             }
             if data.startswith("set_sens:"):
                 self.app.set_smart_option(0, "smart_sensitivity", data.split(":", 1)[1])
@@ -1735,13 +1743,15 @@ class AlertBotController:
             await self.answer_cb(cb_id)
             text, markup = self._build_smart_view(client_id)
             await self._nav(msg_id, text, markup, chat_id=chat)
-        elif data in {"c_tog_smart", "c_tog_wa", "c_tog_tg", "c_tog_reason"} or data.startswith("c_set_sens:"):
+        elif data in {"c_tog_smart", "c_tog_wa", "c_tog_tg", "c_tog_reason", "c_tog_ai", "c_tog_extai"} or data.startswith("c_set_sens:"):
             opts = self.app.get_smart_options(client_id)
             mapping = {
                 "c_tog_smart": ("smart_enabled", not opts.smart_enabled),
                 "c_tog_wa": ("whatsapp_links", not opts.whatsapp_links),
                 "c_tog_tg": ("telegram_invite_links", not opts.telegram_invite_links),
                 "c_tog_reason": ("show_match_reason", not opts.show_reason),
+                "c_tog_ai": ("ai_enabled", not opts.ai_enabled),
+                "c_tog_extai": ("external_ai_enabled", not opts.external_ai_enabled),
             }
             if data.startswith("c_set_sens:"):
                 self.app.set_smart_option(client_id, "smart_sensitivity", data.split(":", 1)[1])

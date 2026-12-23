@@ -15,7 +15,7 @@ class TestSaudiCategories(unittest.TestCase):
         kw.write_text(json.dumps({"categories": {}, "exclude_words": []}), encoding="utf-8")
         self.m = StudentLeadMatcher(kw, ignore_competitor_ads=True)
         self.off = StudentLeadMatcher(
-            kw, ignore_competitor_ads=True, options=MatchOptions(smart_enabled=False)
+            kw, ignore_competitor_ads=True, options=MatchOptions(smart_enabled=False, ai_enabled=False)
         )
 
     def tearDown(self) -> None:

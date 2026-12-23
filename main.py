@@ -18,6 +18,7 @@ from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 from telethon.tl.types import Channel, User
 
+from ai_classifier import classify_external
 from bot_control import AlertBotController, main_menu_markup
 from config import Settings, load_settings
 from matcher import (
@@ -241,6 +242,12 @@ class StudentMonitorApp:
             show_reason=self.storage.get_bool_state(
                 self._client_key(owner, "show_match_reason"), True
             ),
+            ai_enabled=self.storage.get_bool_state(
+                self._client_key(owner, "ai_enabled"), True
+            ),
+            external_ai_enabled=self.storage.get_bool_state(
+                self._client_key(owner, "external_ai_enabled"), False
+            ),
         ).normalized()
 
     def set_smart_option(self, owner_telegram_id: int, name: str, value: object) -> MatchOptions:
@@ -249,7 +256,7 @@ class StudentMonitorApp:
             if str(value) not in VALID_SENSITIVITY:
                 raise ValueError("حساسية غير صالحة")
             self.storage.set_state(self._client_key(owner, name), str(value))
-        elif name in {"smart_enabled", "whatsapp_links", "telegram_invite_links", "show_match_reason"}:
+        elif name in {"smart_enabled", "whatsapp_links", "telegram_invite_links", "show_match_reason", "ai_enabled", "external_ai_enabled"}:
             self.storage.set_bool_state(self._client_key(owner, name), bool(value))
         else:
             raise ValueError("إعداد غير معروف")
@@ -459,6 +466,30 @@ class StudentMonitorApp:
                     min_length=min_len,
                     strictness=self.get_strictness_for(acc.owner_telegram_id),
                 )
+                opts_now = self.get_smart_options(acc.owner_telegram_id)
+                if (
+                    opts_now.external_ai_enabled
+                    and self.settings.has_external_ai
+                    and (not result.matched or result.ai_confidence < 0.75)
+                    and (result.ai_confidence >= 0.3 or result.categories or result.keywords)
+                ):
+                    ext = await classify_external(
+                        text,
+                        api_key=self.settings.ai_api_key,
+                        model=self.settings.ai_model,
+                        base_url=self.settings.ai_base_url,
+                        timeout=self.settings.ai_timeout,
+                    )
+                    if ext is not None and ext.matched and not result.matched:
+                        result.matched = True
+                        result.score = max(result.score, ext.score)
+                        result.confidence = "عالية" if ext.confidence >= 0.8 else "متوسطة"
+                        if ext.label not in result.categories:
+                            result.categories.append(ext.label)
+                        result.ai_category = ext.category
+                        result.ai_confidence = ext.confidence
+                        result.ai_reason = ext.reason
+                        result.reason = ext.reason
                 self.total_match_ms += (time.perf_counter() - t0) * 1000.0
                 self.messages_scanned += 1
                 acc.messages_scanned += 1

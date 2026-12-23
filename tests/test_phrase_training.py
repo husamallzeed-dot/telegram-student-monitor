@@ -19,7 +19,7 @@ class PhraseTrainingBase(unittest.TestCase):
     def make(self, name: str = "k.json", smart: bool = True) -> StudentLeadMatcher:
         path = self.dir / name
         path.write_text(json.dumps({"categories": {}, "examples": []}), encoding="utf-8")
-        return StudentLeadMatcher(path, options=MatchOptions(smart_enabled=smart))
+        return StudentLeadMatcher(path, options=MatchOptions(smart_enabled=smart, ai_enabled=smart))
 
 
 class TestRequestIntentVariants(PhraseTrainingBase):

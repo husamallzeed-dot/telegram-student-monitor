@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ai_classifier import LocalAIClassifier
+
 # Unicode ranges for Arabic diacritics (tashkeel), tatweel, and invisible formatting chars
 _ARABIC_DIACRITICS_RE = re.compile(r"[\u0617-\u061A\u064B-\u0652\u0670]")
 _TATWEEL_RE = re.compile(r"\u0640+")
@@ -126,6 +128,8 @@ class MatchOptions:
     """Per-owner/client feature switches, edited from the bot."""
 
     smart_enabled: bool = True
+    ai_enabled: bool = True
+    external_ai_enabled: bool = False
     whatsapp_links: bool = True
     telegram_invite_links: bool = True
     sensitivity: str = "balanced"  # conservative | balanced | broad
@@ -134,6 +138,8 @@ class MatchOptions:
     def normalized(self) -> "MatchOptions":
         return MatchOptions(
             smart_enabled=bool(self.smart_enabled),
+            ai_enabled=bool(self.ai_enabled),
+            external_ai_enabled=bool(self.external_ai_enabled),
             whatsapp_links=bool(self.whatsapp_links),
             telegram_invite_links=bool(self.telegram_invite_links),
             sensitivity=self.sensitivity if self.sensitivity in VALID_SENSITIVITY else "balanced",
@@ -164,6 +170,9 @@ class MatchResult:
     excluded_reason: str = ""
     score_breakdown: str = ""
     strictness: str = "balanced"
+    ai_category: str = ""
+    ai_confidence: float = 0.0
+    ai_reason: str = ""
     link_types: list[str] = field(default_factory=list)
     links: list[str] = field(default_factory=list)
     reason: str = ""
@@ -620,6 +629,11 @@ class StudentLeadMatcher:
             if opts.smart_enabled else (False, "", 0)
         )
         example_ok, example_reason, example_score = example_match(text, self.examples)
+        ai_result = (
+            LocalAIClassifier(self.examples).classify(text, opts.sensitivity)
+            if opts.ai_enabled else None
+        )
+        ai_ok = bool(ai_result and ai_result.matched)
 
         # 1. Exclude competitor ads first
         for ex in self._c_exclude:
@@ -662,7 +676,7 @@ class StudentLeadMatcher:
         has_paid_cue = _PAID_CUE_RE.search(normalized) is not None
 
         # 4. Reject obvious non-lead student chatter (dates, grades, links, free summaries)
-        if not matched_strong and not has_paid_cue and not semantic_ok and not example_ok and not wanted_links:
+        if not matched_strong and not has_paid_cue and not semantic_ok and not example_ok and not ai_ok and not wanted_links:
             for ns in self._c_noise:
                 if ns.matches(normalized):
                     return MatchResult(
@@ -674,7 +688,7 @@ class StudentLeadMatcher:
         # Fast short-circuit before scanning all categories
         if (
             self.require_intent and not matched_strong and not matched_strong_intent
-            and not matched_intent and not semantic_ok and not example_ok and not wanted_links
+            and not matched_intent and not semantic_ok and not example_ok and not ai_ok and not wanted_links
         ):
             return MatchResult(matched=False, strictness=mode)
 
@@ -700,13 +714,15 @@ class StudentLeadMatcher:
             matched_categories.append("طلب")
         if example_ok and "مثال مدرّب" not in matched_categories:
             matched_categories.append("مثال مدرّب")
+        if ai_ok and ai_result and ai_result.label not in matched_categories:
+            matched_categories.append(ai_result.label)
 
         # Decide if this message has enough signal
-        if not matched_strong and not matched_keywords and not semantic_ok and not example_ok and not wanted_links:
+        if not matched_strong and not matched_keywords and not semantic_ok and not example_ok and not ai_ok and not wanted_links:
             return MatchResult(matched=False, strictness=mode)
 
         # Track whether all matched keywords are ambiguous chatter words (e.g. "اختبار", "تخرج", "موقع")
-        only_ambiguous = not semantic_ok and not example_ok and not wanted_links and bool(matched_keyword_norms) and all(
+        only_ambiguous = not semantic_ok and not example_ok and not ai_ok and not wanted_links and bool(matched_keyword_norms) and all(
             norm in self._ambiguous_norms for norm in matched_keyword_norms
         )
 
@@ -720,6 +736,7 @@ class StudentLeadMatcher:
             + len(matched_intent)
             + semantic_score
             + example_score
+            + (ai_result.score if ai_ok and ai_result else 0)
             + (6 if wanted_links else 0)
         )
         if only_ambiguous and not matched_strong and not matched_strong_intent and not has_paid_cue:
@@ -727,7 +744,7 @@ class StudentLeadMatcher:
 
         # Enforce strictness mode gates to kill false positives
         if mode == "strict":
-            if not matched_strong and not matched_strong_intent and not has_paid_cue and not semantic_ok and not example_ok and not wanted_links:
+            if not matched_strong and not matched_strong_intent and not has_paid_cue and not semantic_ok and not example_ok and not ai_ok and not wanted_links:
                 return MatchResult(
                     matched=False,
                     score=raw_score,
@@ -742,7 +759,7 @@ class StudentLeadMatcher:
                     excluded_reason=f"ambiguous_keyword:{matched_keywords[0]}",
                     strictness=mode,
                 )
-            if not matched_strong and not matched_strong_intent and not semantic_ok and not example_ok and not wanted_links and raw_score < 4:
+            if not matched_strong and not matched_strong_intent and not semantic_ok and not example_ok and not ai_ok and not wanted_links and raw_score < 4:
                 return MatchResult(
                     matched=False,
                     score=raw_score,
@@ -762,6 +779,8 @@ class StudentLeadMatcher:
             parts.append("فهم ذكي")
         if example_ok:
             parts.append("مثال مدرّب")
+        if ai_ok:
+            parts.append("ذكاء محلي")
         if wanted_links:
             parts.append("رابط ×" + str(len(wanted_links)))
         if matched_strong:
@@ -793,8 +812,12 @@ class StudentLeadMatcher:
             strictness=mode,
             link_types=[h.kind for h in link_hits],
             links=[h.url for h in link_hits],
+            ai_category=ai_result.category if ai_result else "",
+            ai_confidence=ai_result.confidence if ai_result else 0.0,
+            ai_reason=ai_result.reason if ai_result else "",
             reason="؛ ".join(
                 x for x in (
+                    ai_result.reason if ai_ok and ai_result else "",
                     semantic_reason,
                     example_reason,
                     "، ".join(dict.fromkeys(h.label for h in link_hits)),

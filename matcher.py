@@ -110,7 +110,7 @@ def normalize_text(text: str) -> str:
     value = _ELONGATED_CHAR_RE.sub(r"\1", value)
     # Doubled long vowels are almost always emphasis: واجباات/ابيي -> واجبات/ابي
     value = re.sub(r"([اوي])\1+", r"\1", value)
-    value = re.sub(r"[،؛؟!؛:«»\"'()\[\]{}<>|\\_~^=*]+", " ", value)
+    value = re.sub(r"[،؛؟!؛:«»\"'()\[\]{}<>|\\_~^=*.,…·\-]+", " ", value)
     value = _MULTISPACE_RE.sub(" ", value).strip()
     return value
 
@@ -268,7 +268,7 @@ _CONCEPTS: dict[str, set[str]] = {
         "ابي", "ابغى", "ابغا", "ابغي", "بدي", "اريد", "عايز", "عاوز", "احتاج",
         "محتاج", "محتاجه", "نحتاج", "يبغى", "يبغي", "يبي", "طالب", "مطلوب",
         "ابحث", "ادور", "دوروا", "ساعدوني", "ساعدني", "مساعده", "help",
-        "need", "want", "looking", "abi", "abgha", "ahtaj", "mhtaj",
+        "need", "want", "looking", "abi", "abgha", "ahtaj", "mhtaj", "ودي", "نفسي", "ياليت",
     },
     "person": {
         "احد", "حد", "شخص", "واحد", "وحده", "مدرس", "مدرسه", "استاذ", "استاذه",
@@ -294,7 +294,7 @@ _CONCEPTS: dict[str, set[str]] = {
         "assignment", "project", "report", "essay", "exam", "quiz", "task",
         "wajb", "wajbat",
     },
-    "question": {"مين", "من", "هل", "فيه", "في", "يوجد", "عندكم", "تعرفون", "يقدر"},
+    "question": {"مين", "منو", "من", "هل", "فيه", "في", "يوجد", "عندكم", "تعرفون", "يقدر"},
 }
 # Words that turn a message into a competitor *offer* rather than a request.
 _OFFER_WORDS = {
@@ -321,16 +321,22 @@ def _stem_token(token: str) -> str:
     return t
 
 
+def _token_variants(token: str) -> set[str]:
+    """Stem variants; «واجباتي» must not lose its first و as a conjunction."""
+    variants = {token, _stem_token(token)}
+    t = token
+    for suffix in ("لي", "ني", "نا", "ها", "هم", "كم", "كن", "ون", "ين", "ات", "ه", "ي"):
+        if t.endswith(suffix) and len(t) - len(suffix) >= 3:
+            variants.add(t[: -len(suffix)])
+            break
+    return variants
+
+
 def _concept_hits(normalized: str) -> dict[str, list[str]]:
     tokens = [t for t in re.split(r"\s+", normalized) if t]
-    stems = [_stem_token(t) for t in tokens]
     hits: dict[str, list[str]] = {}
     for concept, words in _CONCEPTS.items():
-        found: list[str] = []
-        for raw, stem in zip(tokens, stems):
-            if raw in words or stem in words or _stem_token(raw) in words:
-                if raw not in found:
-                    found.append(raw)
+        found = [t for t in tokens if _token_variants(t) & words]
         if found:
             hits[concept] = found
     return hits
@@ -345,8 +351,68 @@ def _is_offer(normalized: str) -> bool:
     )
 
 
+# Greetings/filler carry no request meaning: «السلام عليكم يا شباب، ابي احد
+# يحل واجبات، الله يعطيكم العافية» is the same request as its core phrase.
+_FILLER_PHRASES = (
+    "السلام عليكم ورحمه الله وبركاته", "السلام عليكم", "وعليكم السلام",
+    "صباح الخير", "مساء الخير", "الله يعطيكم العافيه", "الله يعطيك العافيه",
+    "يعطيكم العافيه", "يعطيك العافيه", "جزاكم الله خير", "جزاك الله خير",
+    "لو سمحت", "لو سمحتم", "من فضلك", "من فضلكم", "يا شباب", "يا جماعه",
+    "يا اخوان", "يا بنات", "يا طلاب", "تكفون", "الله يخليكم",
+)
+_FILLER_WORDS = {
+    "مرحبا", "هلا", "اهلا", "اهلين", "السلام", "عليكم", "رجاء", "بليز",
+    "please", "شكرا", "مشكور", "مشكورين", "يعني", "بس", "طيب", "اوكي",
+    "تمام", "ضروري", "بسرعه", "اليوم", "بكره", "الحين", "الان", "مره",
+    "جدا", "كثير", "شوي", "شويه", "الله", "يوفقكم", "يوفقك",
+}
+_STOP_WORDS = _FILLER_WORDS | {
+    "في", "من", "على", "الى", "عن", "ان", "ما", "لا", "لو", "هذا", "هذه",
+    "هو", "هي", "عندي", "عندك", "عنده", "لي", "لك", "له", "لها", "مع",
+    "بدون", "بعد", "قبل", "يا", "اي", "كل", "ايضا", "كمان", "او", "و",
+    "the", "a", "an", "to", "for", "me", "my", "i",
+}
+
+
+def core_tokens(text: str) -> list[str]:
+    """Meaning-bearing tokens: greetings, filler and punctuation removed."""
+    normalized = normalize_text(text)
+    for phrase in _FILLER_PHRASES:
+        normalized = normalized.replace(phrase, " ")
+    return [t for t in normalized.split() if t and t not in _STOP_WORDS]
+
+
+def _token_signature(token: str) -> str:
+    stem = _stem_token(token)
+    for concept in ("want", "person", "action", "task", "question"):
+        if _token_variants(token) & _CONCEPTS[concept]:
+            return f"concept:{concept}"
+    return f"word:{stem}"
+
+
+def example_match(text: str, examples: list[str]) -> tuple[bool, str, int]:
+    """Generalise a user-taught example sentence to similar phrasings."""
+    msg_sig = {_token_signature(t) for t in core_tokens(text)}
+    if len(msg_sig) < 2:
+        return False, "", 0
+    best: tuple[float, str] | None = None
+    for example in examples:
+        ex_sig = {_token_signature(t) for t in core_tokens(example)}
+        if len(ex_sig) < 2:
+            continue
+        overlap = len(msg_sig & ex_sig)
+        containment = overlap / len(ex_sig)
+        if overlap >= 2 and containment >= 0.6:
+            if best is None or containment > best[0]:
+                best = (containment, example)
+    if best is None:
+        return False, "", 0
+    return True, f"مثال مدرّب: «{best[1]}»", 8
+
+
 def semantic_request(normalized: str, sensitivity: str = "balanced") -> tuple[bool, str, int]:
     """Return (matched, human reason, score) for a paraphrased request."""
+    normalized = " ".join(core_tokens(normalized))
     hits = _concept_hits(normalized)
     want = bool(hits.get("want"))
     person = bool(hits.get("person"))
@@ -468,6 +534,7 @@ class StudentLeadMatcher:
         self.strong_phrases = list(data.get("strong_phrases", []))
         self.noise_phrases = list(data.get("noise_phrases", []))
         self.exclude_words = list(data.get("exclude_words", []))
+        self.examples = [str(e) for e in data.get("examples", []) if str(e).strip()]
         self._compile()
 
     def save(self) -> None:
@@ -481,6 +548,7 @@ class StudentLeadMatcher:
             "strong_phrases": self.strong_phrases,
             "noise_phrases": self.noise_phrases,
             "exclude_words": self.exclude_words,
+            "examples": self.examples,
         }
         self.keywords_file.write_text(
             json.dumps(data, ensure_ascii=False, indent=2) + "\n",
@@ -538,6 +606,7 @@ class StudentLeadMatcher:
             semantic_request(normalized, opts.sensitivity)
             if opts.smart_enabled else (False, "", 0)
         )
+        example_ok, example_reason, example_score = example_match(text, self.examples)
 
         # 1. Exclude competitor ads first
         for ex in self._c_exclude:
@@ -580,7 +649,7 @@ class StudentLeadMatcher:
         has_paid_cue = _PAID_CUE_RE.search(normalized) is not None
 
         # 4. Reject obvious non-lead student chatter (dates, grades, links, free summaries)
-        if not matched_strong and not has_paid_cue and not semantic_ok and not wanted_links:
+        if not matched_strong and not has_paid_cue and not semantic_ok and not example_ok and not wanted_links:
             for ns in self._c_noise:
                 if ns.matches(normalized):
                     return MatchResult(
@@ -592,7 +661,7 @@ class StudentLeadMatcher:
         # Fast short-circuit before scanning all categories
         if (
             self.require_intent and not matched_strong and not matched_strong_intent
-            and not matched_intent and not semantic_ok and not wanted_links
+            and not matched_intent and not semantic_ok and not example_ok and not wanted_links
         ):
             return MatchResult(matched=False, strictness=mode)
 
@@ -616,13 +685,15 @@ class StudentLeadMatcher:
                 matched_keywords.append(hit.label)
         if semantic_ok and not matched_categories:
             matched_categories.append("طلب مفهوم ذكيًا")
+        if example_ok and "مثال مدرّب" not in matched_categories:
+            matched_categories.append("مثال مدرّب")
 
         # Decide if this message has enough signal
-        if not matched_strong and not matched_keywords and not semantic_ok and not wanted_links:
+        if not matched_strong and not matched_keywords and not semantic_ok and not example_ok and not wanted_links:
             return MatchResult(matched=False, strictness=mode)
 
         # Track whether all matched keywords are ambiguous chatter words (e.g. "اختبار", "تخرج", "موقع")
-        only_ambiguous = not semantic_ok and not wanted_links and bool(matched_keyword_norms) and all(
+        only_ambiguous = not semantic_ok and not example_ok and not wanted_links and bool(matched_keyword_norms) and all(
             norm in self._ambiguous_norms for norm in matched_keyword_norms
         )
 
@@ -635,6 +706,7 @@ class StudentLeadMatcher:
             + len(matched_keywords)
             + len(matched_intent)
             + semantic_score
+            + example_score
             + (6 if wanted_links else 0)
         )
         if only_ambiguous and not matched_strong and not matched_strong_intent and not has_paid_cue:
@@ -642,7 +714,7 @@ class StudentLeadMatcher:
 
         # Enforce strictness mode gates to kill false positives
         if mode == "strict":
-            if not matched_strong and not matched_strong_intent and not has_paid_cue and not semantic_ok and not wanted_links:
+            if not matched_strong and not matched_strong_intent and not has_paid_cue and not semantic_ok and not example_ok and not wanted_links:
                 return MatchResult(
                     matched=False,
                     score=raw_score,
@@ -657,7 +729,7 @@ class StudentLeadMatcher:
                     excluded_reason=f"ambiguous_keyword:{matched_keywords[0]}",
                     strictness=mode,
                 )
-            if not matched_strong and not matched_strong_intent and not semantic_ok and not wanted_links and raw_score < 4:
+            if not matched_strong and not matched_strong_intent and not semantic_ok and not example_ok and not wanted_links and raw_score < 4:
                 return MatchResult(
                     matched=False,
                     score=raw_score,
@@ -675,6 +747,8 @@ class StudentLeadMatcher:
         parts: list[str] = []
         if semantic_ok:
             parts.append("فهم ذكي")
+        if example_ok:
+            parts.append("مثال مدرّب")
         if wanted_links:
             parts.append("رابط ×" + str(len(wanted_links)))
         if matched_strong:
@@ -709,6 +783,7 @@ class StudentLeadMatcher:
             reason="؛ ".join(
                 x for x in (
                     semantic_reason,
+                    example_reason,
                     "، ".join(dict.fromkeys(h.label for h in link_hits)),
                 ) if x
             ),
@@ -749,6 +824,7 @@ class StudentLeadMatcher:
             + len(self.ambiguous_keywords) + len(self.strong_phrases)
             + len(self.noise_phrases) + len(self.exclude_words)
             + sum(len(words) for words in self.categories.values())
+            + len(self.examples)
         )
         self.strong_intent_words = []
         self.intent_words = []
@@ -757,6 +833,7 @@ class StudentLeadMatcher:
         self.strong_phrases = []
         self.noise_phrases = []
         self.exclude_words = []
+        self.examples = []
         self.save()
         return removed
 
@@ -829,4 +906,21 @@ class StudentLeadMatcher:
             "intent_words": len(self.intent_words),
             "noise_phrases": len(self.noise_phrases),
             "exclude_words": len(self.exclude_words),
+            "examples": len(self.examples),
         }
+    def add_example(self, example: str) -> bool:
+        cleaned = " ".join(example.strip().split())
+        if len(core_tokens(cleaned)) < 2:
+            return False
+        if any(normalize_text(e) == normalize_text(cleaned) for e in self.examples):
+            return False
+        self.examples.append(cleaned)
+        self.save()
+        return True
+
+    def remove_example(self, index: int) -> str | None:
+        if not 0 <= index < len(self.examples):
+            return None
+        removed = self.examples.pop(index)
+        self.save()
+        return removed

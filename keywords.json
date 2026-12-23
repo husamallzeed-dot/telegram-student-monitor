@@ -15,5 +15,6 @@
   },
   "strong_phrases": [],
   "noise_phrases": [],
-  "exclude_words": []
+  "exclude_words": [],
+  "examples": []
 }

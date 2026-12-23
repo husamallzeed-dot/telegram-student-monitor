@@ -539,6 +539,7 @@ class AlertBotController:
             f"• <b>العبارات القوية:</b> {st['strong_phrases']} عبارة\n"
             f"• <b>سياق الضجيج (أسئلة عامة):</b> {st['noise_phrases']} عبارة\n"
             f"• <b>استبعاد إعلانات المنافسين:</b> {st['exclude_words']} عبارة\n"
+            f"• <b>أمثلة مدرّبة:</b> {st.get('examples', 0)} مثال\n"
             f"{DIVIDER}\n"
             "اختر قسماً للتصفح أو التعديل. الفهم الذكي قد يلتقط بدون كلمات؛ أوقفه من الإعدادات للتدريب بالكلمات فقط:"
         )
@@ -566,6 +567,23 @@ class AlertBotController:
             [{"text": "✕ حذف كل كلماتي", "callback_data": "clear_kw_ask"}],
         ]
         return text, {"inline_keyboard": rows}
+
+
+    def _build_examples_view(self, matcher, prefix: str = "") -> tuple[str, dict[str, Any]]:
+        examples = list(getattr(matcher, "examples", []))
+        lines = [f"{brand_header('أمثلتي المدرّبة')}", DIVIDER]
+        if examples:
+            lines += [f"{i + 1}. {html.escape(e)}" for i, e in enumerate(examples)]
+            lines.append("\nيفهم البوت الجمل المشابهة لها، حتى مع تحية أو كلمات زائدة.")
+        else:
+            lines.append("لا أمثلة بعد. علّم البوت جملة مثل: «ابي احد يحل واجبات».")
+        rows = [
+            [{"text": f"✕ حذف {i + 1}", "callback_data": f"{prefix}ex_del:{i}"}]
+            for i in range(len(examples))
+        ]
+        rows.append([{"text": "✦ علّم البوت مثالًا", "callback_data": f"{prefix}teach_ex"}])
+        rows.append([{"text": "‹ رجوع", "callback_data": "c_kw" if prefix else "kw_hub"}])
+        return "\n".join(lines), {"inline_keyboard": rows}
 
     def _build_strictness_view(self) -> tuple[str, dict[str, Any]]:
         cur = self.app.get_strictness()
@@ -1134,6 +1152,24 @@ class AlertBotController:
                     ]
                 },
             )
+        elif data == "teach_ex":
+            await self.answer_cb(cb_id)
+            await self._clear_pending(remove_temp_session=True)
+            self._pending = PendingFlow(step="teach_ex")
+            await self.send(
+                "✦ أرسل جملة مثال ليتعلمها البوت، مثل:\n<code>ابي احد يحل واجبات</code>\n"
+                "سيفهم المشابه لها: «احتاج احد يحل واجب»، «ابي احد يسوي واجب»…",
+                reply_markup=cancel_markup("kw_hub"),
+            )
+        elif data == "list_examples":
+            await self.answer_cb(cb_id)
+            text, markup = self._build_examples_view(self.app.matcher)
+            await self._nav(msg_id, text, markup)
+        elif data.startswith("ex_del:"):
+            removed = self.app.matcher.remove_example(int(data.split(":", 1)[1]))
+            await self.answer_cb(cb_id, "تم حذف المثال ✕" if removed else "غير موجود")
+            text, markup = self._build_examples_view(self.app.matcher)
+            await self._nav(msg_id, text, markup)
         elif data == "clear_kw_ask":
             await self.answer_cb(cb_id)
             await self._nav(
@@ -1708,18 +1744,38 @@ class AlertBotController:
                 msg_id,
                 "✦ <b>كلماتك الخاصة</b>\n"
                 f"{DIVIDER}\n"
-                f"• كلمات: {st['keywords']} · قوية: {st['strong_phrases']} · استبعاد: {st['exclude_words']}\n"
+                f"• كلمات: {st['keywords']} · قوية: {st['strong_phrases']} · استبعاد: {st['exclude_words']} · أمثلة: {st.get('examples', 0)}\n"
                 "تعديلاتك تؤثر في حساباتك فقط. الفهم الذكي قد يلتقط بدون كلمات؛ أوقفه من الإعدادات للتدريب بالكلمات فقط.",
                 {"inline_keyboard": [
                     [{"text": "＋ إضافة كلمة", "callback_data": "c_add_kw"},
                      {"text": "✕ حذف كلمة", "callback_data": "c_del_kw"}],
                     [{"text": "◇ إضافة استبعاد", "callback_data": "c_add_ex"},
                      {"text": "◆ اختبار", "callback_data": "c_test"}],
+                    [{"text": "✦ علّم البوت مثالًا", "callback_data": "c_teach_ex"},
+                     {"text": "◆ أمثلتي", "callback_data": "c_list_examples"}],
                     [{"text": "✕ حذف كل كلماتي", "callback_data": "c_clear_kw_ask"}],
                     [{"text": "‹ الرئيسية", "callback_data": "c_menu"}],
                 ]},
                 chat_id=chat,
             )
+        elif data == "c_teach_ex":
+            await self.answer_cb(cb_id)
+            await self._clear_pending(chat, remove_temp_session=True)
+            self._set_pending(chat, PendingFlow(step="c_teach_ex", data={"owner_telegram_id": client_id}))
+            await self.send_to(
+                chat,
+                "✦ أرسل جملة مثال ليتعلمها البوت عندك فقط، مثل:\n<code>ابي احد يحل واجبات</code>",
+                reply_markup=cancel_markup("c_cancel"),
+            )
+        elif data == "c_list_examples":
+            await self.answer_cb(cb_id)
+            text, markup = self._build_examples_view(self.app.get_matcher(client_id), prefix="c_")
+            await self._nav(msg_id, text, markup, chat_id=chat)
+        elif data.startswith("c_ex_del:"):
+            removed = self.app.get_matcher(client_id).remove_example(int(data.split(":", 1)[1]))
+            await self.answer_cb(cb_id, "تم حذف المثال ✕" if removed else "غير موجود")
+            text, markup = self._build_examples_view(self.app.get_matcher(client_id), prefix="c_")
+            await self._nav(msg_id, text, markup, chat_id=chat)
         elif data == "c_clear_kw_ask":
             await self.answer_cb(cb_id)
             await self._nav(
@@ -1741,7 +1797,7 @@ class AlertBotController:
                 msg_id,
                 "✦ <b>كلماتك الخاصة</b>\n"
                 f"{DIVIDER}\n"
-                f"• كلمات: {st['keywords']} · قوية: {st['strong_phrases']} · استبعاد: {st['exclude_words']}\n"
+                f"• كلمات: {st['keywords']} · قوية: {st['strong_phrases']} · استبعاد: {st['exclude_words']} · أمثلة: {st.get('examples', 0)}\n"
                 "ابدأ تدريب البوت بكلماتك من الصفر.",
                 {"inline_keyboard": [
                     [{"text": "＋ إضافة كلمة", "callback_data": "c_add_kw"}],
@@ -1901,6 +1957,14 @@ class AlertBotController:
                 await self.send("◇ أرسل العبارة لاستبعادها:", reply_markup=cancel_markup())
                 return
             await self._do_add_exclude(arg)
+        elif cmd in {"/teach", "/example"}:
+            if not arg:
+                self._pending = PendingFlow(step="teach_ex")
+                await self.send("✦ أرسل جملة مثال ليتعلمها البوت:", reply_markup=cancel_markup())
+                return
+            ok = self.app.matcher.add_example(arg)
+            await self.send("✓ تعلّم البوت مثالك وسيفهم المشابه له." if ok else "◆ أرسل جملة كاملة أو المثال موجود مسبقًا.",
+                            reply_markup=back_menu_markup("list_examples", "◆ أمثلتي"))
         elif cmd == "/test":
             if not arg:
                 self._pending = PendingFlow(step="test_msg")
@@ -1973,6 +2037,12 @@ class AlertBotController:
             ok = self.app.matcher.remove_noise_phrase(text)
             msg = f"✕ تمت إزالة عبارة الضجيج: <b>{html.escape(text)}</b>" if ok else "◇ لم يتم العثور على العبارة."
             await self.send(msg, reply_markup=back_menu_markup("list_noise", "‹ عبارات الضجيج"))
+        elif step == "teach_ex":
+            self._pending = None
+            ok = self.app.matcher.add_example(text)
+            msg = (f"✓ تعلّم البوت مثالك: <b>{html.escape(text.strip())}</b>\n"
+                   "سيفهم المشابه له مع تحية أو كلمات زائدة.") if ok else "◆ أرسل جملة كاملة من كلمتين على الأقل، أو المثال موجود مسبقًا."
+            await self.send(msg, reply_markup=back_menu_markup("list_examples", "◆ أمثلتي"))
         elif step == "test_msg":
             self._pending = None
             await self._do_test_message(text)
@@ -1993,7 +2063,7 @@ class AlertBotController:
             expires = await self._activate_client_and_notify(cid, int(days_raw))
             t, m = self._build_clients_view()
             await self.send(t + f"\n\n✓ فُعّل العميل <code>{cid}</code> حتى {format_yemen_time(expires)}", reply_markup=m)
-        elif step in {"c_add_kw", "c_del_kw", "c_add_ex", "c_test"}:
+        elif step in {"c_add_kw", "c_del_kw", "c_add_ex", "c_test", "c_teach_ex"}:
             client_id = int(flow.data.get("owner_telegram_id") or chat_id)
             self._set_pending(chat_id, None)
             matcher = self.app.get_matcher(client_id)
@@ -2003,6 +2073,9 @@ class AlertBotController:
             elif step == "c_del_kw":
                 removed = matcher.remove_keyword(text.strip())
                 msg = "✕ حُذفت من كلماتك." if removed else "◇ لم أجدها في كلماتك."
+            elif step == "c_teach_ex":
+                ok = matcher.add_example(text.strip())
+                msg = "✓ تعلّم البوت مثالك عندك فقط، وسيفهم المشابه له." if ok else "◆ أرسل جملة كاملة من كلمتين على الأقل، أو المثال موجود مسبقًا."
             elif step == "c_add_ex":
                 ok = matcher.add_exclude(text.strip())
                 msg = "◇ أُضيف الاستبعاد عندك فقط." if ok else "◆ موجود مسبقًا."

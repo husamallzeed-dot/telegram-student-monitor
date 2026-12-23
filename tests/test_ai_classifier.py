@@ -45,6 +45,53 @@ class LocalAITests(unittest.TestCase):
             self.assertEqual(on.match(text).ai_category, "companion_excuse")
             self.assertFalse(off.match(text).matched)
 
+    def test_unseen_saudi_paraphrases(self):
+        # None of these sentences is stored verbatim in training data.
+        positives = [
+            "يلزمني واحد ينجز لي بحث التخرج قبل الخميس",
+            "من يفزع لي يضبط تكليف التسويق الليلة",
+            "ودي بشخص يشتغل على عرض المادة ويخلصه",
+            "عندي تسليم بكرا ومحتاجة وحده تكتب التقرير",
+            "تكفى احد حوله مهندس يخلص مشروع الشبكات",
+            "نفسي بمدرس يفهمني الاحصاء قبل الكويز",
+            "مضطر اطلع عذر صحتي اليوم من يعرف احد",
+            "يا جماعة من عنده خبرة يراجع رسالتي ويدققها",
+            "احد يسوي مشاريع",
+        ]
+        for text in positives:
+            result = classify_local(text, "conservative")
+            self.assertTrue(result.matched, text)
+            self.assertGreaterEqual(result.confidence, 0.8, text)
+
+    def test_hard_negatives_same_words_no_request(self):
+        negatives = [
+            "متى موعد تسليم مشروع التخرج",
+            "وش رايكم اخذ مادة الذكاء الاصطناعي هالترم",
+            "تتذكرون يوم طلبوا بوستر وسويناه",
+            "نقدم مشاريع تخرج بضمان للتواصل خاص",
+            "https://t.me/abc/123",
+            "خلصت واجب الرياضيات وسلمته",
+            "الدكتور قال التكليف الاسبوع الجاي",
+            "هل عذر صحتي ينقبل عند الجامعة",
+            "ابي انزل مادة بس النظام رافض",
+            "و اذكر اول موضوع كانو طالبين تسوي بوستر بعد و نص الشباب هجت معهم",
+            "تنصحوني انزل المواد الذاتية ولا لا",
+        ]
+        for text in negatives:
+            self.assertFalse(classify_local(text, "conservative").matched, text)
+
+    def test_feedback_teaches_and_excludes(self):
+        pos = classify_local(
+            "تكفون ابغى شخص يجهز ملف الانجاز",
+            positive_feedback=["ابي احد يجهز لي ملف الانجاز"],
+        )
+        self.assertTrue(pos.matched)
+        neg = classify_local(
+            "تكفون ابغى احد يحل واجب الرياضيات اليوم",
+            negative_feedback=["ابي احد يحل واجب الرياضيات اليوم"],
+        )
+        self.assertFalse(neg.matched)
+
     def test_external_off_without_key(self):
         result = asyncio.run(classify_external("ابي احد يحل واجبات", api_key="", model=""))
         self.assertIsNone(result)

@@ -242,6 +242,7 @@ class StudentMonitorApp:
         sensitivity = self.storage.get_state(
             self._client_key(owner, "smart_sensitivity"), "conservative"
         ).strip().lower()
+        pos_fb, neg_fb = self.storage.feedback_texts(owner)
         return MatchOptions(
             smart_enabled=self.storage.get_bool_state(
                 self._client_key(owner, "smart_enabled"), True
@@ -262,6 +263,8 @@ class StudentMonitorApp:
             external_ai_enabled=self.storage.get_bool_state(
                 self._client_key(owner, "external_ai_enabled"), False
             ),
+            positive_feedback=tuple(pos_fb),
+            negative_feedback=tuple(neg_fb),
         ).normalized()
 
     def set_smart_option(self, owner_telegram_id: int, name: str, value: object) -> MatchOptions:

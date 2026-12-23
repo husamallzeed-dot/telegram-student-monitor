@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ai_classifier import LocalAIClassifier
+from ai_classifier import get_local_classifier
 
 # Unicode ranges for Arabic diacritics (tashkeel), tatweel, and invisible formatting chars
 _ARABIC_DIACRITICS_RE = re.compile(r"[\u0617-\u061A\u064B-\u0652\u0670]")
@@ -134,6 +134,8 @@ class MatchOptions:
     telegram_invite_links: bool = False
     sensitivity: str = "conservative"  # conservative | balanced | broad
     show_reason: bool = True
+    positive_feedback: tuple[str, ...] = ()
+    negative_feedback: tuple[str, ...] = ()
 
     def normalized(self) -> "MatchOptions":
         return MatchOptions(
@@ -144,6 +146,8 @@ class MatchOptions:
             telegram_invite_links=bool(self.telegram_invite_links),
             sensitivity=self.sensitivity if self.sensitivity in VALID_SENSITIVITY else "conservative",
             show_reason=bool(self.show_reason),
+            positive_feedback=tuple(self.positive_feedback or ()),
+            negative_feedback=tuple(self.negative_feedback or ()),
         )
 
 
@@ -776,7 +780,10 @@ class StudentLeadMatcher:
         )
         example_ok, example_reason, example_score = example_match(text, self.examples)
         ai_result = (
-            LocalAIClassifier(self.examples).classify(text, opts.sensitivity)
+            get_local_classifier(
+                self.examples, list(opts.positive_feedback),
+                list(opts.negative_feedback),
+            ).classify(text, opts.sensitivity)
             if opts.ai_enabled else None
         )
         ai_ok = bool(ai_result and ai_result.matched)
@@ -816,7 +823,10 @@ class StudentLeadMatcher:
         # Precise gate: only a clear wanted-service request, a very similar
         # taught example, or an explicitly enabled link type may alert.
         clear_ok, clear_category = clear_service_request(text)
-        if not clear_ok and not example_ok:
+        # High-confidence local AI may generalise beyond the rule gate;
+        # hard rejects (ads/narrative/advice/links) already ran above.
+        ai_gate_ok = bool(ai_ok and ai_result and ai_result.confidence >= 0.8)
+        if not clear_ok and not example_ok and not ai_gate_ok:
             return MatchResult(
                 matched=False,
                 excluded_reason="not_clear_service_request",

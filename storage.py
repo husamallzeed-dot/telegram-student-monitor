@@ -314,6 +314,13 @@ class AlertStorage:
         # short generic phrase from blocking a different important request.
         return max(overlap / min(len(a), len(b)) * 0.7 + overlap / len(a | b) * 0.3, 0.0)
 
+    def feedback_texts(self, owner_telegram_id: int, limit: int = 100) -> tuple[list[str], list[str]]:
+        pos: list[str] = []
+        neg: list[str] = []
+        for row in self.list_feedback(owner_telegram_id, limit=limit):
+            (pos if row["kind"] == "positive" else neg).append(str(row["message_text"]))
+        return pos, neg
+
     def feedback_scores(self, owner_telegram_id: int, text: str) -> tuple[float, float]:
         """(negative, positive) best similarity for this owner only."""
         neg = pos = 0.0

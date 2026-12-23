@@ -263,32 +263,90 @@ TRAINING_EXAMPLES: dict[str, list[str]] = {
     ],
 }
 
+# Negative speech acts: same service words, but NOT a request from the sender.
+# Training on these is what teaches the model to *think* about intent instead
+# of firing on a single keyword.
+NEGATIVE_EXAMPLES: dict[str, list[str]] = {
+    "neg_info": [
+        "متى تسليم الواجب", "وين احصل جدول الاختبارات", "كم باقي على مشروع التخرج",
+        "هل التكليف عليه درجات", "متى يفتح تسجيل المواد", "وين موقع الجامعة",
+        "ابي انزل مادة بس يرفض يقول قيد على مجال الدراسة",
+        "كيف احذف مادة من الجدول", "متى ينزل المعدل", "هل فيه اختبار بكرا",
+        "وين قاعة محاضرة الرياضيات", "كم عدد ساعات المشروع",
+        "ابي اعرف موعد مناقشة الرسالة", "هل العذر الطبي ينقبل في صحتي",
+        "كيف ارفع عذر مرافق في النظام", "متى اخر موعد لتسليم البحث",
+        "ابي جدول محاضرات الترم", "وين رابط تسجيل المقررات",
+        "هل مادة الذكاء الاصطناعي صعبة", "كم درجة الكويز من المجموع",
+    ],
+    "neg_advice": [
+        "تنصحوني انزل المواد الذاتية ولا لا", "وش رايكم في مادة الاحصاء",
+        "ايش رايكم اخذ مشروع تخرج هالترم", "تنصحني ادخل ماجستير ولا اشتغل",
+        "رايكم في دكتور المادة يشرح زين", "المعدل مهم بس مين يكتب اسئلة الفاينل",
+        "وش افضل تخصص للدراسات العليا", "تنصحوني اسجل تكليف اضافي",
+        "ايهم اسهل واجب الرياضيات ولا الفيزياء", "وش رايكم في جدول الترم",
+    ],
+    "neg_narrative": [
+        "و اذكر اول موضوع كانو طالبين تسوي بوستر بعد و نص الشباب هجت معهم",
+        "تتذكرون لما طلبوا منا مشروع التخرج العام الماضي",
+        "قالوا ان الواجب كان صعب على الكل", "سوينا المشروع وخلصنا منه امس",
+        "الشباب كانوا يبغون احد يحل الواجب ذيك السنة",
+        "قالت الدكتورة التكليف بيتسلم الاسبوع الجاي",
+        "عملنا عرض تقديمي وقدمته المجموعة", "كان طالب عذر طبي ورفضوه",
+        "ذكريات مشروع التخرج كانت متعبة", "سمعت ان فيه احد يسوي واجبات زمان",
+    ],
+    "neg_ad": [
+        "نقدم حل واجبات ومشاريع باسعار مناسبة للتواصل خاص",
+        "خدماتنا كتابة بحوث ورسائل ماجستير باحترافية احجز الان",
+        "متوفر عذر طبي صحتي بباركود بخصم اليوم",
+        "نوفر مشاريع تخرج وتكاليف بضمان واسعار منافسة",
+        "اشتراك قنوات رياضية IPTV جميع الدوريات بجودة عالية",
+        "للطلب راسلنا واتساب نسوي واجبات وتقارير وعروض",
+        "عروض خاصة على رسائل الماجستير والدكتوراه لفترة محدودة",
+        "فريق مختص لحل الاختبارات والكويزات تواصل معنا",
+    ],
+    "neg_link": [
+        "https://t.me/araam_edu1/3802070", "t.me/+9MW9dltiKdkMGIO",
+        "chat.whatsapp.com/AbCdEfGh", "wa.me/966540383398",
+        "اللي تبي نقل للجامعة من غرب الرياض https://t.me/+abc",
+        "رابط مجموعة المادة t.me/joinchat/xyz",
+    ],
+    "neg_other": [
+        "الواجب صعب", "المشروع طويل", "التكليف متعب", "الله يوفق الجميع",
+        "تم تسليم الواجب الحمد لله", "خلصت المشروع اخيرا", "بالتوفيق يا شباب",
+        "المحاضرة اليوم مملة", "الدكتور شرح المادة بسرعة", "نزلت درجات الاختبار",
+    ],
+}
+
 _CATEGORY_TERMS: dict[str, set[str]] = {
     "homework": {"واجب", "واجبات", "هومورك", "homework"},
     "projects": {"مشروع", "مشاريع", "تخرج", "project"},
     "assignments": {"تكليف", "تكاليف", "اسايمنت", "assignment"},
     "medical_excuse": {"صحتي", "باركود", "اعذار"},
     "companion_excuse": {"مرافق", "مرافقة", "مريض", "مستشفى", "مستشفي"},
-    "postgraduate": {"ماجستير", "دكتوراه", "رسالة", "رسائل", "spss"},
+    "postgraduate": {"ماجستير", "دكتوراه", "رسالة", "رسائل", "رسالتي", "رسالت", "spss"},
     "research": {"بحث", "بحوث"},
     "reports": {"تقرير", "تقارير"},
     "presentations": {"عرض", "عروض", "بوربوينت", "برزنتيشن"},
-    "exams": {"اختبار", "اختبارات", "امتحان", "كويز"},
-    "tutoring": {"شرح", "مادة", "مواد", "درس", "دروس", "محاضرة"},
+    "exams": {"اختبار", "اختبارات", "امتحان", "كويز", "كويزات", "فاينل", "ميد"},
+    "tutoring": {"شرح", "مادة", "مواد", "درس", "دروس", "محاضرة", "احصاء", "رياضيات"},
     "summaries": {"ملخص", "ملخصات", "تلخيص"},
     "translation": {"ترجمة", "مترجم"},
     "editing": {"تنسيق", "تدقيق", "مراجعة", "تصحيح"},
-    "statistics": {"تحليل", "إحصائي", "spss"},
+    "statistics": {"تحليل", "إحصائي", "احصاء", "إحصاء", "spss", "استبيان"},
     "programming": {"برمجة", "كود", "موقع", "تطبيق"},
     "design": {"تصميم", "بوستر", "شعار", "انفوجرافيك"},
     "cv": {"cv"},
 }
-_WANT = {"ابي", "ابغى", "ابغي", "ابغا", "اريد", "احتاج", "محتاج", "محتاجة", "ادور", "ابحث", "ودي", "طالب", "مطلوب", "ساعدوني", "ساعدني"}
-_PERSON = {"احد", "حد", "شخص", "واحد", "وحده", "مدرس", "مدرسة", "استاذ", "مهندس", "مبرمج", "كاتب", "باحث", "مكتب", "فريق"}
-_ACTION = {"يحل", "تحل", "حل", "يسوي", "تسوي", "يكتب", "تكتب", "يخلص", "تخلص", "يجهز", "تجهز", "يطلع", "تطلع", "يساعد", "يقدر", "تقدر", "يراجع", "ينسق", "يعدل", "يترجم", "يشرح", "ينفذ", "ينجز", "يلخص", "يدقق", "يصمم", "يبرمج", "يحلل", "يدرس", "يحضر"}
-_QUESTION = {"مين", "منو", "هل", "فيه", "يوجد", "عندكم", "عنده", "عندها", "تعرفون"}
-_OFFER = {"نقدم", "نوفر", "متوفر", "متاح", "خدماتنا", "اسعار", "خصم", "للتواصل", "احجز", "عروض", "باقات"}
-_INFO = {"متى", "وين", "اين", "كم", "ليش", "لماذا"}
+_WANT = {"ابي", "ابغى", "ابغي", "ابغا", "اريد", "احتاج", "محتاج", "محتاجة", "ادور", "ابحث", "ودي", "طالب", "مطلوب", "ساعدوني", "ساعدني", "يلزمني", "نفسي", "مضطر", "مضطرة", "تكفون", "تكفى", "فزعتكم", "يفزع", "بغيت", "حاجتي", "ضروري"}
+_PERSON = {"احد", "حد", "شخص", "واحد", "وحده", "مدرس", "مدرسة", "استاذ", "مهندس", "مبرمج", "كاتب", "باحث", "مكتب", "فريق", "احدكم", "حولكم", "معارفكم", "دكتور", "مصمم", "مترجم"}
+_ACTION = {"يحل", "تحل", "حل", "يسوي", "تسوي", "يكتب", "تكتب", "يخلص", "تخلص", "يجهز", "تجهز", "يطلع", "تطلع", "يساعد", "يقدر", "تقدر", "يراجع", "ينسق", "يعدل", "يترجم", "يشرح", "ينفذ", "ينجز", "يلخص", "يدقق", "يصمم", "يبرمج", "يحلل", "يدرس", "يحضر", "يضبط", "يظبط", "يشتغل", "يكمل", "ينهي", "يعد", "يحضرني", "يفهمني", "يعلمني", "يصلح", "يرتب", "يجهزلي"}
+_QUESTION = {"مين", "منو", "من", "هل", "فيه", "يوجد", "عندكم", "عنده", "عندها", "تعرفون", "تعرف", "يعرف"}
+_OFFER = {"نقدم", "نوفر", "متوفر", "متاح", "خدماتنا", "اسعار", "خصم", "للتواصل", "احجز", "عروض", "باقات", "ضمان", "راسلنا", "راسلني", "للطلب", "للحجز", "كلمنا", "اشترك"}
+_INFO = {"متى", "وين", "اين", "كم", "ليش", "لماذا", "كيف", "وش", "ايش"}
+_PAST = {"كان", "كانو", "كانوا", "قال", "قالوا", "قالت", "سوينا", "عملنا", "اذكر", "تتذكر", "تتذكرون", "ذكريات", "سمعت", "خلصت", "سلمت", "قدمت", "امس", "العام", "زمان"}
+_ADVICE = {"تنصحوني", "تنصحني", "انصحوني", "رايكم", "رايك"}
+_DEADLINE = {"تسليم", "بيتسلم", "يسلم", "قبل", "اليوم", "بكرا", "الحين", "ضروري", "مستعجل", "الليلة"}
+_BENEFICIARY = {"لي", "لنا", "عندي", "معي", "حقي"}
 _FILLER = {
     "السلام", "عليكم", "مرحبا", "هلا", "اهلا", "يا", "شباب", "بنات", "جماعة",
     "تكفون", "ضروري", "اليوم", "بكرا", "الحين", "الان", "بس", "طيب", "شكرا",
@@ -325,18 +383,49 @@ def _tokens(text: str) -> list[str]:
     return [t for t in normalize_ai_text(text).split() if t and t not in _FILLER]
 
 
+def _concept_of(token: str) -> str:
+    stem = _stem(token)
+    for name, words in (
+        ("WANT", _WANT), ("PERSON", _PERSON), ("ACTION", _ACTION),
+        ("QUESTION", _QUESTION), ("OFFER", _OFFER), ("INFO", _INFO),
+        ("PAST", _PAST), ("ADVICE", _ADVICE),
+    ):
+        if token in words or stem in {_stem(w) for w in words}:
+            return name
+    for cat, words in _CATEGORY_TERMS.items():
+        if token in words or stem in {_stem(w) for w in words}:
+            return "TASK"
+    return "X"
+
+
 def _features(text: str) -> list[str]:
     toks = _tokens(text)
     stems = [_stem(t) for t in toks]
     feats = [f"w:{s}" for s in stems]
     feats += [f"b:{a}_{b}" for a, b in zip(stems, stems[1:])]
+    feats += [f"t:{a}_{b}_{c}" for a, b, c in zip(stems, stems[1:], stems[2:])]
     token_set = set(toks) | set(stems)
-    for name, words in (("want", _WANT), ("person", _PERSON), ("action", _ACTION), ("question", _QUESTION)):
+    for name, words in (
+        ("want", _WANT), ("person", _PERSON), ("action", _ACTION),
+        ("question", _QUESTION), ("offer", _OFFER), ("info", _INFO),
+        ("past", _PAST), ("advice", _ADVICE), ("deadline", _DEADLINE),
+        ("beneficiary", _BENEFICIARY),
+    ):
         if token_set & {_stem(w) for w in words}:
             feats.append(f"concept:{name}")
     for cat, words in _CATEGORY_TERMS.items():
         if token_set & {_stem(w) for w in words}:
             feats.append(f"cat:{cat}")
+    # Sentence shape: concept sequence bigrams capture *who wants what done*
+    # ("WANT PERSON ACTION TASK") vs narrative/ad shapes, generalising to
+    # phrasings never seen verbatim.
+    concepts = [_concept_of(t) for t in toks]
+    feats += [f"s:{a}>{b}" for a, b in zip(concepts, concepts[1:])]
+    feats.append("shape:" + ">".join(c for c in concepts if c != "X")[:80])
+    if re.search(r"https?://|t\.me/|wa\.me/|whatsapp\.com", normalize_ai_text(text)):
+        feats.append("concept:link")
+    if "؟" in text or "?" in text:
+        feats.append("concept:question_mark")
     return feats
 
 
@@ -360,18 +449,33 @@ class AIResult:
 class LocalAIClassifier:
     """Naive Bayes over built-in + user-taught examples (retrain = rebuild)."""
 
-    def __init__(self, user_examples: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        user_examples: list[str] | None = None,
+        positive_feedback: list[str] | None = None,
+        negative_feedback: list[str] | None = None,
+    ) -> None:
         self._counts: dict[str, Counter[str]] = defaultdict(Counter)
         self._docs: Counter[str] = Counter()
         self._vocab: set[str] = set()
         for cat, examples in TRAINING_EXAMPLES.items():
             for ex in examples:
                 self._train(cat, ex, weight=1)
+        for cat, examples in NEGATIVE_EXAMPLES.items():
+            for ex in examples:
+                # Negatives weigh more: precision matters more than recall.
+                self._train(cat, ex, weight=3)
         self.user_examples = list(user_examples or [])
         for ex in self.user_examples:
             cat = self._guess_category(ex)
             # Taught examples weigh more: the owner/client trained them.
             self._train(cat, ex, weight=4)
+        self.positive_feedback = list(positive_feedback or [])
+        for ex in self.positive_feedback:
+            self._train(self._guess_category(ex), ex, weight=6)
+        self.negative_feedback = list(negative_feedback or [])
+        for ex in self.negative_feedback:
+            self._train("neg_feedback", ex, weight=8)
 
     def _train(self, category: str, text: str, weight: int = 1) -> None:
         feats = _features(text)
@@ -399,46 +503,52 @@ class LocalAIClassifier:
 
     def classify(self, text: str, sensitivity: str = "balanced") -> AIResult:
         normalized = normalize_ai_text(text)
-        if re.search(
-            r"اذكر|كانو طالبين|كانوا طالبين|قالوا|سوينا|هجت معهم|iptv|"
-            r"اشتراك قنوات|قنوات رياضيه|تنصحوني|تنصحني|انزل المواد|مواد ذاتيه|"
-            r"المعدل مهم|اسئله الفاينل",
-            normalized,
-        ):
-            return AIResult(False, confidence=0.05, reason="ليس طلب خدمة")
         if re.fullmatch(r"(?:https?://)?(?:t\.me|telegram\.me)/\S+|(?:https?://)?wa\.me/\S+", normalized):
-            return AIResult(False, confidence=0.05, reason="رابط فقط")
+            return AIResult(False, confidence=0.03, reason="رابط فقط")
         toks = _tokens(text)
+        if len(toks) < 2:
+            return AIResult(False, confidence=0.03)
         stems = {_stem(t) for t in toks}
         token_set = set(toks) | stems
-        if len(toks) < 2:
-            return AIResult(False, confidence=0.05)
-        if len(token_set & {_stem(w) for w in _OFFER}) >= 2:
-            return AIResult(False, confidence=0.1, reason="إعلان خدمة")
+
+        def has(words: set[str]) -> bool:
+            return bool(token_set & {_stem(w) for w in words})
+
         category = self._guess_category(text)
         has_category = category != "other"
-        want = bool(token_set & {_stem(w) for w in _WANT})
-        person = bool(token_set & {_stem(w) for w in _PERSON})
-        action = bool(token_set & {_stem(w) for w in _ACTION})
-        question = bool(token_set & {_stem(w) for w in _QUESTION})
-        info = bool(token_set & _INFO)
+        want, person, action = has(_WANT), has(_PERSON), has(_ACTION)
+        question, info = has(_QUESTION), has(_INFO)
+        offer_hits = len(token_set & {_stem(w) for w in _OFFER})
+        past, advice = has(_PAST), has(_ADVICE)
         ready = bool(token_set & {"جاهز", "جاهزه", "حل"})
-        intent = (want and (action or person or has_category)) or (person and action) or (question and (action or person or ready))
-        if info and not want:
+        intent = bool(
+            (want and (action or person or has_category))
+            or (person and action and has_category)
+            or (question and action and (person or has_category))
+            or (question and ready and has_category)
+        )
+        if info and not (want or person):
             intent = False
-        # A taught example generalises even for a new task type.
-        msg_stems = {_stem(t) for t in toks}
-        taught_sim = 0.0
-        for ex in self.user_examples:
-            ex_stems = {_stem(t) for t in _tokens(ex)}
-            if ex_stems:
-                taught_sim = max(taught_sim, len(msg_stems & ex_stems) / len(ex_stems))
-        if taught_sim >= 0.6 and intent:
-            conf = round(min(0.95, 0.65 + taught_sim * 0.3), 3)
-            label = CATEGORY_LABELS.get(category, category)
-            return AIResult(True, category, conf, f"ذكاء محلي: {label} · ثقة {round(conf*100)}%", "local")
-        if not has_category and not (want and action):
-            return AIResult(False, confidence=0.15)
+        if advice and not (person and action and has_category):
+            intent = False
+        if past and not want:
+            intent = False
+        if offer_hits >= 2 and not want:
+            intent = False
+
+        def best_sim(examples: list[str]) -> float:
+            best = 0.0
+            for ex in examples:
+                ex_stems = {_stem(t) for t in _tokens(ex)}
+                if ex_stems:
+                    best = max(best, len(stems & ex_stems) / len(ex_stems))
+            return best
+
+        taught_sim = best_sim(self.user_examples)
+        pos_sim = best_sim(self.positive_feedback)
+        neg_sim = best_sim(self.negative_feedback)
+        if neg_sim >= 0.75:
+            return AIResult(False, category, 0.05, "مشابه لمستبعد نهائيًا")
 
         feats = _features(text)
         total_docs = sum(self._docs.values()) or 1
@@ -450,34 +560,72 @@ class LocalAIClassifier:
             for feat in feats:
                 lp += math.log((counts.get(feat, 0) + 1) / denom)
             log_probs[cat] = lp
-        best_cat = max(log_probs, key=log_probs.get) if log_probs else category
-        # Softmax over categories for a calibrated-ish confidence.
         peak = max(log_probs.values()) if log_probs else 0.0
         weights = {c: math.exp(v - peak) for c, v in log_probs.items()}
-        nb_conf = weights.get(best_cat, 0.0) / (sum(weights.values()) or 1.0)
+        total_w = sum(weights.values()) or 1.0
+        request_prob = sum(
+            w for c, w in weights.items() if not c.startswith("neg_")
+        ) / total_w
+        pos_cats = {c: w for c, w in weights.items() if not c.startswith("neg_")}
+        best_cat = max(pos_cats, key=pos_cats.get) if pos_cats else category
         if has_category:
             best_cat = category
-            nb_conf = max(nb_conf, 0.55)
-        confidence = 0.35 + 0.65 * nb_conf
-        if want:
+
+        confidence = 0.15 + 0.7 * request_prob
+        if want and action and has_category:
+            confidence += 0.1
+        elif person and action and has_category:
             confidence += 0.08
-        if person and action:
-            confidence += 0.08
-        if question and action:
+        if question and action and has_category:
             confidence += 0.04
+        if has(_DEADLINE) and intent:
+            confidence += 0.03
+        if taught_sim >= 0.6 and intent:
+            confidence = max(confidence, 0.7 + 0.25 * taught_sim)
+        if pos_sim >= 0.6 and intent:
+            confidence = max(confidence, 0.72 + 0.25 * pos_sim)
+        if neg_sim >= 0.45:
+            confidence -= 0.35 * neg_sim
+        if past and not want:
+            confidence = min(confidence, 0.3)
+        if advice and not (person and action):
+            confidence = min(confidence, 0.35)
+        if offer_hits >= 2 and not want:
+            confidence = min(confidence, 0.25)
         if not intent:
             confidence = min(confidence, 0.45)
         confidence = max(0.0, min(0.98, confidence))
-        threshold = {"conservative": 0.78, "balanced": 0.62, "broad": 0.5}.get(sensitivity, 0.62)
-        matched = bool(intent and has_category and confidence >= threshold)
+        threshold = {"conservative": 0.8, "balanced": 0.68, "broad": 0.55}.get(sensitivity, 0.68)
+        matched = bool(intent and (has_category or taught_sim >= 0.6 or pos_sim >= 0.6)
+                       and confidence >= threshold)
         label = CATEGORY_LABELS.get(best_cat, best_cat)
         reason = f"ذكاء محلي: {label} · ثقة {round(confidence * 100)}%" if matched else ""
         return AIResult(matched, best_cat, round(confidence, 3), reason, "local")
 
 
+_CLASSIFIER_CACHE: dict[tuple, LocalAIClassifier] = {}
+
+
+def get_local_classifier(user_examples=None, positive_feedback=None,
+                         negative_feedback=None) -> LocalAIClassifier:
+    key = (tuple(user_examples or ()), tuple(positive_feedback or ()),
+           tuple(negative_feedback or ()))
+    clf = _CLASSIFIER_CACHE.get(key)
+    if clf is None:
+        if len(_CLASSIFIER_CACHE) > 32:
+            _CLASSIFIER_CACHE.clear()
+        clf = LocalAIClassifier(list(key[0]), list(key[1]), list(key[2]))
+        _CLASSIFIER_CACHE[key] = clf
+    return clf
+
+
 def classify_local(text: str, sensitivity: str = "balanced",
-                   user_examples: list[str] | None = None) -> AIResult:
-    return LocalAIClassifier(user_examples).classify(text, sensitivity)
+                   user_examples: list[str] | None = None,
+                   positive_feedback: list[str] | None = None,
+                   negative_feedback: list[str] | None = None) -> AIResult:
+    return get_local_classifier(
+        user_examples, positive_feedback, negative_feedback
+    ).classify(text, sensitivity)
 
 
 async def classify_external(

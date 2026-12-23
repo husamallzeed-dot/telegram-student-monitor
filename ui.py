@@ -22,7 +22,10 @@ def brand_header(subtitle: str = "") -> str:
 
 
 def brand_footer() -> str:
-    return ""
+    return (
+        "\nلقفل الشاشة: اجعل بطارية Termux وTermux:Boot «غير مقيدة»، "
+        "واسمح بالتشغيل في الخلفية، ولا تغلق Termux من التطبيقات الحديثة."
+    )
 
 # Calm OLED-friendly ANSI palette (disabled automatically when non-TTY or NO_COLOR is set)
 _USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")

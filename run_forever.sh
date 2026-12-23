@@ -5,9 +5,29 @@ APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$APP_DIR"
 mkdir -p "$APP_DIR/logs"
 
-if command -v termux-wake-lock >/dev/null 2>&1; then
-  termux-wake-lock || true
-fi
+WAKE_LOCK_FILE="$APP_DIR/logs/wake_lock.txt"
+WAKE_LOCK_INTERVAL="${WAKE_LOCK_INTERVAL:-60}"
+LAST_WAKE_LOCK_TS=0
+
+renew_wake_lock() {
+  local now_ts status
+  now_ts="$(date +%s)"
+  if command -v termux-wake-lock >/dev/null 2>&1; then
+    if termux-wake-lock >/dev/null 2>&1; then
+      status="active"
+    else
+      status="failed"
+    fi
+  else
+    status="unavailable"
+  fi
+  printf '%s %s\n' "$now_ts" "$status" > "$WAKE_LOCK_FILE" 2>/dev/null || true
+  LAST_WAKE_LOCK_TS="$now_ts"
+}
+
+# Android may drop the lock while the screen is off; renew it periodically
+# from the supervisor instead of trusting the one call made at startup.
+renew_wake_lock
 
 # --- Single-instance lock -------------------------------------------------
 LOCK_FILE="$APP_DIR/logs/run_forever.lock"
@@ -61,6 +81,7 @@ heartbeat_mtime() {
 }
 
 while true; do
+  renew_wake_lock
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting student monitor (version=$APP_VERSION)..."
   date '+%Y-%m-%d %H:%M:%S' > "$APP_DIR/logs/watchdog.txt"
   START_TS="$(date +%s)"
@@ -72,6 +93,9 @@ while true; do
   while kill -0 "$CHILD_PID" 2>/dev/null; do
     sleep "$CHECK_INTERVAL"
     NOW_TS="$(date +%s)"
+    if [[ $((NOW_TS - LAST_WAKE_LOCK_TS)) -ge "$WAKE_LOCK_INTERVAL" ]]; then
+      renew_wake_lock
+    fi
     RUNTIME=$((NOW_TS - START_TS))
     HB_TS="$(heartbeat_mtime)"
     HB_AGE=$((NOW_TS - HB_TS))

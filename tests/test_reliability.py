@@ -193,6 +193,9 @@ class TestWatchdogScripts(unittest.TestCase):
         self.assertIn("flock -n", text)
         self.assertIn("RESTART_DELAY", text)
         self.assertIn("termux-wake-lock", text)
+        self.assertIn("renew_wake_lock", text)
+        self.assertIn("WAKE_LOCK_INTERVAL", text)
+        self.assertIn("wake_lock.txt", text)
 
     def test_boot_scripts_do_not_kill_healthy_session(self) -> None:
         for name in ("setup_termux.sh", "update_termux.sh"):
@@ -205,6 +208,8 @@ class TestWatchdogScripts(unittest.TestCase):
         self.assertIn("heartbeat.json", text)
         self.assertIn("الحسابات النشطة", text)
         self.assertIn("نسخة الكود الشغالة", text)
+        self.assertIn("Wake Lock", text)
+        self.assertIn("غير مقيدة", text)
 
     def test_stale_heartbeat_restarts_stuck_child(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

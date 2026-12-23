@@ -48,6 +48,19 @@ if isinstance(pid, int):
         alive = False
 
 print(f"heartbeat: قبل {int(age)} ثانية · PID={pid} · العملية {'حية ✅' if alive else 'غير موجودة ⚠️'}")
+wake_path = path.with_name("wake_lock.txt")
+try:
+    wake_ts_text, wake_status = wake_path.read_text(encoding="utf-8").split(maxsplit=1)
+    wake_age = int(datetime.now(timezone.utc).timestamp() - int(wake_ts_text))
+    wake_label = {
+        "active": "مفعّل ✅",
+        "failed": "فشل تفعيله ⚠️",
+        "unavailable": "غير متاح في هذه البيئة ⚠️",
+    }.get(wake_status.strip(), wake_status.strip())
+    print(f"Wake Lock: {wake_label} · آخر تجديد قبل {wake_age} ثانية")
+except Exception:
+    print("Wake Lock: لا يوجد سجل تجديد بعد ⚠️")
+print("لقفل الشاشة: بطارية Termux وTermux:Boot «غير مقيدة»، ولا تغلق Termux من التطبيقات الحديثة.")
 print(f"نسخة الكود الشغالة: {data.get('version') or 'unknown'} · مالك البوت: {data.get('owner_chat_id') or 'غير معروف'}")
 print(f"الحالة: {'متوقف مؤقتًا ⏸' if data.get('paused') else 'يراقب 🟢'}")
 accounts = data.get("accounts") or []

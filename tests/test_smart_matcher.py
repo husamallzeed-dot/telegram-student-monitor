@@ -156,13 +156,12 @@ class TestLinkUnderstanding(SmartMatcherBase):
             self.kw_path,
             options=MatchOptions(whatsapp_links=True, telegram_invite_links=True),
         )
-        res = matcher.match("رابط قروب المادة chat. WhatsApp. com/AbCdEfGh1234")
+        # Links alone never alert; a clear service request must accompany them.
+        self.assertFalse(matcher.match("رابط قروب المادة chat. WhatsApp. com/AbCdEfGh1234").matched)
+        self.assertFalse(matcher.match("انضموا t.me/+AbCdEfGh1234").matched)
+        res = matcher.match("ابي احد يحل واجبات chat.whatsapp.com/AbCdEfGh1234")
         self.assertTrue(res.matched)
         self.assertIn("رابط واتساب", res.categories)
-        self.assertEqual(res.link_types, ["whatsapp"])
-        res = matcher.match("انضموا t.me/+AbCdEfGh1234")
-        self.assertTrue(res.matched)
-        self.assertIn("رابط دعوة تليجرام", res.categories)
 
     def test_link_toggles_off(self) -> None:
         matcher = StudentLeadMatcher(
@@ -176,9 +175,8 @@ class TestLinkUnderstanding(SmartMatcherBase):
         # Public telegram links match only via an explicit rule/toggle.
         self.assertFalse(self.matcher.match("https://t.me/somechannel").matched)
         self.assertTrue(self.matcher.add_keyword("روابط تليجرام", category="روابط"))
-        res = self.matcher.match("https://t.me/somechannel")
-        self.assertTrue(res.matched)
-        self.assertIn("رابط تليجرام", res.categories)
+        # Even an explicit link rule needs a request sentence.
+        self.assertFalse(self.matcher.match("https://t.me/somechannel").matched)
 
         kw2 = Path(self.tmpdir.name) / "kw2.json"
         write_seed_keywords(kw2)
@@ -187,7 +185,7 @@ class TestLinkUnderstanding(SmartMatcherBase):
             options=MatchOptions(whatsapp_links=False, telegram_invite_links=False),
         )
         self.assertTrue(matcher.add_keyword("روابط واتساب", category="روابط"))
-        self.assertTrue(matcher.match("wa.me/967700000000").matched)
+        self.assertFalse(matcher.match("wa.me/967700000000").matched)
         self.assertFalse(matcher.match("t.me/+AbCdEfGh1234").matched)
 
     def test_ad_with_link_still_excluded(self) -> None:

@@ -1355,8 +1355,9 @@ class AlertBotController:
             await self._clear_pending(remove_temp_session=True)
             self._pending = PendingFlow(step="test_msg")
             await self.send(
-                "<b>اختبار حساسية الالتقاط</b>\n\n"
-                "أرسل نص أي رسالة الآن وسأخبرك فوراً: هل سيُرسل تنبيه؟ ما درجة الثقة؟ ولماذا قُبلت أو استُبعدت!",
+                "<b>اختبار رسالة</b>\n\n"
+                "أرسل نص الرسالة هنا وسأقول لك: تُقبل أو تُرفض وليش.\n"
+                "ملاحظة: إذا كتبت في مجموعة من حسابك المربوط نفسه فلن يصلك تنبيه، لأن رسائلك أنت تُتجاهل. جرّب من حساب ثانٍ أو من هنا.",
                 reply_markup=cancel_markup(),
             )
         elif data == "set_tpl":
@@ -2244,53 +2245,42 @@ class AlertBotController:
             )
 
     async def _do_test_message(self, raw: str) -> None:
-        t0 = time.perf_counter()
         res = self.app.get_matcher(0).match(
             raw,
             min_length=self.app.get_min_message_length(),
             strictness=self.app.get_strictness(),
         )
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        strict_short = STRICTNESS_SHORT.get(res.strictness, res.strictness)
+        reasons = {
+            "narrative_past": "حكاية عن الماضي، مو طلب الآن",
+            "advertisement": "إعلان، مو طلب طالب",
+            "advice_question": "سؤال نصيحة/مواد، مو طلب خدمة",
+            "link_only": "رابط فقط بدون جملة طلب",
+            "not_clear_service_request": "مو طلب خدمة طلابية واضح",
+            "competitor_offer": "إعلان منافس يعرض خدمة",
+            "whatsapp_link": "رابط واتساب في إعلان",
+        }
+        warnings = []
+        if self.app.storage.is_paused():
+            warnings.append("المراقبة موقوفة مؤقتًا الآن")
+        if res.matched and self.app.storage.is_duplicate(raw, self.app.get_dedup_hours(), 0):
+            warnings.append("نفس الرسالة وصلت قبل، فيمنعها منع التكرار")
+        warn = ("\n⚠️ " + "، ".join(warnings)) if warnings else ""
         if res.matched:
-            kw_chips = " ".join(
-                f"<code>{html.escape(k)}</code>" for k in (res.strong_phrases + res.keywords)[:8]
-            )
-            await self.send(
-                f"✓ <b>مطابقة! سيتم إرسال تنبيه</b>\n"
-                f"{DIVIDER}\n"
-                f"• <b>التقييم:</b> <code>{html.escape(score_bar(res.score))}</code> ({html.escape(res.confidence)})\n"
-                f"• <b>التصنيف:</b> {html.escape(' · '.join(res.categories))}\n"
-                f"• <b>الكلمات:</b> {kw_chips or '—'}\n"
-                f"• <b>السبب:</b> {html.escape(res.reason or res.score_breakdown or '—')}\n"
-                f"• <b>الوضع:</b> {strict_short} · <b>السرعة:</b> {elapsed_ms:.2f}ms",
-                reply_markup={
-                    "inline_keyboard": [
-                        [
-                            {"text": "اختبار أخرى", "callback_data": "test_msg"},
-                            {"text": "حساسية الالتقاط", "callback_data": "strict_menu"},
-                        ],
-                        [{"text": "‹ الرئيسية", "callback_data": "menu"}],
-                    ]
-                },
+            text = (
+                "✓ <b>تُقبل: هذه طلب خدمة واضح</b>\n"
+                f"النوع: {html.escape(' · '.join(res.categories))}{warn}\n"
+                "إذا كتبتها من حسابك المربوط نفسه في مجموعة فلن يصلك تنبيه؛ جرّب من حساب ثانٍ."
             )
         else:
-            reason = html.escape(res.excluded_reason or "لا توجد كلمات طلب/خدمة مطابقة")
-            await self.send(
-                f"✕ <b>لن يتم إرسال تنبيه</b>\n"
-                f"{DIVIDER}\n"
-                f"• <b>السبب:</b> <code>{reason}</code>\n"
-                f"• <b>الوضع:</b> {strict_short} · <b>السرعة:</b> {elapsed_ms:.2f}ms",
-                reply_markup={
-                    "inline_keyboard": [
-                        [
-                            {"text": "اختبار أخرى", "callback_data": "test_msg"},
-                            {"text": "الكلمات", "callback_data": "kw_hub"},
-                        ],
-                        [{"text": "‹ الرئيسية", "callback_data": "menu"}],
-                    ]
-                },
-            )
+            reason = reasons.get(res.excluded_reason, "مو طلب خدمة طلابية واضح")
+            text = f"✕ <b>تُرفض</b>\nالسبب: {html.escape(reason)}{warn}"
+        await self.send(
+            text,
+            reply_markup={"inline_keyboard": [
+                [{"text": "اختبار أخرى", "callback_data": "test_msg"}],
+                [{"text": "‹ الرئيسية", "callback_data": "menu"}],
+            ]},
+        )
 
     async def _send_groups(self) -> None:
         lines = ["<b>المجموعات المراقبة في جميع حساباتك:</b>\n"]

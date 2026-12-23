@@ -28,6 +28,7 @@ from matcher import (
     MatchOptions,
     MatchResult,
     StudentLeadMatcher,
+    clear_service_request,
     detect_links,
 )
 from notifier import AlertNotifier, build_alert_markup, format_alert_html
@@ -458,7 +459,11 @@ class StudentMonitorApp:
 
                 text = (event.raw_text or "").strip()
                 min_len = self.get_min_message_length()
-                if not text or (len(text) < min_len and not detect_links(text)):
+                if not text or (
+                    len(text) < min_len
+                    and not detect_links(text)
+                    and not clear_service_request(text)[0]
+                ):
                     return
 
                 chat_id = event.chat_id

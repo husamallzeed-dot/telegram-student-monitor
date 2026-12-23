@@ -281,7 +281,7 @@ _CATEGORY_TERMS: dict[str, set[str]] = {
     "statistics": {"تحليل", "إحصائي", "spss"},
     "programming": {"برمجة", "كود", "موقع", "تطبيق"},
     "design": {"تصميم", "بوستر", "شعار", "انفوجرافيك"},
-    "cv": {"سيرة", "ذاتية", "cv"},
+    "cv": {"cv"},
 }
 _WANT = {"ابي", "ابغى", "ابغي", "ابغا", "اريد", "احتاج", "محتاج", "محتاجة", "ادور", "ابحث", "ودي", "طالب", "مطلوب", "ساعدوني", "ساعدني"}
 _PERSON = {"احد", "حد", "شخص", "واحد", "وحده", "مدرس", "مدرسة", "استاذ", "مهندس", "مبرمج", "كاتب", "باحث", "مكتب", "فريق"}
@@ -398,6 +398,16 @@ class LocalAIClassifier:
         return best
 
     def classify(self, text: str, sensitivity: str = "balanced") -> AIResult:
+        normalized = normalize_ai_text(text)
+        if re.search(
+            r"اذكر|كانو طالبين|كانوا طالبين|قالوا|سوينا|هجت معهم|iptv|"
+            r"اشتراك قنوات|قنوات رياضيه|تنصحوني|تنصحني|انزل المواد|مواد ذاتيه|"
+            r"المعدل مهم|اسئله الفاينل",
+            normalized,
+        ):
+            return AIResult(False, confidence=0.05, reason="ليس طلب خدمة")
+        if re.fullmatch(r"(?:https?://)?(?:t\.me|telegram\.me)/\S+|(?:https?://)?wa\.me/\S+", normalized):
+            return AIResult(False, confidence=0.05, reason="رابط فقط")
         toks = _tokens(text)
         stems = {_stem(t) for t in toks}
         token_set = set(toks) | stems

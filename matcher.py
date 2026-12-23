@@ -441,7 +441,7 @@ _SERVICE_CATEGORIES: dict[str, set[str]] = {
     "تحليل إحصائي": {"تحليل", "احصائي", "احصائيه", "spss", "استبيان", "نتائج"},
     "برمجة": {"برمجه", "كود", "موقع", "تطبيق", "قواعد", "بيانات", "شبكات"},
     "تصميم": {"تصميم", "بوستر", "شعار", "انفوجرافيك"},
-    "سيرة ذاتية": {"سيره", "سير", "ذاتيه", "ذاتي", "cv"},
+    "سيرة ذاتية": {"cv"},
 }
 _SERVICE_ACTIONS = {
     "يحل", "تحل", "حل", "يسوي", "تسوي", "يكتب", "تكتب", "يخلص", "تخلص",
@@ -455,7 +455,60 @@ _ADMIN_INFO = {
     "شعبه", "حذف", "اضافه", "انسحاب", "معدل", "مكافاه", "سكن", "مواصلات",
 }
 
+_NARRATIVE_RE = re.compile(
+    r"(?:اذكر|تتذكر|تتذكرون|ذكريات|كانو\s+طالبين|كانوا\s+طالبين|كان\s+طالب|"
+    r"قالو|قالوا|قالت|سوينا|عملنا|هجت\s+معهم|الشباب\s+هجت|اول\s+موضوع)"
+)
+_AD_RE = re.compile(
+    r"(?:iptv|اشتراك\s+قنوات|قنوات\s+رياضيه|بث\s+مباشر|مباريات|افلام|مسلسلات|"
+    r"(?<![a-z])bein(?![a-z])|(?<![\u0600-\u06FF])بي\s+ان(?![\u0600-\u06FF])|"
+    r"(?<![a-z])ssc(?![a-z])|اشترك\s+الان|للاشتراك|شاهد\s+الان)"
+)
+_ADVICE_RE = re.compile(
+    r"(?:تنصحوني|تنصحني|انصحوني|وش\s+رايكم|ايش\s+رايكم|رايكم|"
+    r"انزل\s+المواد|انزل\s+ماده|مواد\s+ذاتيه|المعدل\s+مهم|اسئله\s+الفاينل)"
+)
+_FIRST_PERSON_WANT = {"ابي", "ابغى", "ابغا", "ابغي", "احتاج", "محتاج", "محتاجه", "اريد", "ادور", "ابحث"}
+
+
+def irrelevant_reason(text: str) -> str:
+    """Hard-reject stories, ads, advice questions and bare links.
+
+    Only the sender asking *now* for a clear student service may alert.
+    """
+    normalized = normalize_text(text)
+    if not normalized:
+        return "empty"
+    tokens = set(normalized.split())
+    # Bare link / link with no request sentence.
+    links = detect_links(text)
+    if links:
+        rest = normalized
+        for hit in links:
+            rest = rest.replace(normalize_text(hit.url), " ")
+        rest_tokens = [t for t in core_tokens(rest) if "://" not in t and "." not in t]
+        if len(rest_tokens) < 3:
+            return "link_only"
+    if _AD_RE.search(normalized):
+        return "advertisement"
+    if _NARRATIVE_RE.search(normalized):
+        # A present first-person request in the same message still counts,
+        # unless it is explicitly about what others asked for in the past.
+        if re.search(r"كانو\s+طالبين|كانوا\s+طالبين", normalized):
+            return "narrative_past"
+        if not (tokens & _FIRST_PERSON_WANT):
+            return "narrative_past"
+    if _ADVICE_RE.search(normalized):
+        core = {"واجب", "واجبات", "مشروع", "مشاريع", "تكليف", "تكاليف", "عذر", "ماجستير", "دكتوراه"}
+        explicit = bool(tokens & {"احد", "شخص"}) and bool(tokens & _SERVICE_ACTIONS) and bool(tokens & core)
+        if not explicit:
+            return "advice_question"
+    return ""
+
+
 def clear_service_request(text: str) -> tuple[bool, str]:
+    if irrelevant_reason(text):
+        return False, ""
     normalized = " ".join(core_tokens(text))
     tokens = normalized.split()
     variants = set()
@@ -473,6 +526,8 @@ def clear_service_request(text: str) -> tuple[bool, str]:
         category = "عذر طبي"
     elif variants & {"دراسات", "دراس"} and variants & {"عليا", "علي"}:
         category = "دراسات عليا"
+    elif variants & {"سيره", "سير"} and variants & {"ذاتيه", "ذاتي"}:
+        category = "سيرة ذاتية"
     for label, words in _SERVICE_CATEGORIES.items():
         if category:
             break
@@ -685,11 +740,14 @@ class StudentLeadMatcher:
         if not text or not text.strip():
             return MatchResult(matched=False, strictness=mode)
         link_hits = detect_links(text)
-        if len(text.strip()) < min_length and not link_hits:
+        if len(text.strip()) < min_length and not clear_service_request(text)[0]:
             return MatchResult(matched=False, strictness=mode)
 
         normalized = normalize_text(text)
         digit_norm_text = normalize_digits(text)
+        hard_reject = irrelevant_reason(text)
+        if hard_reject:
+            return MatchResult(matched=False, excluded_reason=hard_reject, strictness=mode)
 
         # Link rules: a keyword like «روابط واتساب» matches every such link.
         all_terms = (
@@ -758,7 +816,7 @@ class StudentLeadMatcher:
         # Precise gate: only a clear wanted-service request, a very similar
         # taught example, or an explicitly enabled link type may alert.
         clear_ok, clear_category = clear_service_request(text)
-        if not clear_ok and not example_ok and not wanted_links:
+        if not clear_ok and not example_ok:
             return MatchResult(
                 matched=False,
                 excluded_reason="not_clear_service_request",

@@ -42,11 +42,28 @@ class TestPreciseGate(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertTrue(self.matcher.match(text).matched)
 
-    def test_link_only_when_explicitly_enabled(self) -> None:
+    def test_link_only_rejected_even_when_enabled(self) -> None:
         matcher = StudentLeadMatcher(
-            self.kw, options=MatchOptions(telegram_invite_links=True)
+            self.kw,
+            options=MatchOptions(telegram_invite_links=True, whatsapp_links=True),
         )
-        self.assertTrue(matcher.match("t.me/+AbCdEfGh1234").matched)
+        self.assertFalse(matcher.match("t.me/+AbCdEfGh1234").matched)
+        self.assertFalse(matcher.match("https://wa.me/966500000000").matched)
+
+    def test_user_reported_negatives_rejected(self) -> None:
+        for text in [
+            "و اذكر اول موضوع كانو طالبين تسوي بوستر بعد و نص الشباب هجت معهم",
+            "اشتراك IPTV قنوات رياضية wa.me/966500000000",
+            "تنصحوني انزل المواد الي تصير ذاتيه مثل الذكاء الاصطناعي و السيرة النبويه ولا لا لأني اول سنه و المعدل مهم بس مين يكتب اسئلة الفاينل",
+        ]:
+            with self.subTest(text=text):
+                self.assertFalse(self.matcher.match(text).matched)
+
+    def test_user_test_sentence_accepted(self) -> None:
+        self.assertTrue(self.matcher.match("احتاج احد يسوي مشاريع").matched)
+        self.assertTrue(
+            self.matcher.match("احد يسوي مشاريع", min_length=30).matched
+        )
 
 
 if __name__ == "__main__":

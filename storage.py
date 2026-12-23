@@ -182,6 +182,13 @@ class AlertStorage:
         ).fetchone()
         return row is not None
 
+    def has_alert_for_message(self, chat_id: int, message_id: int, owner_telegram_id: int = 0) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM alerts WHERE owner_telegram_id = ? AND chat_id = ? AND message_id = ? LIMIT 1",
+            (int(owner_telegram_id), int(chat_id), int(message_id)),
+        ).fetchone()
+        return row is not None
+
     def record_alert(
         self,
         *,

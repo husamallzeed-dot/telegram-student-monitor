@@ -305,7 +305,7 @@ _CONCEPTS: dict[str, set[str]] = {
         "assignment", "project", "report", "essay", "exam", "quiz", "task",
         "wajb", "wajbat",
     },
-    "question": {"مين", "منو", "من", "هل", "فيه", "في", "يوجد", "عندكم", "تعرفون", "يقدر"},
+    "question": {"مين", "منو", "من", "هل", "فيه", "في", "يوجد", "عندكم", "عنده", "عندها", "تعرفون", "يقدر"},
 }
 # Words that turn a message into a competitor *offer* rather than a request.
 _OFFER_WORDS = {
@@ -469,14 +469,15 @@ def semantic_request(normalized: str, sensitivity: str = "balanced") -> tuple[bo
         want_task = want and any(
             _token_variants(t) & strong_tasks for t in hits.get("task", [])
         )
+        tokens = set(normalized.split()) | {_stem_token(t) for t in normalized.split()}
         matched = bool(
             (want and (action or person))
             or want_task
             or (person and action)
             or (question and action)
+            or (question and task and bool(tokens & {"جاهز", "جاهزه", "حل"}))
         )
         # Info questions stay out: «احد يعرف متى تسليم الواجب؟»
-        tokens = set(normalized.split()) | {_stem_token(t) for t in normalized.split()}
         if tokens & _INFO_QUESTION_WORDS and not want:
             matched = False
         score = 8 if strong else 6

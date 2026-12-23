@@ -20,7 +20,14 @@ from telethon.tl.types import Channel, User
 
 from bot_control import AlertBotController, main_menu_markup
 from config import Settings, load_settings
-from matcher import STRICTNESS_LABELS, VALID_STRICTNESS, StudentLeadMatcher
+from matcher import (
+    STRICTNESS_LABELS,
+    VALID_SENSITIVITY,
+    VALID_STRICTNESS,
+    MatchOptions,
+    StudentLeadMatcher,
+    detect_links,
+)
 from notifier import AlertNotifier, build_alert_markup, format_alert_html
 from storage import AlertStorage
 from ui import (
@@ -212,12 +219,49 @@ class StudentMonitorApp:
         else:
             self.storage.set_bool_state(self._client_key(owner_telegram_id, "paused"), paused)
 
+    def get_smart_options(self, owner_telegram_id: int = 0) -> MatchOptions:
+        owner = int(owner_telegram_id)
+        sensitivity = self.storage.get_state(
+            self._client_key(owner, "smart_sensitivity"), "balanced"
+        ).strip().lower()
+        return MatchOptions(
+            smart_enabled=self.storage.get_bool_state(
+                self._client_key(owner, "smart_enabled"), True
+            ),
+            whatsapp_links=self.storage.get_bool_state(
+                self._client_key(owner, "whatsapp_links"), True
+            ),
+            telegram_invite_links=self.storage.get_bool_state(
+                self._client_key(owner, "telegram_invite_links"), True
+            ),
+            sensitivity=sensitivity if sensitivity in VALID_SENSITIVITY else "balanced",
+            show_reason=self.storage.get_bool_state(
+                self._client_key(owner, "show_match_reason"), True
+            ),
+        ).normalized()
+
+    def set_smart_option(self, owner_telegram_id: int, name: str, value: object) -> MatchOptions:
+        owner = int(owner_telegram_id)
+        if name == "smart_sensitivity":
+            if str(value) not in VALID_SENSITIVITY:
+                raise ValueError("حساسية غير صالحة")
+            self.storage.set_state(self._client_key(owner, name), str(value))
+        elif name in {"smart_enabled", "whatsapp_links", "telegram_invite_links", "show_match_reason"}:
+            self.storage.set_bool_state(self._client_key(owner, name), bool(value))
+        else:
+            raise ValueError("إعداد غير معروف")
+        opts = self.get_smart_options(owner)
+        self.get_matcher(owner).options = opts
+        return opts
+
     def get_matcher(self, owner_telegram_id: int = 0) -> StudentLeadMatcher:
         owner = int(owner_telegram_id)
         if owner == 0:
+            self.matcher.options = self.get_smart_options(0)
             return self.matcher
         cached = self._client_matchers.get(owner)
         if cached is not None:
+            cached.options = self.get_smart_options(owner)
             return cached
         accounts_dir = ROOT / "accounts"
         accounts_dir.mkdir(exist_ok=True)
@@ -247,6 +291,7 @@ class StudentMonitorApp:
                 self._client_key(owner, "ignore_competitor_ads"), True
             ),
             strictness=strict,
+            options=self.get_smart_options(owner),
         )
         self._client_matchers[owner] = matcher
         return matcher
@@ -377,7 +422,7 @@ class StudentMonitorApp:
 
                 text = (event.raw_text or "").strip()
                 min_len = self.get_min_message_length()
-                if not text or len(text) < min_len:
+                if not text or (len(text) < min_len and not detect_links(text)):
                     return
 
                 chat_id = event.chat_id
@@ -455,6 +500,7 @@ class StudentMonitorApp:
                     message_link=message_link,
                     result=result,
                     account_label=acc_label,
+                    show_reason=self.get_smart_options(acc.owner_telegram_id).show_reason,
                 )
                 markup = build_alert_markup(
                     alert_id=alert_id,

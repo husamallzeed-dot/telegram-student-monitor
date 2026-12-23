@@ -63,6 +63,33 @@ STRICTNESS_LABELS = {
     "broad": "شامل (أكثر التقاط)",
 }
 VALID_STRICTNESS = ("strict", "balanced", "broad")
+SENSITIVITY_LABELS = {
+    "conservative": "محافظة (أقل إزعاج)",
+    "balanced": "متوازنة (موصى بها)",
+    "broad": "واسعة (أكثر التقاط)",
+}
+VALID_SENSITIVITY = tuple(SENSITIVITY_LABELS)
+LINK_LABELS = {
+    "whatsapp": "رابط واتساب",
+    "telegram_invite": "رابط دعوة تليجرام",
+    "telegram": "رابط تليجرام",
+}
+# Keyword/rule aliases: adding one of these as a keyword matches every link
+# of that type, not only the literal phrase.
+LINK_RULE_ALIASES = {
+    "whatsapp": {
+        "روابط واتساب", "رابط واتساب", "روابط الواتساب", "واتساب",
+        "whatsapp links", "whatsapp link", "chat.whatsapp.com", "wa.me",
+    },
+    "telegram_invite": {
+        "روابط دعوه تليجرام", "رابط دعوه تليجرام", "دعوه تليجرام",
+        "روابط دعوه", "telegram invite", "telegram invite links", "t.me/+",
+    },
+    "telegram": {
+        "روابط تليجرام", "رابط تليجرام", "روابط التليجرام",
+        "telegram links", "telegram link", "t.me",
+    },
+}
 
 
 def normalize_digits(text: str) -> str:
@@ -81,6 +108,9 @@ def normalize_text(text: str) -> str:
     value = value.translate(_ARABIC_CHAR_MAP)
     value = value.translate(_DIGIT_MAP)
     value = _ELONGATED_CHAR_RE.sub(r"\1", value)
+    # Doubled long vowels are almost always emphasis: واجباات/ابيي -> واجبات/ابي
+    value = re.sub(r"([اوي])\1+", r"\1", value)
+    value = re.sub(r"[،؛؟!؛:«»\"'()\[\]{}<>|\\_~^=*]+", " ", value)
     value = _MULTISPACE_RE.sub(" ", value).strip()
     return value
 
@@ -89,6 +119,36 @@ def _contains_term(normalized_text: str, raw_term: str) -> bool:
     """Check if term exists with sensible Arabic prefix handling and Latin word boundaries."""
     ct = _compile_term(raw_term)
     return ct.matches(normalized_text) if ct is not None else False
+
+
+@dataclass(frozen=True)
+class MatchOptions:
+    """Per-owner/client feature switches, edited from the bot."""
+
+    smart_enabled: bool = True
+    whatsapp_links: bool = True
+    telegram_invite_links: bool = True
+    sensitivity: str = "balanced"  # conservative | balanced | broad
+    show_reason: bool = True
+
+    def normalized(self) -> "MatchOptions":
+        return MatchOptions(
+            smart_enabled=bool(self.smart_enabled),
+            whatsapp_links=bool(self.whatsapp_links),
+            telegram_invite_links=bool(self.telegram_invite_links),
+            sensitivity=self.sensitivity if self.sensitivity in VALID_SENSITIVITY else "balanced",
+            show_reason=bool(self.show_reason),
+        )
+
+
+@dataclass(frozen=True)
+class LinkHit:
+    kind: str  # whatsapp | telegram_invite | telegram
+    url: str
+
+    @property
+    def label(self) -> str:
+        return LINK_LABELS.get(self.kind, self.kind)
 
 
 @dataclass
@@ -104,6 +164,9 @@ class MatchResult:
     excluded_reason: str = ""
     score_breakdown: str = ""
     strictness: str = "balanced"
+    link_types: list[str] = field(default_factory=list)
+    links: list[str] = field(default_factory=list)
+    reason: str = ""
 
 
 class _CompiledTerm:
@@ -146,6 +209,192 @@ def _compile_list(terms: list[str]) -> list[_CompiledTerm]:
     return compiled
 
 
+# --- Link understanding -------------------------------------------------
+# People paste links broken up to dodge filters: "chat. WhatsApp. com/AbC",
+# "t . me / +AbC", "chat[dot]whatsapp[dot]com", "hxxps://wa . me/967...".
+def _squash_link_text(text: str) -> str:
+    value = normalize_digits(text or "").lower()
+    value = _INVISIBLE_CHARS_RE.sub("", value)
+    value = value.replace("hxxps", "https").replace("hxxp", "http")
+    value = re.sub(r"[\[\(\{]\s*(?:dot|نقطه|نقطة)\s*[\]\)\}]", ".", value)
+    value = re.sub(r"\s+(?:dot|نقطه|نقطة)\s+", ".", value)
+    # Remove spaces around URL punctuation so broken links rejoin.
+    value = re.sub(r"\s*([./?=&+#])\s*", r"\1", value)
+    value = re.sub(r"(https?):/+", r"\1://", value)
+    return value
+
+
+_LINK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("whatsapp", re.compile(r"(?:https?://)?chat\.whatsapp\.com/[a-z0-9_-]{6,}", re.I)),
+    ("whatsapp", re.compile(r"(?:https?://)?wa\.me/(?:\+?\d{7,15}|qr/[a-z0-9_-]+|message/[a-z0-9_-]+)", re.I)),
+    ("whatsapp", re.compile(r"(?:https?://)?api\.whatsapp\.com/send(?:\?[^\s]*)?", re.I)),
+    ("whatsapp", re.compile(r"(?:https?://)?(?:www\.)?whatsapp\.com/send(?:\?[^\s]*)?", re.I)),
+    ("whatsapp", re.compile(r"whatsapp://(?:send|chat)(?:\?[^\s]*)?", re.I)),
+    ("telegram_invite", re.compile(r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/\+[a-z0-9_-]{5,}", re.I)),
+    ("telegram_invite", re.compile(r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/joinchat/[a-z0-9_-]{5,}", re.I)),
+    ("telegram_invite", re.compile(r"tg://join\?invite=[a-z0-9_-]{5,}", re.I)),
+    ("telegram", re.compile(r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(?!\+|joinchat/)[a-z][a-z0-9_]{3,31}(?:/\d+)?", re.I)),
+    ("telegram", re.compile(r"tg://resolve\?domain=[a-z][a-z0-9_]{3,31}", re.I)),
+]
+
+
+def detect_links(text: str) -> list[LinkHit]:
+    """Classify WhatsApp / Telegram-invite / Telegram links, even broken up."""
+    if not text:
+        return []
+    squashed = _squash_link_text(text)
+    hits: list[LinkHit] = []
+    seen: set[tuple[str, str]] = set()
+    for kind, pattern in _LINK_PATTERNS:
+        for m in pattern.finditer(squashed):
+            url = m.group(0).rstrip(".,،؛)")
+            key = (kind, url.lower())
+            if key in seen:
+                continue
+            # A public t.me/<name> inside an invite URL is the same link.
+            if kind == "telegram" and any(url.lower() in h.url.lower() for h in hits):
+                continue
+            seen.add(key)
+            hits.append(LinkHit(kind=kind, url=url))
+    return hits
+
+
+# --- Semantic (meaning-based) student-request understanding --------------
+# Local, free, no external API: concept groups + Arabic morphology-lite.
+# A request is understood from its parts (want / person / action / task),
+# so «ابي احد يحل واجبات» and its many paraphrases all match.
+_CONCEPTS: dict[str, set[str]] = {
+    "want": {
+        "ابي", "ابغى", "ابغا", "ابغي", "بدي", "اريد", "عايز", "عاوز", "احتاج",
+        "محتاج", "محتاجه", "نحتاج", "يبغى", "يبغي", "يبي", "طالب", "مطلوب",
+        "ابحث", "ادور", "دوروا", "ساعدوني", "ساعدني", "مساعده", "help",
+        "need", "want", "looking", "abi", "abgha", "ahtaj", "mhtaj",
+    },
+    "person": {
+        "احد", "حد", "شخص", "واحد", "وحده", "مدرس", "مدرسه", "استاذ", "استاذه",
+        "معلم", "معلمه", "مهندس", "مهندسه", "مبرمج", "مصمم", "مصممه", "كاتب",
+        "باحث", "مترجم", "دكتور", "خبير", "مختص", "طالب", "طالبه", "شاب",
+        "بنت", "ولد", "فريق", "مكتب", "someone", "somebody", "tutor",
+        "teacher", "a7d", "wa7d",
+    },
+    "action": {
+        "يحل", "تحل", "حل", "يحللي", "يسوي", "تسوي", "يسويلي", "يعمل", "تعمل",
+        "يكتب", "تكتب", "يشرح", "تشرح", "يصمم", "تصمم", "يترجم", "تترجم",
+        "يبرمج", "ينفذ", "ينجز", "يجهز", "يعد", "يحضر", "يلخص", "يراجع",
+        "يدرس", "يذاكر", "يخلص", "تخلص", "ينهي", "يكمل", "يضبط", "يساعد", "يساعدني", "يشتغل", "يقدر", "تقدر",
+        "يعرف", "تعرف", "solve", "do", "write", "explain", "make", "finish",
+        "y7l", "yswi",
+    },
+    "task": {
+        "واجب", "واجبات", "تكليف", "تكاليف", "اسايمنت", "هومورك", "بحث",
+        "بحوث", "مشروع", "مشاريع", "تقرير", "تقارير", "عرض", "بوربوينت",
+        "برزنتيشن", "اختبار", "اختبارات", "امتحان", "كويز", "شيت", "لاب",
+        "برمجه", "كود", "موقع", "تطبيق", "تصميم", "بوستر", "ترجمه", "تلخيص",
+        "ملخص", "مقال", "ماده", "مواد", "سيره", "ذاتيه", "تحليل", "احصائي", "homework",
+        "assignment", "project", "report", "essay", "exam", "quiz", "task",
+        "wajb", "wajbat",
+    },
+    "question": {"مين", "من", "هل", "فيه", "في", "يوجد", "عندكم", "تعرفون", "يقدر"},
+}
+# Words that turn a message into a competitor *offer* rather than a request.
+_OFFER_WORDS = {
+    "نقدم", "نعمل", "نوفر", "متوفر", "متاح", "خدمات", "خدماتنا", "اسعار",
+    "سعر", "خصم", "عروض", "باقات", "ضمان", "للتواصل", "تواصلوا", "راسلنا",
+    "احجز", "الحجز", "للطلب", "اطلب", "فوري", "جاهز", "جاهزه", "مختصون",
+    "متخصصون", "دكاتره", "مهندسين", "خبره", "جوده", "دقه", "فل", "مارك",
+}
+_INFO_QUESTION_WORDS = {"متى", "وين", "اين", "كم", "كيف", "ليش", "لماذا"}
+
+
+def _stem_token(token: str) -> str:
+    t = token.strip(".,،؛:!?؟()[]{}\"'«»")
+    # Attached conjunction/preposition/definite article.
+    for prefix in ("وال", "بال", "فال", "كال", "لل", "ال", "و", "ف", "ب", "ل", "ك"):
+        if t.startswith(prefix) and len(t) - len(prefix) >= 3:
+            t = t[len(prefix):]
+            break
+    # Attached pronouns / plural endings (يحللي، واجباتي، يسوون).
+    for suffix in ("لي", "ني", "نا", "ها", "هم", "كم", "كن", "ون", "ين", "ات", "ه", "ي"):
+        if t.endswith(suffix) and len(t) - len(suffix) >= 3:
+            t = t[: -len(suffix)]
+            break
+    return t
+
+
+def _concept_hits(normalized: str) -> dict[str, list[str]]:
+    tokens = [t for t in re.split(r"\s+", normalized) if t]
+    stems = [_stem_token(t) for t in tokens]
+    hits: dict[str, list[str]] = {}
+    for concept, words in _CONCEPTS.items():
+        found: list[str] = []
+        for raw, stem in zip(tokens, stems):
+            if raw in words or stem in words or _stem_token(raw) in words:
+                if raw not in found:
+                    found.append(raw)
+        if found:
+            hits[concept] = found
+    return hits
+
+
+def _is_offer(normalized: str) -> bool:
+    tokens = {_stem_token(t) for t in normalized.split()}
+    offer_hits = tokens & _OFFER_WORDS
+    # «متوفر/نقدم + للتواصل/أسعار» style ads; a lone word is not enough.
+    return len(offer_hits) >= 2 or bool(
+        offer_hits & {"نقدم", "نوفر", "خدماتنا", "للتواصل", "احجز"}
+    )
+
+
+def semantic_request(normalized: str, sensitivity: str = "balanced") -> tuple[bool, str, int]:
+    """Return (matched, human reason, score) for a paraphrased request."""
+    hits = _concept_hits(normalized)
+    want = bool(hits.get("want"))
+    person = bool(hits.get("person"))
+    action = bool(hits.get("action"))
+    task = bool(hits.get("task"))
+    question = bool(hits.get("question"))
+    if not task:
+        return False, "", 0
+    # Weak/ambiguous tasks with a weak verb are usually info questions:
+    # «احد يعرف موقع الجامعة؟» is not a service request.
+    weak_tasks = {"موقع", "تطبيق", "ملخص", "اختبار", "كويز", "امتحان"}
+    weak_actions = {"يعرف", "تعرف", "يقدر", "تقدر"}
+    if (
+        all(_stem_token(t) in weak_tasks for t in hits.get("task", []))
+        and hits.get("action")
+        and all(_stem_token(a) in weak_actions for a in hits["action"])
+        and not want
+    ):
+        return False, "", 0
+    parts = []
+    labels = {"want": "طلب", "person": "شخص", "action": "فعل", "task": "مهمة", "question": "سؤال"}
+    for key in ("want", "person", "action", "task", "question"):
+        if hits.get(key):
+            parts.append(f"{labels[key]} «{hits[key][0]}»")
+    reason = "فهم ذكي: " + " + ".join(parts)
+    strong = (want or question) and action and (person or want)
+    if sensitivity == "conservative":
+        matched = bool(action and task and (want or person) and (want or question or person))
+        matched = matched and (want or (person and question))
+        score = 8 if matched else 0
+    elif sensitivity == "broad":
+        matched = bool(task and (want or person or action or question))
+        # Pure info questions («متى الاختبار؟») stay out even when broad.
+        tokens = {_stem_token(t) for t in normalized.split()}
+        if tokens & _INFO_QUESTION_WORDS and not (want or person or action):
+            matched = False
+        score = 7 if strong else 5
+    else:  # balanced
+        matched = bool(
+            (want and action)
+            or (person and action)
+            or (want and person)
+            or (question and action)
+        )
+        score = 8 if strong else 6
+    return matched, (reason if matched else ""), (score if matched else 0)
+
+
 def _detect_competitor_listing(raw_text: str, normalized: str) -> bool:
     """Detect structured multi-service promotional ads from competitors."""
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
@@ -167,9 +416,11 @@ class StudentLeadMatcher:
         keywords_file: Path,
         ignore_competitor_ads: bool = True,
         strictness: str | None = None,
+        options: MatchOptions | None = None,
     ) -> None:
         self.keywords_file = Path(keywords_file)
         self.ignore_competitor_ads = ignore_competitor_ads
+        self.options = (options or MatchOptions()).normalized()
         self.require_intent: bool = True
         self.strictness: str = "balanced"
         self.strong_intent_words: list[str] = []
@@ -249,16 +500,51 @@ class StudentLeadMatcher:
         text: str,
         min_length: int = 10,
         strictness: str | None = None,
+        options: MatchOptions | None = None,
     ) -> MatchResult:
         mode = strictness if strictness in VALID_STRICTNESS else self.strictness
-        if not text or len(text.strip()) < min_length:
+        opts = (options or self.options).normalized()
+        if not text or not text.strip():
+            return MatchResult(matched=False, strictness=mode)
+        link_hits = detect_links(text)
+        if len(text.strip()) < min_length and not link_hits:
             return MatchResult(matched=False, strictness=mode)
 
         normalized = normalize_text(text)
         digit_norm_text = normalize_digits(text)
 
+        # Link rules: a keyword like «روابط واتساب» matches every such link.
+        all_terms = (
+            [w for words in self.categories.values() for w in words]
+            + self.strong_phrases + self.strong_intent_words + self.intent_words
+        )
+        term_norms = {normalize_text(t) for t in all_terms}
+        rule_kinds = {
+            kind for kind, aliases in LINK_RULE_ALIASES.items()
+            if term_norms & {normalize_text(a) for a in aliases}
+        }
+
+        def _link_wanted(hit: LinkHit) -> bool:
+            if hit.kind == "whatsapp":
+                return opts.whatsapp_links or "whatsapp" in rule_kinds
+            if hit.kind == "telegram_invite":
+                return opts.telegram_invite_links or bool(
+                    rule_kinds & {"telegram_invite", "telegram"}
+                )
+            return "telegram" in rule_kinds
+
+        wanted_links = [h for h in link_hits if _link_wanted(h)]
+        semantic_ok, semantic_reason, semantic_score = (
+            semantic_request(normalized, opts.sensitivity)
+            if opts.smart_enabled else (False, "", 0)
+        )
+
         # 1. Exclude competitor ads first
         for ex in self._c_exclude:
+            # Legacy link fragments in exclude_words must not veto an
+            # explicitly wanted link type (ads are still caught below).
+            if wanted_links and ex.norm in {"wa.me/", "api.whatsapp.com", "t.me/+"}:
+                continue
             if ex.matches(normalized):
                 return MatchResult(
                     matched=False,
@@ -267,12 +553,14 @@ class StudentLeadMatcher:
                 )
 
         if self.ignore_competitor_ads:
-            if _WHATSAPP_RE.search(digit_norm_text):
+            if _is_offer(normalized):
+                return MatchResult(matched=False, excluded_reason="competitor_offer", strictness=mode)
+            if _WHATSAPP_RE.search(digit_norm_text) and not wanted_links:
                 return MatchResult(matched=False, excluded_reason="whatsapp_link", strictness=mode)
             if _PROMO_HANDLE_RE.search(normalized):
                 return MatchResult(matched=False, excluded_reason="competitor_handle", strictness=mode)
             # Phone number inside an ad-like message (supports Arabic-Indic digits too)
-            if _PHONE_RE.search(digit_norm_text) and (
+            if not wanted_links and _PHONE_RE.search(digit_norm_text) and (
                 "للتواصل" in normalized
                 or "خاص" in normalized
                 or "واتس" in normalized
@@ -292,7 +580,7 @@ class StudentLeadMatcher:
         has_paid_cue = _PAID_CUE_RE.search(normalized) is not None
 
         # 4. Reject obvious non-lead student chatter (dates, grades, links, free summaries)
-        if not matched_strong and not has_paid_cue:
+        if not matched_strong and not has_paid_cue and not semantic_ok and not wanted_links:
             for ns in self._c_noise:
                 if ns.matches(normalized):
                     return MatchResult(
@@ -302,7 +590,10 @@ class StudentLeadMatcher:
                     )
 
         # Fast short-circuit before scanning all categories
-        if self.require_intent and not matched_strong and not matched_strong_intent and not matched_intent:
+        if (
+            self.require_intent and not matched_strong and not matched_strong_intent
+            and not matched_intent and not semantic_ok and not wanted_links
+        ):
             return MatchResult(matched=False, strictness=mode)
 
         # 5. Match categories & service keywords
@@ -318,12 +609,20 @@ class StudentLeadMatcher:
                         matched_keywords.append(h.raw)
                         matched_keyword_norms.append(h.norm)
 
+        for hit in wanted_links:
+            if hit.label not in matched_categories:
+                matched_categories.append(hit.label)
+            if hit.label not in matched_keywords:
+                matched_keywords.append(hit.label)
+        if semantic_ok and not matched_categories:
+            matched_categories.append("طلب مفهوم ذكيًا")
+
         # Decide if this message has enough signal
-        if not matched_strong and not matched_keywords:
+        if not matched_strong and not matched_keywords and not semantic_ok and not wanted_links:
             return MatchResult(matched=False, strictness=mode)
 
         # Track whether all matched keywords are ambiguous chatter words (e.g. "اختبار", "تخرج", "موقع")
-        only_ambiguous = bool(matched_keyword_norms) and all(
+        only_ambiguous = not semantic_ok and not wanted_links and bool(matched_keyword_norms) and all(
             norm in self._ambiguous_norms for norm in matched_keyword_norms
         )
 
@@ -335,13 +634,15 @@ class StudentLeadMatcher:
             + unique_cats * 2
             + len(matched_keywords)
             + len(matched_intent)
+            + semantic_score
+            + (6 if wanted_links else 0)
         )
         if only_ambiguous and not matched_strong and not matched_strong_intent and not has_paid_cue:
             raw_score = max(1, raw_score - 3)
 
         # Enforce strictness mode gates to kill false positives
         if mode == "strict":
-            if not matched_strong and not matched_strong_intent and not has_paid_cue:
+            if not matched_strong and not matched_strong_intent and not has_paid_cue and not semantic_ok and not wanted_links:
                 return MatchResult(
                     matched=False,
                     score=raw_score,
@@ -356,7 +657,7 @@ class StudentLeadMatcher:
                     excluded_reason=f"ambiguous_keyword:{matched_keywords[0]}",
                     strictness=mode,
                 )
-            if not matched_strong and not matched_strong_intent and raw_score < 4:
+            if not matched_strong and not matched_strong_intent and not semantic_ok and not wanted_links and raw_score < 4:
                 return MatchResult(
                     matched=False,
                     score=raw_score,
@@ -372,6 +673,10 @@ class StudentLeadMatcher:
             confidence = "محتملة 🔎"
 
         parts: list[str] = []
+        if semantic_ok:
+            parts.append("فهم ذكي")
+        if wanted_links:
+            parts.append("رابط ×" + str(len(wanted_links)))
         if matched_strong:
             parts.append(f"عبارة قوية ×{len(matched_strong)}")
         if matched_strong_intent:
@@ -399,6 +704,14 @@ class StudentLeadMatcher:
             strong_intent_words=matched_strong_intent[:4],
             score_breakdown=" • ".join(parts),
             strictness=mode,
+            link_types=[h.kind for h in link_hits],
+            links=[h.url for h in link_hits],
+            reason="؛ ".join(
+                x for x in (
+                    semantic_reason,
+                    "، ".join(dict.fromkeys(h.label for h in link_hits)),
+                ) if x
+            ),
         )
 
     # --- Persistence helpers ---

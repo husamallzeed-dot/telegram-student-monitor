@@ -20,7 +20,7 @@ fi
 echo "==> 2/5 تثبيت مكتبات بايثون..."
 "$PYTHON_BIN" -m pip install --no-cache-dir -r "$APP_DIR/requirements.txt"
 
-chmod +x "$APP_DIR/run_forever.sh" "$APP_DIR/setup_termux.sh" "$APP_DIR/check_status.sh" 2>/dev/null || true
+chmod +x "$APP_DIR"/*.sh 2>/dev/null || true
 
 echo "==> 3/5 تجهيز ملف الإعدادات (.env)..."
 if [[ ! -f "$APP_DIR/.env" ]]; then
@@ -35,11 +35,11 @@ if [[ ! -f "$APP_DIR/.env" ]]; then
   IN_CHAT_ID="${IN_CHAT_ID//[[:space:]]/}"
 
   if [[ ! "$IN_API_ID" =~ ^[0-9]+$ ]]; then
-    echo "❌ API_ID يجب أن يحتوي على أرقام فقط. أعد تشغيل ./setup_termux.sh"
+    echo "❌ API_ID يجب أن يحتوي على أرقام فقط. أعد تشغيل bash ./setup_termux.sh"
     exit 1
   fi
   if [[ -z "$IN_API_HASH" ]]; then
-    echo "❌ API_HASH لا يمكن أن يكون فارغًا. أعد تشغيل ./setup_termux.sh"
+    echo "❌ API_HASH لا يمكن أن يكون فارغًا. أعد تشغيل bash ./setup_termux.sh"
     exit 1
   fi
 
@@ -75,7 +75,7 @@ if [[ ! -f "$APP_DIR/student_monitor.session" ]]; then
 fi
 
 if [[ ! -f "$APP_DIR/student_monitor.session" ]]; then
-  echo "⚠️ لم يتم العثور على ملف الجلسة. شغّل ($PYTHON_BIN main.py) لتسجيل الدخول ثم أعد تشغيل ./setup_termux.sh"
+  echo "⚠️ لم يتم العثور على ملف الجلسة. شغّل ($PYTHON_BIN main.py) لتسجيل الدخول ثم أعد تشغيل bash ./setup_termux.sh"
   exit 1
 fi
 chmod 600 "$APP_DIR/student_monitor.session"
@@ -111,6 +111,6 @@ echo "🎉 تم تشغيل البوت الآن في الخلفية طوال ال
 echo "• لمشاهدة السجل المباشر:   tmux attach -t monitor"
 echo "• للخروج بدون إيقافه:     Ctrl+B ثم حرف D"
 echo "• لإيقافه يدويًا:         tmux kill-session -t monitor"
-echo "• لفحص النبض والحسابات:  ./check_status.sh"
+echo "• لفحص النبض والحسابات:  bash ./check_status.sh"
 echo "• (مهم) افتح Termux:Boot مرة واحدة، وثبّته من نفس مصدر Termux (F-Droid أو GitHub)."
 echo "• (مهم) عطّل توفير البطارية لتطبيقي Termux وTermux:Boot من إعدادات الأندرويد ليبقى يعمل دائمًا."

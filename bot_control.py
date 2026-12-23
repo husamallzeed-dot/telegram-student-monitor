@@ -22,7 +22,7 @@ from telethon.errors import (
     SessionPasswordNeededError,
 )
 
-from matcher import STRICTNESS_LABELS, VALID_STRICTNESS
+from matcher import SENSITIVITY_LABELS, STRICTNESS_LABELS, VALID_STRICTNESS
 from notifier import DIVIDER, build_alert_markup
 from ui import format_yemen_time, progress_bar, score_bar
 
@@ -689,12 +689,54 @@ class AlertBotController:
                     {"text": f"🔇 المكتومة ({muted_cnt})", "callback_data": "muted_list"},
                 ],
                 [
+                    {"text": "🧠 الفهم الذكي والروابط", "callback_data": "smart"},
+                ],
+                [
                     {"text": "🔔 تنبيه تجريبي", "callback_data": "test_alert"},
                     {"text": "🔙 الرئيسية", "callback_data": "menu"},
                 ],
             ]
         }
         return text, markup
+
+    def _build_smart_view(self, owner_id: int = 0) -> tuple[str, dict[str, Any]]:
+        opts = self.app.get_smart_options(owner_id)
+        client = int(owner_id) != 0
+        pre = "c_" if client else ""
+        back = "c_menu" if client else "settings"
+        sens_label = SENSITIVITY_LABELS.get(opts.sensitivity, opts.sensitivity)
+        text = (
+            "🧠 <b>الفهم الذكي والروابط</b>\n"
+            f"{DIVIDER}\n"
+            "يفهم صياغات مثل «ابي احد يحل واجبات» وبدائلها، وروابط واتساب ودعوات تليجرام حتى لو مكسّرة بمسافات.\n\n"
+            f"• <b>الفهم الذكي:</b> {'✅ مفعّل' if opts.smart_enabled else '❌ معطّل'}\n"
+            f"• <b>روابط واتساب:</b> {'✅' if opts.whatsapp_links else '❌'}\n"
+            f"• <b>روابط دعوة تليجرام:</b> {'✅' if opts.telegram_invite_links else '❌'}\n"
+            f"• <b>الحساسية:</b> {html.escape(sens_label)}\n"
+            f"• <b>سبب الالتقاط في التنبيه:</b> {'✅ يظهر' if opts.show_reason else '❌ مخفي'}\n"
+            f"{DIVIDER}\n"
+            "إعداداتك هنا تخص حساباتك فقط."
+        )
+        def tog(label: str, on: bool, name: str) -> dict[str, str]:
+            return {"text": f"{label}: {'✅' if on else '❌'}",
+                    "callback_data": f"{pre}tog_{name}"}
+        rows = [
+            [tog("🧠 الفهم الذكي", opts.smart_enabled, "smart")],
+            [tog("روابط واتساب", opts.whatsapp_links, "wa"),
+             tog("دعوة تليجرام", opts.telegram_invite_links, "tg")],
+            [tog("سبب الالتقاط", opts.show_reason, "reason")],
+            [
+                {"text": ("✅ " if opts.sensitivity == "conservative" else "") + "محافظة",
+                 "callback_data": f"{pre}set_sens:conservative"},
+                {"text": ("✅ " if opts.sensitivity == "balanced" else "") + "متوازنة",
+                 "callback_data": f"{pre}set_sens:balanced"},
+                {"text": ("✅ " if opts.sensitivity == "broad" else "") + "واسعة",
+                 "callback_data": f"{pre}set_sens:broad"},
+            ],
+            [{"text": "🧪 اختبار رسالة", "callback_data": "c_test" if client else "test_msg"},
+             {"text": "🔙 رجوع", "callback_data": back}],
+        ]
+        return text, {"inline_keyboard": rows}
 
     def _build_accounts_view(self) -> tuple[str, dict[str, Any]]:
         lines = [
@@ -796,6 +838,7 @@ class AlertBotController:
              {"text": "📱 حساباتي", "callback_data": "c_accounts"}],
             [{"text": "🔑 كلماتي", "callback_data": "c_kw"},
              {"text": "🧪 اختبار رسالة", "callback_data": "c_test"}],
+            [{"text": "🧠 الفهم الذكي والروابط", "callback_data": "c_smart"}],
             [{"text": "▶️ استئناف" if paused else "⏸ إيقاف مؤقت",
               "callback_data": "c_resume" if paused else "c_pause"},
              {"text": "🔄 حالتي", "callback_data": "c_menu"}],
@@ -1244,6 +1287,26 @@ class AlertBotController:
             await self.answer_cb(cb_id)
             text, markup = self._build_settings_markup()
             await self._nav(msg_id, text, markup)
+        elif data == "smart":
+            await self.answer_cb(cb_id)
+            text, markup = self._build_smart_view(0)
+            await self._nav(msg_id, text, markup)
+        elif data in {"tog_smart", "tog_wa", "tog_tg", "tog_reason"} or data.startswith("set_sens:"):
+            opts = self.app.get_smart_options(0)
+            mapping = {
+                "tog_smart": ("smart_enabled", not opts.smart_enabled),
+                "tog_wa": ("whatsapp_links", not opts.whatsapp_links),
+                "tog_tg": ("telegram_invite_links", not opts.telegram_invite_links),
+                "tog_reason": ("show_match_reason", not opts.show_reason),
+            }
+            if data.startswith("set_sens:"):
+                self.app.set_smart_option(0, "smart_sensitivity", data.split(":", 1)[1])
+            else:
+                name, value = mapping[data]
+                self.app.set_smart_option(0, name, value)
+            await self.answer_cb(cb_id, "تم الحفظ ✅")
+            text, markup = self._build_smart_view(0)
+            await self._nav(msg_id, text, markup)
         elif data == "tog_comp":
             new_val = not self.app.matcher.ignore_competitor_ads
             self.app.matcher.ignore_competitor_ads = new_val
@@ -1598,6 +1661,26 @@ class AlertBotController:
                     await self.app.reconnect_all_accounts()
             text, markup = self._build_client_accounts(client_id)
             await self._nav(msg_id, text, markup, chat_id=chat)
+        elif data == "c_smart":
+            await self.answer_cb(cb_id)
+            text, markup = self._build_smart_view(client_id)
+            await self._nav(msg_id, text, markup, chat_id=chat)
+        elif data in {"c_tog_smart", "c_tog_wa", "c_tog_tg", "c_tog_reason"} or data.startswith("c_set_sens:"):
+            opts = self.app.get_smart_options(client_id)
+            mapping = {
+                "c_tog_smart": ("smart_enabled", not opts.smart_enabled),
+                "c_tog_wa": ("whatsapp_links", not opts.whatsapp_links),
+                "c_tog_tg": ("telegram_invite_links", not opts.telegram_invite_links),
+                "c_tog_reason": ("show_match_reason", not opts.show_reason),
+            }
+            if data.startswith("c_set_sens:"):
+                self.app.set_smart_option(client_id, "smart_sensitivity", data.split(":", 1)[1])
+            else:
+                name, value = mapping[data]
+                self.app.set_smart_option(client_id, name, value)
+            await self.answer_cb(cb_id, "تم الحفظ عندك ✅")
+            text, markup = self._build_smart_view(client_id)
+            await self._nav(msg_id, text, markup, chat_id=chat)
         elif data == "c_pause":
             self.app.set_paused_for(client_id, True)
             await self.answer_cb(cb_id, "تم الإيقاف عندك ⏸")
@@ -1889,6 +1972,7 @@ class AlertBotController:
                                     strictness=self.app.get_strictness_for(client_id))
                 msg = (
                     f"✅ <b>مطابقة</b> ({res.score}/10) — {html.escape(' · '.join(res.categories))}"
+                    + (f"\n🧠 {html.escape(res.reason)}" if res.reason else "")
                     if res.matched else
                     f"❌ <b>لن يصلك تنبيه</b> — {html.escape(res.excluded_reason or 'لا مطابقة')}"
                 )
@@ -1950,7 +2034,7 @@ class AlertBotController:
 
     async def _do_test_message(self, raw: str) -> None:
         t0 = time.perf_counter()
-        res = self.app.matcher.match(
+        res = self.app.get_matcher(0).match(
             raw,
             min_length=self.app.get_min_message_length(),
             strictness=self.app.get_strictness(),
@@ -1967,7 +2051,7 @@ class AlertBotController:
                 f"• <b>التقييم:</b> <code>{html.escape(score_bar(res.score))}</code> ({html.escape(res.confidence)})\n"
                 f"• <b>التصنيف:</b> {html.escape(' · '.join(res.categories))}\n"
                 f"• <b>الكلمات:</b> {kw_chips or '—'}\n"
-                f"• <b>السبب:</b> {html.escape(res.score_breakdown or '—')}\n"
+                f"• <b>السبب:</b> {html.escape(res.reason or res.score_breakdown or '—')}\n"
                 f"• <b>الوضع:</b> {strict_short} · <b>السرعة:</b> {elapsed_ms:.2f}ms",
                 reply_markup={
                     "inline_keyboard": [

@@ -28,6 +28,7 @@ def format_alert_html(
     result: MatchResult,
     account_label: str = "",
     timestamp: datetime | None = None,
+    show_reason: bool = True,
 ) -> str:
     ts = format_yemen_time(timestamp)
     safe_chat = html.escape(chat_title or "مجموعة غير معروفة")
@@ -73,6 +74,12 @@ def format_alert_html(
         f"👥 <b>المجموعة:</b> {safe_chat}",
         f"👤 <b>المرسل:</b> {sender_display}",
     ]
+    if result.link_types:
+        from matcher import LINK_LABELS
+        labels = "، ".join(dict.fromkeys(LINK_LABELS.get(k, k) for k in result.link_types))
+        lines.append(f"🔗 <b>نوع الرابط:</b> {html.escape(labels)}")
+    if show_reason and result.reason:
+        lines.append(f"🧠 <b>سبب الالتقاط:</b> {html.escape(result.reason)}")
     if account_label:
         lines.append(f"📲 <b>عبر الحساب:</b> {html.escape(account_label)}")
     lines.append(f"🕒 <b>الوقت:</b> {ts}")

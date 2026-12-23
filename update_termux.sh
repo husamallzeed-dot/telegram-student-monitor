@@ -98,7 +98,7 @@ if [[ -f "$APP_DIR/.env" ]]; then
   fi
 fi
 
-chmod +x "$APP_DIR/run_forever.sh" "$APP_DIR/setup_termux.sh" "$APP_DIR/update_termux.sh" "$APP_DIR/check_status.sh"
+chmod +x "$APP_DIR"/*.sh 2>/dev/null || true
 
 # Refresh the Boot script too, without killing a healthy session at boot.
 mkdir -p "$HOME/.termux/boot"
@@ -214,14 +214,14 @@ if [[ -n "$NEW_OK" ]]; then
   echo "🎉 تم التحديث وإعادة التشغيل بنجاح — النسخة الجديدة ($EXPECTED_VERSION) هي الشغالة الآن 24/7!"
 else
   echo "❌ لم يثبت أن النسخة الجديدة تعمل (قد تكون القديمة ما زالت شغالة أو الجديدة عالقة عند تسجيل الدخول)."
-  echo "   افحص: tmux attach -t monitor   ثم   ./check_status.sh"
+  echo "   افحص: tmux attach -t monitor   ثم   bash ./check_status.sh"
   echo "   نسخة الكود المتوقعة: $EXPECTED_VERSION"
 fi
 "$APP_DIR/check_status.sh" || true
 if [[ -z "$NEW_OK" ]]; then
   exit 1
 fi
-echo "• لفحص النبض والحسابات: ./check_status.sh"
+echo "• لفحص النبض والحسابات: bash ./check_status.sh"
 echo "• لمشاهدة السجل المباشر: tmux attach -t monitor"
 echo "• للخروج بدون إيقاف: Ctrl+B ثم D"
 echo "• بعد التشغيل، افتح بوت التنبيهات واضغط /menu لعرض اللوحة المطوّرة."

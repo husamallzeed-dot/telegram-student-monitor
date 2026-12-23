@@ -3,19 +3,68 @@ set -euo pipefail
 
 # ==========================================================
 # سكربت تحديث وإعادة تشغيل البوت على Termux (بدون pkg/apt)
-# يحافظ على .env وملفات الجلسات وقاعدة البيانات كما هي
+# يحافظ على .env وملفات الجلسات وقاعدة البيانات والكلمات المخصصة
 # ==========================================================
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$APP_DIR"
-
-echo "==> 1/3 جلب آخر تحديثات البوت من GitHub..."
-git checkout -- setup_termux.sh 2>/dev/null || true
-git pull --ff-only origin main
 
 PYTHON_BIN="python"
 if ! command -v python >/dev/null 2>&1; then
   PYTHON_BIN="python3"
 fi
+
+echo "==> 1/3 جلب آخر تحديثات البوت من GitHub..."
+KW_BACKUP=""
+if ! git diff --quiet -- keywords.json 2>/dev/null; then
+  KW_BACKUP="$APP_DIR/keywords.backup.$(date +%Y%m%d_%H%M%S).json"
+  cp "$APP_DIR/keywords.json" "$KW_BACKUP"
+  git checkout -- keywords.json
+  echo "💾 تم حفظ نسخة احتياطية من كلماتك المخصصة في: $(basename "$KW_BACKUP")"
+fi
+
+git checkout -- setup_termux.sh 2>/dev/null || true
+git fetch origin main
+git pull --ff-only origin main
+
+# Merge any custom words/excludes the user previously added via the bot
+if [[ -n "$KW_BACKUP" && -f "$KW_BACKUP" ]]; then
+  "$PYTHON_BIN" - "$KW_BACKUP" "$APP_DIR/keywords.json" <<'PY' || true
+import json, sys
+from pathlib import Path
+from matcher import normalize_text
+
+bak_path, cur_path = Path(sys.argv[1]), Path(sys.argv[2])
+bak = json.loads(bak_path.read_text(encoding="utf-8"))
+cur = json.loads(cur_path.read_text(encoding="utf-8"))
+added = 0
+
+for cat, words in bak.get("categories", {}).items():
+    bucket = cur.setdefault("categories", {}).setdefault(cat, [])
+    seen = {normalize_text(w) for w in bucket}
+    for w in words:
+        nw = normalize_text(w)
+        if nw and nw not in seen:
+            bucket.append(w)
+            seen.add(nw)
+            added += 1
+
+for key in ("exclude_words", "strong_phrases", "noise_phrases"):
+    bucket = cur.setdefault(key, [])
+    seen = {normalize_text(w) for w in bucket}
+    for w in bak.get(key, []):
+        nw = normalize_text(w)
+        if nw and nw not in seen:
+            bucket.append(w)
+            seen.add(nw)
+            added += 1
+
+if added:
+    cur_path.write_text(json.dumps(cur, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+print(f"✅ تم دمج {added} كلمة/عبارة مخصصة من النسخة الاحتياطية بنجاح.")
+PY
+fi
+
+echo "📌 النسخة المثبّتة الآن: $(git log -n 1 --oneline)"
 
 echo "==> 2/3 التأكد من المكتبات..."
 "$PYTHON_BIN" -m pip install --no-cache-dir -r "$APP_DIR/requirements.txt" -q
@@ -31,7 +80,6 @@ if [[ -f "$APP_DIR/.env" ]]; then
     NEW_TOKEN="$(echo "$NEW_TOKEN" | tr -d "[:space:]\"'")"
     if [[ -n "$NEW_TOKEN" ]]; then
       sed -i '/^ALERT_BOT_TOKEN=/d; /^ALERT_BOT_CHAT_ID=/d' "$APP_DIR/.env"
-      # Ensure trailing newline before appending so variables never glue to the previous line
       [[ -s "$APP_DIR/.env" && "$(tail -c1 "$APP_DIR/.env" | wc -l)" -eq 0 ]] && echo "" >> "$APP_DIR/.env"
       echo "ALERT_BOT_TOKEN=${NEW_TOKEN}" >> "$APP_DIR/.env"
       echo "ALERT_BOT_CHAT_ID=" >> "$APP_DIR/.env"
@@ -61,7 +109,7 @@ tmux kill-session -t monitor 2>/dev/null || true
 pkill -f "$APP_DIR/main.py" 2>/dev/null || pkill -f "python.*main\.py" 2>/dev/null || true
 sleep 1
 tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
-sleep 1
+sleep 2
 
 echo ""
 if tmux has-session -t monitor 2>/dev/null; then
@@ -69,7 +117,7 @@ if tmux has-session -t monitor 2>/dev/null; then
 else
   echo "⚠️ لم يتم التأكد من عمل جلسة tmux. شغّل يدوياً: ./run_forever.sh"
 fi
-echo "• لمشاهدة السجل: tmux attach -t monitor"
+"$PYTHON_BIN" "$APP_DIR/main.py" --status || true
+echo "• لمشاهدة السجل المباشر: tmux attach -t monitor"
 echo "• للخروج بدون إيقاف: Ctrl+B ثم D"
-echo "• لعرض لوحة الحالة بسرعة: $PYTHON_BIN main.py --status"
-echo "• بعد التشغيل، افتح بوت التنبيهات واضغط /menu لعرض أزرار التحكم المطوّرة."
+echo "• بعد التشغيل، افتح بوت التنبيهات واضغط /menu لعرض اللوحة المطوّرة."

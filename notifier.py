@@ -149,6 +149,7 @@ class AlertNotifier:
         html_text: str,
         *,
         reply_markup: dict[str, Any] | None = None,
+        fallback_client: TelegramClient | None = None,
     ) -> bool:
         if self.use_alert_bot:
             sent = await self._send_via_bot(html_text, reply_markup=reply_markup)
@@ -156,13 +157,30 @@ class AlertNotifier:
                 return True
             logger.warning("تعذر الإرسال عبر بوت التنبيهات، سيتم الإرسال إلى ALERT_TARGET كبديل.")
 
-        await self.client.send_message(
-            self.settings.alert_target,
-            html_text,
-            parse_mode="html",
-            link_preview=False,
-        )
-        return False
+        # Primary first; if it is down, the account that caught the lead can
+        # still deliver the alert instead of losing it.
+        candidates: list[TelegramClient] = []
+        for candidate in (self.client, fallback_client):
+            if candidate is not None and candidate not in candidates:
+                candidates.append(candidate)
+        last_exc: Exception | None = None
+        for candidate in candidates:
+            if not candidate.is_connected():
+                continue
+            try:
+                await candidate.send_message(
+                    self.settings.alert_target,
+                    html_text,
+                    parse_mode="html",
+                    link_preview=False,
+                )
+                return False
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("تعذر إرسال التنبيه عبر حساب بديل: %s", exc)
+        if last_exc is not None:
+            raise last_exc
+        raise ConnectionError("لا يوجد حساب متصل لإرسال التنبيه")
 
     async def send_bot_message(
         self,

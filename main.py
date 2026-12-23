@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -117,6 +119,9 @@ class ManagedAccount:
     alerts_caught: int = 0
     last_message_monotonic: float = 0.0
     handler_registered: bool = False
+    last_error: str = ""
+    reconnect_attempts: int = 0
+    next_reconnect_monotonic: float = 0.0
 
 
 class StudentMonitorApp:
@@ -157,6 +162,9 @@ class StudentMonitorApp:
         self.accounts: dict[str, ManagedAccount] = {}
         self.me_id: int | None = None
         self.account_warnings: list[str] = []
+        self._account_retry_state: dict[str, tuple[int, float]] = {}
+        self._supervising_accounts = False
+        self._connecting_accounts: set[str] = set()
 
         # Runtime activity metrics
         self.started_monotonic = time.monotonic()
@@ -190,6 +198,63 @@ class StudentMonitorApp:
         return sum(
             1 for a in self.accounts.values() if a.enabled and a.client.is_connected()
         )
+
+    def accounts_status_snapshot(self) -> list[dict[str, object]]:
+        """Per-account state for status/heartbeat. Never includes secrets."""
+        rows: list[dict[str, object]] = []
+        seen_keys: set[str] = set()
+        for acc in self.accounts.values():
+            seen_keys.add(acc.key)
+            rows.append(
+                {
+                    "key": acc.key,
+                    "label": acc.label,
+                    "primary": acc.is_primary,
+                    "enabled": acc.enabled,
+                    "connected": bool(acc.client.is_connected()),
+                    "messages_scanned": acc.messages_scanned,
+                    "alerts_caught": acc.alerts_caught,
+                    "last_error": acc.last_error,
+                }
+            )
+        # Saved accounts that failed to load must still be visible, not hidden.
+        for row in self.storage.list_all_accounts():
+            key = f"sec_{int(row['id'])}"
+            if key in seen_keys:
+                continue
+            rows.append(
+                {
+                    "key": key,
+                    "label": row["label"],
+                    "primary": False,
+                    "enabled": bool(row.get("enabled", 1)),
+                    "connected": False,
+                    "messages_scanned": 0,
+                    "alerts_caught": 0,
+                    "last_error": "غير متصل",
+                }
+            )
+        return rows
+
+    def write_heartbeat(self) -> None:
+        try:
+            logs_dir = ROOT / "logs"
+            logs_dir.mkdir(exist_ok=True)
+            payload = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "pid": os.getpid(),
+                "paused": self.storage.is_paused(),
+                "accounts_active": self.active_accounts_count(),
+                "accounts": self.accounts_status_snapshot(),
+            }
+            tmp_path = logs_dir / "heartbeat.json.tmp"
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            tmp_path.replace(logs_dir / "heartbeat.json")
+        except Exception as exc:  # heartbeat must never kill monitoring
+            logger.debug("تعذر كتابة heartbeat: %s", exc)
 
     def _should_monitor_chat(self, chat_id: int, is_channel: bool) -> bool:
         if is_channel and not self.get_monitor_channels():
@@ -274,7 +339,7 @@ class StudentMonitorApp:
                 chat_title = getattr(chat, "title", None) or str(chat_id)
                 message_link = build_message_link(chat, event.id)
 
-                acc_label = acc.label if len(self.accounts) > 1 else ""
+                acc_label = acc.label
                 alert_id = self.storage.record_alert(
                     chat_id=chat_id,
                     chat_title=chat_title,
@@ -309,7 +374,11 @@ class StudentMonitorApp:
                     handled=False,
                 )
 
-                await self.notifier.send_alert(alert_html, reply_markup=markup)
+                await self.notifier.send_alert(
+                    alert_html,
+                    reply_markup=markup,
+                    fallback_client=acc.client,
+                )
                 logger.info(
                     "عميل جديد [%s] | %s | %s | %s (%d/10) | %s",
                     acc.label,
@@ -346,9 +415,24 @@ class StudentMonitorApp:
                 mode_str = "مجموعات محددة فقط" if self.settings.monitor_mode == "whitelist" else "كل المجموعات"
                 delivery_str = "بوت التنبيهات (Bot API)" if self.notifier.use_alert_bot else f"تلجرام ({self.settings.alert_target})"
                 strict_str = STRICTNESS_LABELS.get(self.get_strictness(), self.get_strictness())
+                acc_lines = []
+                for item in self.accounts_status_snapshot():
+                    if not item["enabled"]:
+                        dot = "⏸"
+                    elif item["connected"]:
+                        dot = "🟢"
+                    else:
+                        dot = "🔴"
+                    acc_lines.append(
+                        f"  {dot} {html.escape(str(item['label']))} — "
+                        f"فحص {item['messages_scanned']} · التقاط {item['alerts_caught']}"
+                    )
+                total_accounts = 1 + len(self.storage.list_all_accounts())
                 msg = (
                     f"📊 <b>حالة البوت:</b> {state_str}\n"
-                    f"📲 <b>الحسابات النشطة:</b> {self.active_accounts_count()}/{len(self.accounts)}\n"
+                    f"📲 <b>الحسابات النشطة:</b> {self.active_accounts_count()}/{total_accounts}\n"
+                    + "\n".join(acc_lines)
+                    + "\n"
                     f"🎯 <b>مستوى الدقة:</b> {html.escape(strict_str)}\n"
                     f"👀 <b>وضع المراقبة:</b> {mode_str}\n"
                     f"🔔 <b>التنبيهات عبر:</b> {html.escape(delivery_str)}\n"
@@ -469,6 +553,7 @@ class StudentMonitorApp:
         enabled: bool = True,
     ) -> None:
         key = f"sec_{db_id}"
+        previous = self.accounts.get(key)
         acc = ManagedAccount(
             key=key,
             label=label,
@@ -480,8 +565,20 @@ class StudentMonitorApp:
             display_name=display_name,
             enabled=enabled,
         )
+        if previous is not None:
+            acc.messages_scanned = previous.messages_scanned
+            acc.alerts_caught = previous.alerts_caught
+            acc.last_message_monotonic = previous.last_message_monotonic
         self.accounts[key] = acc
         self._register_account_handlers(acc)
+        self._account_retry_state.pop(key, None)
+        if previous is not None and previous.client is not client:
+            # One live client per saved session: an old disconnected client
+            # left around can lock the session file or double-handle updates.
+            try:
+                await previous.client.disconnect()
+            except Exception:
+                pass
         logger.info("تم تفعيل حساب مراقبة إضافي: %s (ID=%s | نشط=%s)", label, user_id, enabled)
 
     def set_secondary_account_enabled(self, db_id: int, enabled: bool) -> bool:
@@ -515,12 +612,30 @@ class StudentMonitorApp:
         return False
 
     async def _connect_secondary_row(self, row: dict) -> tuple[bool, str]:
+        key = f"sec_{int(row['id'])}"
+        if key in self._connecting_accounts:
+            return False, f"جارٍ الاتصال بالحساب «{row['label']}» بالفعل"
+        self._connecting_accounts.add(key)
+        try:
+            return await self._connect_secondary_row_inner(row)
+        finally:
+            self._connecting_accounts.discard(key)
+
+    async def _connect_secondary_row_inner(self, row: dict) -> tuple[bool, str]:
         db_id = int(row["id"])
         key = f"sec_{db_id}"
         existing = self.accounts.get(key)
         if existing is not None and existing.client.is_connected():
             existing.enabled = bool(row.get("enabled", 1))
+            existing.last_error = ""
+            self._account_retry_state.pop(key, None)
             return True, ""
+        if existing is not None:
+            # Release the stale client before opening the same session file.
+            try:
+                await asyncio.wait_for(existing.client.disconnect(), timeout=10)
+            except Exception:
+                pass
 
         session_base = row["session_path"]
         session_file = Path(f"{session_base}.session")
@@ -542,11 +657,12 @@ class StudentMonitorApp:
             auto_reconnect=True,
         )
         try:
-            await client.connect()
-            if not await client.is_user_authorized():
+            # A single stuck account must not block every other account.
+            await asyncio.wait_for(client.connect(), timeout=45)
+            if not await asyncio.wait_for(client.is_user_authorized(), timeout=20):
                 await client.disconnect()
                 return False, f"انتهت صلاحية جلسة الحساب «{row['label']}» — احذفه وأعد إضافته."
-            me = await client.get_me()
+            me = await asyncio.wait_for(client.get_me(), timeout=20)
             name = " ".join(p for p in (me.first_name, me.last_name) if p).strip() or row["display_name"]
             await self.attach_secondary_account(
                 db_id=db_id,
@@ -567,8 +683,21 @@ class StudentMonitorApp:
 
     async def _load_saved_secondary_accounts(self) -> None:
         self.account_warnings.clear()
-        for row in self.storage.list_all_accounts():
-            ok, reason = await self._connect_secondary_row(row)
+        rows = self.storage.list_all_accounts()
+        if not rows:
+            return
+        # Load in parallel: one slow/broken account cannot delay the rest.
+        results = await asyncio.gather(
+            *(self._connect_secondary_row(row) for row in rows),
+            return_exceptions=True,
+        )
+        for row, result in zip(rows, results):
+            if isinstance(result, Exception):
+                reason = f"تعذر تشغيل الحساب «{row['label']}»: {result}"
+                logger.warning("%s", reason)
+                self.account_warnings.append(reason)
+                continue
+            ok, reason = result
             if not ok and reason:
                 logger.warning("%s", reason)
                 self.account_warnings.append(reason)
@@ -576,22 +705,128 @@ class StudentMonitorApp:
     async def reconnect_all_accounts(self) -> tuple[int, list[str]]:
         warnings: list[str] = []
         reconnected = 0
-        for row in self.storage.list_all_accounts():
-            key = f"sec_{int(row['id'])}"
-            existing = self.accounts.get(key)
-            if existing is not None and existing.client.is_connected():
-                continue
-            ok, reason = await self._connect_secondary_row(row)
+
+        primary = self.accounts.get("primary")
+        if primary is not None and not primary.client.is_connected():
+            ok, reason = await self._reconnect_primary()
             if ok:
                 reconnected += 1
             elif reason:
                 warnings.append(reason)
+
+        pending_rows = []
+        for row in self.storage.list_all_accounts():
+            key = f"sec_{int(row['id'])}"
+            existing = self.accounts.get(key)
+            if existing is not None and existing.client.is_connected():
+                existing.enabled = bool(row.get("enabled", 1))
+                continue
+            pending_rows.append(row)
+        if pending_rows:
+            results = await asyncio.gather(
+                *(self._connect_secondary_row(row) for row in pending_rows),
+                return_exceptions=True,
+            )
+            for row, result in zip(pending_rows, results):
+                if isinstance(result, Exception):
+                    warnings.append(f"تعذر تشغيل الحساب «{row['label']}»: {result}")
+                    continue
+                ok, reason = result
+                if ok:
+                    reconnected += 1
+                elif reason:
+                    warnings.append(reason)
         return reconnected, warnings
+
+    async def _reconnect_primary(self) -> tuple[bool, str]:
+        primary = self.accounts.get("primary")
+        if primary is None or primary.client.is_connected():
+            return True, ""
+        try:
+            await asyncio.wait_for(primary.client.connect(), timeout=45)
+            if not await asyncio.wait_for(
+                primary.client.is_user_authorized(), timeout=20
+            ):
+                primary.last_error = "جلسة الحساب الأساسي غير مصرحة"
+                return False, "جلسة الحساب الأساسي انتهت — الحسابات الإضافية ما زالت تعمل."
+            primary.last_error = ""
+            primary.reconnect_attempts = 0
+            logger.info("تمت إعادة اتصال الحساب الأساسي.")
+            return True, ""
+        except Exception as exc:
+            primary.last_error = str(exc)
+            return False, f"تعذر إعادة اتصال الحساب الأساسي: {exc}"
+
+    async def _supervise_accounts(self) -> None:
+        """Keep every enabled account connected; one failure stops nobody."""
+        if self._supervising_accounts:
+            return
+        self._supervising_accounts = True
+        try:
+            now = time.monotonic()
+            jobs: list[tuple[str, object]] = []
+
+            primary = self.accounts.get("primary")
+            if primary is not None and not primary.client.is_connected():
+                if now >= primary.next_reconnect_monotonic:
+                    jobs.append(("primary", self._reconnect_primary()))
+
+            for row in self.storage.list_all_accounts():
+                if not bool(row.get("enabled", 1)):
+                    continue
+                key = f"sec_{int(row['id'])}"
+                existing = self.accounts.get(key)
+                if existing is not None and existing.client.is_connected():
+                    existing.last_error = ""
+                    self._account_retry_state.pop(key, None)
+                    continue
+                attempts, next_retry = self._account_retry_state.get(key, (0, 0.0))
+                if now >= next_retry:
+                    jobs.append((key, self._connect_secondary_row(row)))
+
+            if not jobs:
+                return
+            results = await asyncio.gather(
+                *(job for _, job in jobs), return_exceptions=True
+            )
+            for (key, _), result in zip(jobs, results):
+                if isinstance(result, Exception):
+                    ok, reason = False, str(result)
+                else:
+                    ok, reason = result
+                if key == "primary" and primary is not None:
+                    if ok:
+                        primary.reconnect_attempts = 0
+                        primary.next_reconnect_monotonic = 0.0
+                    else:
+                        primary.reconnect_attempts += 1
+                        delay = min(300, 15 * (2 ** min(primary.reconnect_attempts - 1, 5)))
+                        primary.next_reconnect_monotonic = time.monotonic() + delay
+                        logger.warning("%s (محاولة أخرى بعد %ds)", reason, delay)
+                    continue
+                if ok:
+                    self._account_retry_state.pop(key, None)
+                else:
+                    attempts, _ = self._account_retry_state.get(key, (0, 0.0))
+                    attempts += 1
+                    delay = min(300, 15 * (2 ** min(attempts - 1, 5)))
+                    self._account_retry_state[key] = (
+                        attempts,
+                        time.monotonic() + delay,
+                    )
+                    acc = self.accounts.get(key)
+                    if acc is not None:
+                        acc.last_error = reason
+                        acc.reconnect_attempts = attempts
+                    logger.warning("%s (محاولة أخرى بعد %ds)", reason, delay)
+        finally:
+            self._supervising_accounts = False
 
     async def _activity_watchdog(self) -> None:
         while True:
-            await asyncio.sleep(30)
             try:
+                await self._supervise_accounts()
+                self.write_heartbeat()
                 # 1. Auto-resume timed pause if expired
                 until = self.storage.get_pause_until()
                 if until is not None and datetime.now(timezone.utc) >= until:
@@ -618,6 +853,7 @@ class StudentMonitorApp:
                 raise
             except Exception as exc:
                 logger.warning("خطأ في مراقب النشاط: %s", exc)
+            await asyncio.sleep(30)
 
     async def run(self) -> None:
         await self.client.start()
@@ -709,8 +945,12 @@ class StudentMonitorApp:
         else:
             logger.info("ALERT_BOT_TOKEN غير مضبوط — التنبيهات ستصل للرسائل المحفوظة.")
 
+        self.write_heartbeat()
         try:
-            await self.client.run_until_disconnected()
+            # Do not tie the whole process to the primary account: if it
+            # disconnects, secondary accounts + alert bot keep working while
+            # the supervisor retries the primary with backoff.
+            await asyncio.Event().wait()
         finally:
             for task in bg_tasks:
                 task.cancel()
@@ -718,11 +958,10 @@ class StudentMonitorApp:
             if self.bot_controller is not None:
                 await self.bot_controller.stop()
             for acc in list(self.accounts.values()):
-                if not acc.is_primary:
-                    try:
-                        await acc.client.disconnect()
-                    except Exception:
-                        pass
+                try:
+                    await acc.client.disconnect()
+                except Exception:
+                    pass
             await self.notifier.close()
             self.storage.close()
 

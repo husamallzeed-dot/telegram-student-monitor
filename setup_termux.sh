@@ -20,7 +20,7 @@ fi
 echo "==> 2/5 تثبيت مكتبات بايثون..."
 "$PYTHON_BIN" -m pip install --no-cache-dir -r "$APP_DIR/requirements.txt"
 
-chmod +x "$APP_DIR/run_forever.sh" "$APP_DIR/setup_termux.sh"
+chmod +x "$APP_DIR/run_forever.sh" "$APP_DIR/setup_termux.sh" "$APP_DIR/check_status.sh" 2>/dev/null || true
 
 echo "==> 3/5 تجهيز ملف الإعدادات (.env)..."
 if [[ ! -f "$APP_DIR/.env" ]]; then
@@ -90,18 +90,27 @@ mkdir -p "$HOME/.termux/boot"
 cat > "$HOME/.termux/boot/start-student-monitor.sh" <<EOF
 #!/data/data/com.termux/files/usr/bin/sh
 termux-wake-lock
-tmux kill-session -t monitor 2>/dev/null || true
+# Do not kill a healthy running session; the supervisor lock also
+# prevents a second copy if Boot fires twice.
+if tmux has-session -t monitor 2>/dev/null; then
+  exit 0
+fi
 tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
 EOF
 chmod +x "$HOME/.termux/boot/start-student-monitor.sh"
 
-# Start now in detached tmux session
-tmux kill-session -t monitor 2>/dev/null || true
-tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
+# Start now in detached tmux session (leave a healthy one alone)
+if tmux has-session -t monitor 2>/dev/null; then
+  echo "ℹ️ جلسة monitor تعمل بالفعل — تركتها كما هي."
+else
+  tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
+fi
 
 echo ""
 echo "🎉 تم تشغيل البوت الآن في الخلفية طوال اليوم (24/7)!"
 echo "• لمشاهدة السجل المباشر:   tmux attach -t monitor"
 echo "• للخروج بدون إيقافه:     Ctrl+B ثم حرف D"
 echo "• لإيقافه يدويًا:         tmux kill-session -t monitor"
-echo "• (مهم) عطّل توفير البطارية لتطبيق Termux من إعدادات الأندرويد ليبقى يعمل دائمًا."
+echo "• لفحص النبض والحسابات:  ./check_status.sh"
+echo "• (مهم) افتح Termux:Boot مرة واحدة، وثبّته من نفس مصدر Termux (F-Droid أو GitHub)."
+echo "• (مهم) عطّل توفير البطارية لتطبيقي Termux وTermux:Boot من إعدادات الأندرويد ليبقى يعمل دائمًا."

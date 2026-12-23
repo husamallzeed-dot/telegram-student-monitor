@@ -412,16 +412,16 @@ class AlertBotController:
         kw_s = self.app.matcher.stats()
 
         acc_lines: list[str] = []
-        for acc in self.app.accounts.values():
-            if not acc.enabled:
+        for item in self.app.accounts_status_snapshot():
+            if not item["enabled"]:
                 dot = "⏸"
-            elif acc.client.is_connected():
+            elif item["connected"]:
                 dot = "🟢"
             else:
                 dot = "🔴"
             acc_lines.append(
-                f"  {dot} {html.escape(acc.label)} — "
-                f"فحص {acc.messages_scanned} · التقاط {acc.alerts_caught}"
+                f"  {dot} {html.escape(str(item['label']))} — "
+                f"فحص {item['messages_scanned']} · التقاط {item['alerts_caught']}"
             )
         acc_block = "\n".join(acc_lines) if acc_lines else "  —"
 
@@ -1184,6 +1184,8 @@ class AlertBotController:
             acc_id = int(data.split(":", 1)[1])
             self.app.set_secondary_account_enabled(acc_id, True)
             await self.answer_cb(cb_id, "تم تشغيل مراقبة الحساب ▶️")
+            # Reconnect immediately instead of waiting for the supervisor.
+            await self.app.reconnect_all_accounts()
             text, markup = self._build_accounts_view()
             await self._nav(msg_id, text, markup)
         elif data == "acc_add":

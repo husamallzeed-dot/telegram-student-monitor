@@ -22,7 +22,7 @@ if ! git diff --quiet -- keywords.json 2>/dev/null; then
   echo "💾 تم حفظ نسخة احتياطية من كلماتك المخصصة في: $(basename "$KW_BACKUP")"
 fi
 
-git checkout -- setup_termux.sh 2>/dev/null || true
+git checkout -- setup_termux.sh run_forever.sh check_status.sh 2>/dev/null || true
 git fetch origin main
 git pull --ff-only origin main
 
@@ -98,18 +98,31 @@ if [[ -f "$APP_DIR/.env" ]]; then
   fi
 fi
 
-chmod +x "$APP_DIR/run_forever.sh" "$APP_DIR/setup_termux.sh" "$APP_DIR/update_termux.sh"
+chmod +x "$APP_DIR/run_forever.sh" "$APP_DIR/setup_termux.sh" "$APP_DIR/update_termux.sh" "$APP_DIR/check_status.sh"
+
+# Refresh the Boot script too, without killing a healthy session at boot.
+mkdir -p "$HOME/.termux/boot"
+cat > "$HOME/.termux/boot/start-student-monitor.sh" <<EOF
+#!/data/data/com.termux/files/usr/bin/sh
+termux-wake-lock
+if tmux has-session -t monitor 2>/dev/null; then
+  exit 0
+fi
+tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
+EOF
+chmod +x "$HOME/.termux/boot/start-student-monitor.sh"
 
 echo "==> 3/3 إعادة تشغيل البوت في الخلفية 24/7..."
 if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true
 fi
+# Restart is intentional here so the updated code takes effect. Only this
+# app's tmux session / main.py are stopped; other Python jobs are untouched.
 tmux kill-session -t monitor 2>/dev/null || true
-# Stop any stray main.py outside tmux to prevent Bot API 409 Conflict
-pkill -f "$APP_DIR/main.py" 2>/dev/null || pkill -f "python.*main\.py" 2>/dev/null || true
-sleep 1
-tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
+pkill -f "$APP_DIR/main.py" 2>/dev/null || true
 sleep 2
+tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
+sleep 3
 
 echo ""
 if tmux has-session -t monitor 2>/dev/null; then
@@ -117,7 +130,8 @@ if tmux has-session -t monitor 2>/dev/null; then
 else
   echo "⚠️ لم يتم التأكد من عمل جلسة tmux. شغّل يدوياً: ./run_forever.sh"
 fi
-"$PYTHON_BIN" "$APP_DIR/main.py" --status || true
+"$APP_DIR/check_status.sh" || true
+echo "• لفحص النبض والحسابات: ./check_status.sh"
 echo "• لمشاهدة السجل المباشر: tmux attach -t monitor"
 echo "• للخروج بدون إيقاف: Ctrl+B ثم D"
 echo "• بعد التشغيل، افتح بوت التنبيهات واضغط /menu لعرض اللوحة المطوّرة."

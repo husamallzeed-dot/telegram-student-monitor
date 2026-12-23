@@ -59,7 +59,20 @@ if ! cd "\$APP_DIR" 2>/dev/null; then
   exit 1
 fi
 echo "🔄 جاري تحديث البوت من GitHub..."
-if ! git pull origin main; then
+# Local edits to scripts/keywords (often just +x mode changes) must never
+# block the update: back them up, restore the tracked copies, then pull.
+# Accounts, .env, sessions and the database are never touched here.
+CHANGED="\$(git diff --name-only -- '*.sh' keywords.json 2>/dev/null || true)"
+if [[ -n "\$CHANGED" ]]; then
+  BACKUP_DIR="\$APP_DIR/backups/update-\$(date +%Y%m%d_%H%M%S)"
+  mkdir -p "\$BACKUP_DIR"
+  while IFS= read -r f; do
+    [[ -n "\$f" && -f "\$f" ]] && cp "\$f" "\$BACKUP_DIR/" 2>/dev/null || true
+  done <<< "\$CHANGED"
+  git checkout -- '*.sh' keywords.json 2>/dev/null || true
+  echo "💾 حُفظت نسخة احتياطية من ملفاتك المعدّلة في: backups/\$(basename "\$BACKUP_DIR")"
+fi
+if ! git pull --ff-only origin main; then
   echo "❌ فشل جلب التحديث من GitHub. تحقق من الإنترنت ثم اكتب: botupdate"
   exit 1
 fi

@@ -17,8 +17,7 @@ class SimpleUiTests(unittest.TestCase):
         callbacks = [b["callback_data"] for row in markup["inline_keyboard"] for b in row]
         self.assertEqual(
             callbacks,
-            ["status", "summary", "kw_hub", "test_msg", "accounts", "groups",
-             "pause_menu", "settings", "clients"],
+            ["status", "test_msg", "accounts", "clients", "pause_menu", "settings"],
         )
         labels = [b["text"] for row in markup["inline_keyboard"] for b in row]
         self.assertIn("الحسابات · 3", labels)

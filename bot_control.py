@@ -65,25 +65,21 @@ def main_menu_markup(paused: bool, accounts_count: int | None = None) -> dict[st
         else {"text": "❚❚ إيقاف مؤقت", "callback_data": "pause_menu"}
     )
     acc_label = f"الحسابات · {accounts_count}" if accounts_count is not None else "الحسابات"
+    # الأساسي فقط ظاهر؛ الباقي داخل «التحكم» حتى لا تربك القائمة.
     return {
         "inline_keyboard": [
             [
                 {"text": "الحالة", "callback_data": "status"},
-                {"text": "ملخص اليوم", "callback_data": "summary"},
-            ],
-            [
-                {"text": "الكلمات", "callback_data": "kw_hub"},
                 {"text": "اختبار رسالة", "callback_data": "test_msg"},
             ],
             [
                 {"text": acc_label, "callback_data": "accounts"},
-                {"text": "المجموعات", "callback_data": "groups"},
+                {"text": "العملاء والاشتراكات", "callback_data": "clients"},
             ],
             [
                 pause_btn,
                 {"text": "التحكم", "callback_data": "settings"},
             ],
-            [{"text": "العملاء والاشتراكات ", "callback_data": "clients"}],
         ]
     }
 
@@ -472,11 +468,11 @@ class AlertBotController:
             ago = _format_duration(time.monotonic() - self.app.last_message_monotonic)
             last_msg_str = f"قبل {ago}"
 
-        avg_ms = (
-            (self.app.total_match_ms / self.app.messages_scanned)
-            if self.app.messages_scanned
-            else 0.0
-        )
+        recent = self.app.storage.get_recent_alerts(limit=1)
+        last_alert_str = "لا تنبيه بعد"
+        if recent:
+            created = str(recent[0].get("created_at") or "")
+            last_alert_str = created[:16].replace("T", " ") or "—"
         muted_count = len(self.app.storage.get_excluded_chat_ids()) + len(
             self.app.settings.excluded_chat_ids
         )
@@ -506,16 +502,15 @@ class AlertBotController:
             f"• <b>الحالة:</b> {state_str}\n"
             f"• <b>مدة التشغيل:</b> {uptime}\n"
             f"• <b>آخر رسالة وصلت:</b> {last_msg_str}\n"
-            f"• <b>وضع المراقبة:</b> {mode_str}\n"
-            f"• <b>حساسية الالتقاط:</b> {html.escape(strict_label)}\n"
-            f"• <b>السرعة:</b> {avg_ms:.2f} مللي ثانية ⚡\n"
+            f"• <b>آخر تنبيه:</b> {html.escape(last_alert_str)}\n"
             f"• <b>رسائل مفحوصة:</b> {self.app.messages_scanned}\n"
             f"{DIVIDER}\n"
             f"<b>اليوم:</b> {stats['today']} عميل  (تم التواصل: {stats['handled_today']})\n"
             f"<code>{progress_bar(stats['handled_today'], stats['today'])}</code>\n"
             f"<b>الإجمالي:</b> {stats['total']}  ·  "
             f"<b>مكتومة:</b> {muted_count}\n"
-            f"<b>القاموس:</b> {kw_s['keywords']} كلمة · {kw_s['strong_phrases']} قوية · {kw_s['exclude_words']} استبعاد\n"
+            f"{DIVIDER}\n"
+            f"<b>الاتصال:</b>\n{html.escape(self.app.connection_status_text())}\n"
             f"{DIVIDER}\n"
             f"<b>الحسابات:</b>\n{acc_block}"
         )
@@ -703,6 +698,11 @@ class AlertBotController:
         )
         markup = {
             "inline_keyboard": [
+                [
+                    {"text": "ملخص اليوم", "callback_data": "summary"},
+                    {"text": "الكلمات", "callback_data": "kw_hub"},
+                    {"text": "المجموعات", "callback_data": "groups"},
+                ],
                 [
                     {"text": f"حساسية الالتقاط: {strict_short}", "callback_data": "strict_menu"},
                     {
@@ -2273,7 +2273,10 @@ class AlertBotController:
             )
         else:
             reason = reasons.get(res.excluded_reason, "مو طلب خدمة طلابية واضح")
-            text = f"✕ <b>تُرفض</b>\nالسبب: {html.escape(reason)}{warn}"
+            text = (
+                f"✕ <b>تُرفض</b>\nالسبب: {html.escape(reason)}{warn}\n"
+                "ملاحظة: رسائل حسابك المربوط نفسه لا تصلك كتنبيه؛ جرّب من حساب ثانٍ."
+            )
         await self.send(
             text,
             reply_markup={"inline_keyboard": [

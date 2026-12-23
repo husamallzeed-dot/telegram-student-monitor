@@ -181,6 +181,12 @@ class StudentMonitorApp:
         self._supervising_accounts = False
         self._connecting_accounts: set[str] = set()
         self._client_matchers: dict[int, StudentLeadMatcher] = {}
+        self._connection_state: dict[str, dict[str, object]] = {}
+        self._connection_pending: list[str] = []
+        self._last_disconnect_at = ""
+        self._last_reconnect_at = ""
+        self._connection_monitor_ready = False
+        self._load_connection_monitor()
 
         # Runtime activity metrics
         self.started_monotonic = time.monotonic()
@@ -345,6 +351,134 @@ class StudentMonitorApp:
             1 for a in self.accounts.values() if a.enabled and a.client.is_connected()
         )
 
+    # --- Connection follow-up: notify owner on drop / return, no spam ---
+    def _load_connection_monitor(self) -> None:
+        try:
+            raw = self.storage.get_state("connection_monitor_v1", "")
+            data = json.loads(raw) if raw else {}
+            if isinstance(data, dict):
+                self._connection_pending = [str(x) for x in data.get("pending", [])][-20:]
+                self._last_disconnect_at = str(data.get("last_disconnect_at", ""))
+                self._last_reconnect_at = str(data.get("last_reconnect_at", ""))
+        except Exception:
+            pass
+
+    def _save_connection_monitor(self) -> None:
+        try:
+            self.storage.set_state(
+                "connection_monitor_v1",
+                json.dumps(
+                    {
+                        "pending": self._connection_pending[-20:],
+                        "last_disconnect_at": self._last_disconnect_at,
+                        "last_reconnect_at": self._last_reconnect_at,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _connection_time(value: str) -> str:
+        try:
+            dt = datetime.fromisoformat(value)
+            return dt.astimezone(YEMEN_TZ).strftime("%Y-%m-%d %I:%M %p")
+        except Exception:
+            return value or "غير معروف"
+
+    def _connection_targets(self) -> dict[str, tuple[str, bool]]:
+        targets: dict[str, tuple[str, bool]] = {}
+        for item in self.accounts_status_snapshot():
+            if not item.get("enabled") or not item.get("subscription_active", True):
+                continue
+            targets[str(item["key"])] = (str(item["label"]), bool(item["connected"]))
+        if self.bot_controller is not None:
+            failures = int(getattr(self.bot_controller, "consecutive_failures", 0) or 0)
+            last_ok = float(getattr(self.bot_controller, "last_success_monotonic", 0) or 0)
+            stale = bool(last_ok and time.monotonic() - last_ok > 180)
+            targets["alert_bot"] = ("بوت التنبيهات", failures < 3 and not stale)
+        return targets
+
+    def connection_status_text(self) -> str:
+        targets = self._connection_targets()
+        account_targets = {k: v for k, v in targets.items() if k != "alert_bot"}
+        connected = sum(1 for _, ok in account_targets.values() if ok)
+        lines = [f"الحسابات المتصلة: {connected}/{len(account_targets)}"]
+        if "alert_bot" in targets:
+            lines.append("بوت التنبيهات: " + ("متصل" if targets["alert_bot"][1] else "منفصل"))
+        if self._last_disconnect_at:
+            lines.append(f"آخر انقطاع: {self._connection_time(self._last_disconnect_at)}")
+        if self._last_reconnect_at:
+            lines.append(f"آخر رجوع: {self._connection_time(self._last_reconnect_at)}")
+        return "\n".join(lines)
+
+    async def _send_connection_notice(self, text: str) -> bool:
+        if self.bot_controller is not None:
+            try:
+                if await self.bot_controller.send(text):
+                    return True
+            except Exception:
+                pass
+        try:
+            fallback = next(
+                (a.client for a in self.accounts.values() if a.client.is_connected()), None
+            )
+            await self.notifier.send_alert(text, fallback_client=fallback)
+            return True
+        except Exception:
+            return False
+
+    async def check_connection_changes(self, now: datetime | None = None) -> None:
+        now = now or datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        targets = self._connection_targets()
+        events: list[str] = []
+        first = not self._connection_monitor_ready
+        for key, (label, connected) in targets.items():
+            previous = self._connection_state.get(key)
+            if previous is None:
+                self._connection_state[key] = {
+                    "label": label,
+                    "connected": connected,
+                    "since": "" if connected else now_iso,
+                }
+                if not first and not connected:
+                    self._last_disconnect_at = now_iso
+                    events.append(f"🔴 انفصل: {html.escape(label)} — {self._connection_time(now_iso)}")
+                continue
+            was = bool(previous.get("connected"))
+            previous["label"] = label
+            if was and not connected:
+                previous["connected"] = False
+                previous["since"] = now_iso
+                self._last_disconnect_at = now_iso
+                events.append(f"🔴 انفصل: {html.escape(label)} — {self._connection_time(now_iso)}")
+            elif not was and connected:
+                since = str(previous.get("since") or "")
+                previous["connected"] = True
+                previous["since"] = ""
+                self._last_reconnect_at = now_iso
+                detail = f" (انفصل {self._connection_time(since)})" if since else ""
+                events.append(
+                    f"🟢 رجع الاتصال: {html.escape(label)} — {self._connection_time(now_iso)}{detail}"
+                )
+        self._connection_monitor_ready = True
+        if events:
+            connected_count = sum(
+                1 for k, (_, ok) in targets.items() if k != "alert_bot" and ok
+            )
+            total_count = sum(1 for k in targets if k != "alert_bot")
+            events.append(f"الحسابات المتصلة الآن: {connected_count}/{total_count}")
+            self._connection_pending.append("\n".join(events))
+        # Retry queued notices (e.g. total outage) until one gets through.
+        while self._connection_pending:
+            if await self._send_connection_notice(self._connection_pending[0]):
+                self._connection_pending.pop(0)
+            else:
+                break
+        self._save_connection_monitor()
+
     def accounts_status_snapshot(self) -> list[dict[str, object]]:
         """Per-account state for status/heartbeat. Never includes secrets."""
         rows: list[dict[str, object]] = []
@@ -400,6 +534,9 @@ class StudentMonitorApp:
                 "owner_chat_id": str(self.me_id or ""),
                 "paused": self.storage.is_paused(),
                 "accounts_active": self.active_accounts_count(),
+                "last_disconnect_at": self._last_disconnect_at,
+                "last_reconnect_at": self._last_reconnect_at,
+                "connection_pending_notices": len(self._connection_pending),
                 "accounts": self.accounts_status_snapshot(),
                 "bot_polling_failures": getattr(
                     self.bot_controller, "consecutive_failures", 0
@@ -1140,6 +1277,7 @@ class StudentMonitorApp:
             try:
                 self.write_heartbeat()
                 await asyncio.wait_for(self._supervise_accounts(), timeout=120)
+                await self.check_connection_changes()
                 self.write_heartbeat()
                 # 1. Auto-resume timed pause if expired
                 until = self.storage.get_pause_until()

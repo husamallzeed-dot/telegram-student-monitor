@@ -276,7 +276,7 @@ class TestWatchdogScripts(unittest.TestCase):
             self.assertIn("install_botupdate_command", text, name)
             self.assertIn('"$prefix/bin/botupdate"', text, name)
             self.assertIn("BOTUPDATE_RUNNING", text, name)
-            self.assertIn("git pull origin main", text, name)
+            self.assertIn("git pull --ff-only origin main", text, name)
             self.assertIn("bash ./update_termux.sh", text, name)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("botupdate", readme)

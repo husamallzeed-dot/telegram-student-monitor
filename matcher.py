@@ -495,6 +495,26 @@ def irrelevant_reason(text: str) -> str:
             return "link_only"
     if _AD_RE.search(normalized):
         return "advertisement"
+    # Asking for / describing a channel is not asking a person for a service,
+    # even when the channel contains summaries or exams. Keep a genuine
+    # person-service request that merely mentions where to send the result.
+    if tokens & {"قناه", "قناة", "قنوات", "channel"}:
+        explicit_person_service = bool(
+            tokens & {"احد", "شخص", "مين", "من"}
+            and tokens & _SERVICE_ACTIONS
+            and tokens & _FIRST_PERSON_WANT
+        )
+        if not explicit_person_service:
+            return "channel_request_or_description"
+    # Descriptive chatter about existing summaries/exams («فيها بعض
+    # الملخصات والاختبارات») is not a request unless the sender explicitly
+    # asks a person to make/provide the service now.
+    if (
+        tokens & {"فيه", "فيها", "وفيها", "وفيه", "تحتوي", "تشمل"}
+        and tokens & {"ملخصات", "الملخصات", "اختبارات", "الاختبارات", "دروس", "الدروس"}
+        and not (tokens & _FIRST_PERSON_WANT and tokens & {"احد", "شخص", "مين", "من"})
+    ):
+        return "descriptive_content"
     if _NARRATIVE_RE.search(normalized):
         # A present first-person request in the same message still counts,
         # unless it is explicitly about what others asked for in the past.

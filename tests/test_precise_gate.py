@@ -59,6 +59,24 @@ class TestPreciseGate(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(self.matcher.match(text).matched)
 
+    def test_channel_and_description_rejected_but_summary_service_accepted(self) -> None:
+        for text in [
+            "ابغى قناة ملخصات قون",
+            "مهارات لغوية فيه قناه تشرح الدروس وفيها بعض الملخصات والاختبارات",
+            "ابي قناة فيها ملخصات واختبارات",
+            "المادة فيها ملخصات واختبارات كثيرة",
+        ]:
+            with self.subTest(text=text):
+                self.assertFalse(self.matcher.match(text).matched)
+        for text in [
+            "ابي احد يلخص لي المنهج",
+            "تكفون مين يسوي ملخصات؟",
+            "مين يلخص لي المنهج قبل الاختبار؟",
+            "ابغى ملخص جاهز قبل الاختبار مين يسويه؟",
+        ]:
+            with self.subTest(text=text):
+                self.assertTrue(self.matcher.match(text).matched)
+
     def test_user_test_sentence_accepted(self) -> None:
         self.assertTrue(self.matcher.match("احتاج احد يسوي مشاريع").matched)
         self.assertTrue(

@@ -731,12 +731,11 @@ class StudentMonitorApp:
             logger.warning("تعذر بدء التحديث التلقائي: %s", exc)
 
     async def flush_pending_alerts(self, force_due: bool = False) -> int:
-        """Send queued alerts newest-first; stop at first network failure
-        so a weak network is not hammered. Returns how many were sent.
+        """Send queued alerts in time order, oldest missed first.
 
-        force_due (startup/reconnect) retries a deferred queue at once:
-        the network just proved it is back, so a backoff timer must not
-        keep missed requests waiting."""
+        Stops at the first network failure so later alerts never jump
+        ahead of an earlier missed request. force_due (startup/
+        reconnect) retries a deferred queue at once."""
         if getattr(self, "_flushing_pending_alerts", False):
             return 0
         due_fn = getattr(self.storage, "due_pending_alerts", None)
@@ -747,34 +746,36 @@ class StudentMonitorApp:
         try:
             if force_due and hasattr(self.storage, "make_pending_alerts_due"):
                 self.storage.make_pending_alerts_due()
-            for item in due_fn(limit=20):
-                ok = await self.notifier.send_bot_message(
-                    item["html_text"],
-                    reply_markup=item.get("reply_markup"),
-                    chat_id=item["target_chat_id"],
-                )
-                if ok:
-                    self.storage.delete_pending_alert(int(item["id"]))
-                    sent += 1
-                    continue
-                if getattr(self.notifier, "last_error_kind", "") == "permanent":
-                    # Bad chat/token will never succeed now; do not poison
-                    # the queue. Drop the alert record too, so a later
-                    # catch-up (after the user fixes Start/token) can
-                    # retry this exact message instead of dedup eating it.
-                    logger.warning("حذف تنبيه معلّق غير قابل للإرسال: %s", item["dedupe_key"])
-                    self.storage.delete_pending_alert(int(item["id"]))
-                    dedupe_key = str(item.get("dedupe_key") or "")
-                    if dedupe_key.startswith("alert:"):
-                        try:
-                            self.storage.delete_alert(int(dedupe_key.split(":", 1)[1]))
-                        except Exception:
-                            pass
-                    continue
-                attempts = int(item.get("attempts") or 0)
-                delay = min(120.0, 5.0 * (2 ** min(attempts, 4)))
-                self.storage.defer_pending_alert(int(item["id"]), delay, "network")
-                break
+            stop = False
+            while not stop:
+                batch = due_fn(limit=50)
+                if not batch:
+                    break
+                for item in batch:
+                    ok = await self.notifier.send_bot_message(
+                        item["html_text"],
+                        reply_markup=item.get("reply_markup"),
+                        chat_id=item["target_chat_id"],
+                    )
+                    if ok:
+                        self.storage.delete_pending_alert(int(item["id"]))
+                        sent += 1
+                        continue
+                    if getattr(self.notifier, "last_error_kind", "") == "permanent":
+                        logger.warning("حذف تنبيه معلّق غير قابل للإرسال: %s", item["dedupe_key"])
+                        self.storage.delete_pending_alert(int(item["id"]))
+                        dedupe_key = str(item.get("dedupe_key") or "")
+                        if dedupe_key.startswith("alert:"):
+                            try:
+                                self.storage.delete_alert(int(dedupe_key.split(":", 1)[1]))
+                            except Exception:
+                                pass
+                        continue
+                    attempts = int(item.get("attempts") or 0)
+                    delay = min(120.0, 5.0 * (2 ** min(attempts, 4)))
+                    self.storage.defer_pending_alert(int(item["id"]), delay, "network")
+                    stop = True
+                    break
         except Exception as exc:
             logger.warning("تعذر إرسال التنبيهات المعلّقة: %s", exc)
         finally:
@@ -800,12 +801,11 @@ class StudentMonitorApp:
     async def catch_up_account(
         self, acc: ManagedAccount, since: datetime, reason: str = "offline"
     ) -> tuple[int, bool]:
-        """Fast parallel catch-up, freshest requests first.
+        """Fast parallel catch-up, sent in chronological order.
 
-        Chats scan in parallel (bounded) newest-first and stream into a
-        priority queue: requests from the last CATCHUP_RECENT_WINDOW go
-        out first (newest first, without waiting for the whole scan),
-        then older requests in chronological order. A chat's checkpoint
+        Chats scan in parallel (bounded); every missed message found is
+        then sent in time order, from the first message after the
+        disconnect to the latest current message. A chat's checkpoint
         advances only after that chat is fully scanned and every message
         handled (alert sent/queued, or a final rejection), so a crash
         mid-scan rescans safely; exact message dedup prevents any
@@ -834,7 +834,6 @@ class StudentMonitorApp:
         floor = now - CATCHUP_WINDOW
         if since < floor:
             since = floor
-        recent_start = now - CATCHUP_RECENT_WINDOW
         scan_since = max(floor, since - CATCHUP_OVERLAP)
         self._catchup_running.add(acc.key)
         sent = 0
@@ -845,9 +844,7 @@ class StudentMonitorApp:
 
         # Per-chat bookkeeping: checkpoint only when fully done + all ok.
         chat_state: dict[int, dict] = {}
-        queue: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=1000)
-        seq = 0
-        producers_done = asyncio.Event()
+        found: list[tuple[datetime, int, int, object]] = []
 
         def _maybe_checkpoint(chat_id: int) -> None:
             st = chat_state.get(chat_id)
@@ -859,7 +856,7 @@ class StudentMonitorApp:
                 st["checkpointed"] = True
 
         async def _scan_chat(dialog) -> None:
-            nonlocal completed, seq
+            nonlocal completed
             chat_id = getattr(dialog, "id", None)
             checkpoint = 0
             try:
@@ -876,7 +873,7 @@ class StudentMonitorApp:
                 while st["fetched"] < CATCHUP_MAX_MESSAGES_PER_CHAT:
                     kwargs: dict[str, object] = {
                         "limit": CATCHUP_PAGE_SIZE,
-                        "reverse": False,  # newest first: fresh requests surface early
+                        "reverse": False,  # newest first: stop paging at the boundary
                     }
                     # No min_id: a jumped-ahead checkpoint would hide
                     # older missed messages. The date/id boundary below
@@ -917,19 +914,12 @@ class StudentMonitorApp:
                             get_sender=getattr(msg, "get_sender", None) if callable(getattr(msg, "get_sender", None)) else _no_entity,
                             get_chat=getattr(msg, "get_chat", None) if callable(getattr(msg, "get_chat", None)) else _no_entity,
                         )
-                        # Checkpoint handled per-chat after full scan, so a
-                        # newest-first alert never jumps past older messages.
+                        # Checkpoint handled per-chat after full scan.
                         event._defer_checkpoint = True
                         if st["max_event"] is None or event.id > st["max_event"].id:
                             st["max_event"] = event
                         st["fetched"] += 1
-                        seq += 1
-                        ts = msg_date.timestamp()
-                        if msg_date >= recent_start:
-                            item = (0, -ts, seq, int(chat_id), event)  # recent: newest first
-                        else:
-                            item = (1, ts, seq, int(chat_id), event)  # older: time order
-                        await queue.put(item)
+                        found.append((msg_date, int(chat_id), msg_id, event))
                     if reached_boundary or page < CATCHUP_PAGE_SIZE:
                         break
                 else:
@@ -958,10 +948,7 @@ class StudentMonitorApp:
                 async with sem:
                     await _scan_chat(dialog)
 
-            try:
-                await asyncio.gather(*(_guarded(d) for d in dialogs))
-            finally:
-                producers_done.set()
+            await asyncio.gather(*(_guarded(d) for d in dialogs))
 
         try:
             dialogs = []
@@ -977,38 +964,19 @@ class StudentMonitorApp:
                     continue
                 dialogs.append(dialog)
 
-            producer = asyncio.create_task(_produce(dialogs))
-            try:
-                while True:
-                    if queue.empty():
-                        if producers_done.is_set():
-                            break
-                        try:
-                            item = await asyncio.wait_for(queue.get(), timeout=0.5)
-                        except asyncio.TimeoutError:
-                            continue
-                    else:
-                        # Send immediately: never wait for the full scan.
-                        # Priority order = freshest arrived request first.
-                        item = queue.get_nowait()
-                    _bucket, _key, _seq, chat_id, event = item
-                    if await self._process_incoming(acc, event, missed=True):
-                        sent += 1
-                    st = chat_state.get(chat_id)
-                    if st is not None:
-                        st["processed"] += 1
-                        if not getattr(event, "_checkpoint_ok", True):
-                            st["all_ok"] = False
-                            completed = False
-                        _maybe_checkpoint(chat_id)
-                    queue.task_done()
-            finally:
-                if not producer.done():
-                    producer.cancel()
-                try:
-                    await producer
-                except (asyncio.CancelledError, Exception):
-                    pass
+            await _produce(dialogs)
+            # Chronological: first missed message -> latest current one.
+            found.sort(key=lambda x: (x[0], x[1], x[2]))
+            for _date, chat_id, _msg_id, event in found:
+                if await self._process_incoming(acc, event, missed=True):
+                    sent += 1
+                st = chat_state.get(chat_id)
+                if st is not None:
+                    st["processed"] += 1
+                    if not getattr(event, "_checkpoint_ok", True):
+                        st["all_ok"] = False
+                        completed = False
+                    _maybe_checkpoint(chat_id)
             return sent, completed
         except FloodWaitError as exc:
             logger.warning("FloodWait أثناء المسح التعويضي %s: %ds", acc.label, exc.seconds)
@@ -1507,7 +1475,7 @@ class StudentMonitorApp:
                         logger.warning("تعذر إرسال تنبيه المالك عبر بوت التنبيهات")
                 if not sent:
                     # Weak network: keep the alert record (dedup) and queue
-                    # delivery durably; it goes out newest-first as soon as
+                    # delivery durably; it goes out in time order as soon as
                     # the network improves, even after a restart.
                     target = (
                         str(acc.owner_telegram_id)

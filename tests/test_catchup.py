@@ -152,7 +152,7 @@ class TestCatchup(unittest.TestCase):
         self.assertEqual(app._catchup_pending, {})
         self.assertEqual(app._last_missed_count, 1)
         # Only messages from the outage window were scanned, flagged missed.
-        self.assertEqual([p[0] for p in app.processed], [3, 2])  # freshest first
+        self.assertEqual([p[0] for p in app.processed], [2, 3])  # time order: oldest missed first
         self.assertTrue(all(p[1] for p in app.processed))
         # A second scan sends nothing twice.
         sent, done = asyncio.run(
@@ -196,7 +196,7 @@ class TestCatchup(unittest.TestCase):
         self.assertIn("طلبات فائتة أثناء التوقف", joined)
         self.assertIn(": 1", joined)
         self.assertIn("3 ساعة", joined)
-        self.assertEqual([p[0] for p in app.processed], [3, 2])  # freshest first
+        self.assertEqual([p[0] for p in app.processed], [2, 3])  # time order: oldest missed first
         self.assertTrue(all(p[1] for p in app.processed))
         self.assertEqual(app.storage.checkpoints[("primary", -1001)], 3)
         self.assertEqual(app._catchup_pending, {})
@@ -255,7 +255,7 @@ class SlowChatClient(FakeClient):
 
 
 class TestCatchupSpeedOrder(unittest.TestCase):
-    def test_recent_first_then_older_in_time_order(self):
+    def test_missed_sent_in_time_order_oldest_to_latest(self):
         now = datetime.now(timezone.utc)
         msgs = [
             FakeMsg(5, "احد يسوي مشاريع", now - timedelta(minutes=5)),
@@ -272,10 +272,10 @@ class TestCatchupSpeedOrder(unittest.TestCase):
         )
         self.assertTrue(done)
         self.assertEqual(sent, 5)
-        # Recent (last 2h) newest-first, then older oldest-first.
-        self.assertEqual([p[0] for p in app.processed], [5, 4, 1, 2, 3])
+        # Chronological: first after disconnect -> latest current.
+        self.assertEqual([p[0] for p in app.processed], [1, 2, 3, 4, 5])
 
-    def test_parallel_chats_fresh_not_blocked_by_slow_chat(self):
+    def test_parallel_chats_sent_in_time_order(self):
         import time as _time
 
         now = datetime.now(timezone.utc)
@@ -292,9 +292,8 @@ class TestCatchupSpeedOrder(unittest.TestCase):
         elapsed = _time.monotonic() - started
         self.assertTrue(done)
         self.assertEqual(sent, 2)
-        # Fresh request first, and total time ~ slow chat only (parallel),
-        # not slow + serial waits.
-        self.assertEqual([p[0] for p in app.processed], [9, 1])
+        # Oldest first even across chats; scan stays parallel.
+        self.assertEqual([p[0] for p in app.processed], [1, 9])
         self.assertLess(elapsed, 1.6)
 
 
@@ -336,7 +335,7 @@ class TestMissedFirstPriority(unittest.TestCase):
         app.accounts["primary"].client.connected = False
         self.assertFalse(app._catchup_priority_active())
 
-    def test_first_missed_sent_without_waiting_full_scan(self):
+    def test_missed_ordered_and_scan_stays_fast(self):
         import time as _time
 
         now = datetime.now(timezone.utc)
@@ -360,7 +359,8 @@ class TestMissedFirstPriority(unittest.TestCase):
         )
         self.assertTrue(done)
         self.assertEqual(sent, 2)
-        self.assertLess(stamps[0] - started, 0.5)  # streamed, not batched
+        self.assertEqual([p[0] for p in app.processed], [1, 9])
+        self.assertLess(stamps[-1] - started, 1.6)  # parallel scan
 
 
 class TestCatchupRegression(unittest.TestCase):

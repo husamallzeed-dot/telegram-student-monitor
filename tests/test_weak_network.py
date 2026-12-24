@@ -14,7 +14,7 @@ from storage import AlertStorage
 
 
 class TestPendingAlertOutbox(unittest.TestCase):
-    def test_queue_persists_newest_first_and_dedupes(self):
+    def test_queue_persists_in_time_order_and_dedupes(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "t.db"
             st = AlertStorage(path)
@@ -32,14 +32,14 @@ class TestPendingAlertOutbox(unittest.TestCase):
             st.close()
             st2 = AlertStorage(path)  # survives restart
             due = st2.due_pending_alerts(now=t0 + timedelta(minutes=3))
-            self.assertEqual([x["html_text"] for x in due], ["new", "old"])
+            self.assertEqual([x["html_text"] for x in due], ["old", "new"])
             self.assertEqual(st2.pending_alert_count(), 2)
             st2.defer_pending_alert(due[0]["id"], 60, "network")
             due2 = st2.due_pending_alerts(now=t0 + timedelta(minutes=3))
-            self.assertEqual([x["html_text"] for x in due2], ["old"])
+            self.assertEqual([x["html_text"] for x in due2], ["new"])
             st2.close()
 
-    def test_flush_sends_newest_first_and_stops_on_network_failure(self):
+    def test_flush_sends_oldest_first_and_stops_on_network_failure(self):
         with tempfile.TemporaryDirectory() as d:
             app = StudentMonitorApp.__new__(StudentMonitorApp)
             app.storage = AlertStorage(Path(d) / "t.db")
@@ -56,11 +56,11 @@ class TestPendingAlertOutbox(unittest.TestCase):
                 last_error_kind = "network"
                 async def send_bot_message(self, text, reply_markup=None, chat_id=None):
                     sent.append(text)
-                    return text == "new"  # newest goes, then net drops
+                    return text == "old"  # oldest goes, then net drops
 
             app.notifier = FlakyNotifier()
             self.assertEqual(asyncio.run(app.flush_pending_alerts()), 1)
-            self.assertEqual(sent, ["new", "old"])  # stopped after failure
+            self.assertEqual(sent, ["old", "new"])  # stopped after failure
             self.assertEqual(app.storage.pending_alert_count(), 1)
             # Deferred: immediate retry does not hammer the weak network.
             self.assertEqual(asyncio.run(app.flush_pending_alerts()), 0)

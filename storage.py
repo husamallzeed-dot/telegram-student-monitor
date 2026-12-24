@@ -164,7 +164,7 @@ class AlertStorage:
                 """
             )
             # Durable outbox: alerts that could not be sent on a weak
-            # network survive restarts and are retried newest-first.
+            # network survive restarts and are retried in time order, oldest first.
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS pending_alerts (
@@ -182,7 +182,7 @@ class AlertStorage:
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_pending_alerts_due "
-                "ON pending_alerts(next_attempt_at, created_at DESC)"
+                "ON pending_alerts(next_attempt_at, created_at ASC)"
             )
             self._conn.execute(
                 """
@@ -330,11 +330,11 @@ class AlertStorage:
             return cur.rowcount > 0
 
     def due_pending_alerts(self, limit: int = 20, now: datetime | None = None) -> list[dict[str, Any]]:
-        """Due alerts, newest first (freshest customer first)."""
+        """Due alerts in time order: oldest missed first, latest last."""
         stamp = (now or datetime.now(timezone.utc)).isoformat()
         rows = self._conn.execute(
             "SELECT * FROM pending_alerts WHERE next_attempt_at<=? "
-            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            "ORDER BY created_at ASC, id ASC LIMIT ?",
             (stamp, max(1, int(limit))),
         ).fetchall()
         out = []

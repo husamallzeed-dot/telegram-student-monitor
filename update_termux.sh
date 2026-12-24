@@ -11,6 +11,11 @@ if [ -n "${PREFIX:-}" ]; then
   printf '#!/usr/bin/env bash\nexec bash "%s/update_termux.sh"\n' "$APP_DIR" > "$PREFIX/bin/botupdate"
   chmod +x "$PREFIX/bin/botupdate"
 fi
+# تشغيل تلقائي عند إقلاع الجوال (Termux:Boot) + Wake Lock
+mkdir -p ~/.termux/boot
+printf '#!/usr/bin/env bash\ntermux-wake-lock 2>/dev/null || true\ntmux new-session -d -s monitor "bash %s/run_forever.sh" 2>/dev/null || true\n' "$APP_DIR" > ~/.termux/boot/start-bot.sh
+chmod +x ~/.termux/boot/start-bot.sh "$APP_DIR/run_forever.sh"
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock 2>/dev/null || true
 # إيقاف النسخة القديمة مرة واحدة فقط
 tmux kill-session -t monitor 2>/dev/null || true
 pkill -f "python main.py" 2>/dev/null || true

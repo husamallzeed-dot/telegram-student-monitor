@@ -255,7 +255,7 @@ class SimpleBot:
 
     async def watchdog(self) -> None:
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(15)  # heartbeat متكرر
             async def revive(client) -> int:
                 try:
                     if not client.is_connected():

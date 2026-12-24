@@ -67,6 +67,36 @@ class TestPendingAlertOutbox(unittest.TestCase):
             app.storage.close()
 
 
+    def test_force_due_and_permanent_drop_allows_rescan(self):
+        with tempfile.TemporaryDirectory() as d:
+            app = StudentMonitorApp.__new__(StudentMonitorApp)
+            app.storage = AlertStorage(Path(d) / "t.db")
+            app._flushing_pending_alerts = False
+            alert_id = app.storage.record_alert(
+                chat_id=-1001, chat_title="g", sender_id=1, sender_name="x",
+                sender_username=None, message_id=7, message_link=None,
+                categories=[], keywords=[], confidence="عالية",
+                message_text="احد يسوي مشاريع")
+            app.storage.enqueue_pending_alert(
+                dedupe_key=f"alert:{alert_id}", target_chat_id="9",
+                html_text="missed", created_at=datetime.now(timezone.utc))
+            item = app.storage.due_pending_alerts()[0]
+            app.storage.defer_pending_alert(item["id"], 3600, "network")
+            # Deferred queue is not due until reconnect forces it.
+            self.assertEqual(app.storage.due_pending_alerts(), [])
+
+            class PermanentNotifier:
+                last_error_kind = "permanent"
+                async def send_bot_message(self, text, reply_markup=None, chat_id=None):
+                    return False
+
+            app.notifier = PermanentNotifier()
+            asyncio.run(app.flush_pending_alerts(force_due=True))
+            self.assertEqual(app.storage.pending_alert_count(), 0)
+            # Alert record dropped too: next catch-up can retry the message.
+            self.assertFalse(app.storage.has_alert_for_message(-1001, 7, 0))
+            app.storage.close()
+
 class FakeClient:
     def __init__(self, alive=True):
         self.connected = True

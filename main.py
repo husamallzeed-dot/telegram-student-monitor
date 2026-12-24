@@ -61,6 +61,9 @@ CATCHUP_TIMEOUT_SECONDS = 600
 CATCHUP_PARALLEL_CHATS = 3
 CATCHUP_PARALLEL_ACCOUNTS = 2
 CATCHUP_RECENT_WINDOW = timedelta(hours=2)
+# Disconnect detection can lag the real drop on a weak network.
+CATCHUP_OVERLAP = timedelta(minutes=5)
+CATCHUP_RETRY_AFTER = timedelta(seconds=60)
 # No reorder delay: the first missed request found goes out at once.
 # The priority queue still puts the freshest arrived request first.
 CATCHUP_REORDER_SECONDS = 0.0
@@ -232,6 +235,9 @@ class StudentMonitorApp:
         self._catchup_pending: dict[str, dict[str, str]] = {}
         self._catchup_running: set[str] = set()
         self._last_missed_count: int | None = None
+        self._last_catchup_at = ""
+        self._last_missed_sent: int | None = None
+        self._last_missed_waiting = 0
         self._previous_alive_at = ""
         self._last_alive_at = ""
         self._startup_catchup_scheduled = False
@@ -450,6 +456,7 @@ class StudentMonitorApp:
                             self._catchup_pending[str(key)] = {
                                 "since": str(value["since"]),
                                 "reason": str(value.get("reason") or "offline"),
+                                "retry_after": str(value.get("retry_after") or ""),
                             }
                         elif value:  # legacy format: key -> since iso
                             self._catchup_pending[str(key)] = {
@@ -457,6 +464,11 @@ class StudentMonitorApp:
                             }
                 missed = data.get("last_missed_count")
                 self._last_missed_count = int(missed) if isinstance(missed, int) else None
+                self._last_catchup_at = str(data.get("last_catchup_at") or "")
+                sent = data.get("last_missed_sent", missed)
+                self._last_missed_sent = int(sent) if isinstance(sent, int) else None
+                waiting = data.get("last_missed_waiting", 0)
+                self._last_missed_waiting = int(waiting) if isinstance(waiting, int) else 0
         except Exception:
             pass
 
@@ -473,6 +485,9 @@ class StudentMonitorApp:
                         "last_reconnect_at": self._last_reconnect_at,
                         "catchup_pending": self._catchup_pending,
                         "last_missed_count": self._last_missed_count,
+                        "last_catchup_at": getattr(self, "_last_catchup_at", ""),
+                        "last_missed_sent": getattr(self, "_last_missed_sent", None),
+                        "last_missed_waiting": getattr(self, "_last_missed_waiting", 0),
                     },
                     ensure_ascii=False,
                 ),
@@ -534,8 +549,23 @@ class StudentMonitorApp:
             lines.append(f"آخر انقطاع: {self._connection_time(self._last_disconnect_at)}")
         if self._last_reconnect_at:
             lines.append(f"آخر رجوع: {self._connection_time(self._last_reconnect_at)}")
-        if self._last_missed_count is not None:
-            lines.append(f"طلبات فائتة في آخر مسح تعويضي: {self._last_missed_count}")
+        last_at = getattr(self, "_last_catchup_at", "")
+        last_sent = getattr(self, "_last_missed_sent", None)
+        if last_sent is None:
+            last_sent = self._last_missed_count
+        if last_at:
+            lines.append(f"آخر مسح تعويضي: {self._connection_time(last_at)}")
+        if last_sent is not None:
+            lines.append(f"طلبات فائتة أُرسلت في آخر مسح: {last_sent}")
+        pending_alerts = 0
+        try:
+            if hasattr(self.storage, "pending_alert_count"):
+                pending_alerts = int(self.storage.pending_alert_count())
+        except Exception:
+            pending_alerts = 0
+        waiting = len(getattr(self, "_catchup_pending", {}) or {}) + pending_alerts
+        if last_at or waiting:
+            lines.append(f"المنتظر للمسح/الإرسال: {waiting}")
         return "\n".join(lines)
 
     def device_health_text(self) -> str:
@@ -591,9 +621,13 @@ class StudentMonitorApp:
             return True
         if not getattr(self, "_connection_monitor_ready", False):
             return True
-        for key in getattr(self, "_catchup_pending", {}) or {}:
+        now = datetime.now(timezone.utc)
+        for key, info in (getattr(self, "_catchup_pending", {}) or {}).items():
             acc = self.accounts.get(key)
-            if acc is not None and acc.client.is_connected():
+            if acc is None or not acc.enabled or not acc.client.is_connected():
+                continue
+            retry_after = self._parse_iso(info.get("retry_after")) if isinstance(info, dict) else None
+            if retry_after is None or retry_after <= now:
                 return True
         return False
 
@@ -696,9 +730,13 @@ class StudentMonitorApp:
         except Exception as exc:
             logger.warning("تعذر بدء التحديث التلقائي: %s", exc)
 
-    async def flush_pending_alerts(self) -> int:
+    async def flush_pending_alerts(self, force_due: bool = False) -> int:
         """Send queued alerts newest-first; stop at first network failure
-        so a weak network is not hammered. Returns how many were sent."""
+        so a weak network is not hammered. Returns how many were sent.
+
+        force_due (startup/reconnect) retries a deferred queue at once:
+        the network just proved it is back, so a backoff timer must not
+        keep missed requests waiting."""
         if getattr(self, "_flushing_pending_alerts", False):
             return 0
         due_fn = getattr(self.storage, "due_pending_alerts", None)
@@ -707,6 +745,8 @@ class StudentMonitorApp:
         self._flushing_pending_alerts = True
         sent = 0
         try:
+            if force_due and hasattr(self.storage, "make_pending_alerts_due"):
+                self.storage.make_pending_alerts_due()
             for item in due_fn(limit=20):
                 ok = await self.notifier.send_bot_message(
                     item["html_text"],
@@ -718,9 +758,18 @@ class StudentMonitorApp:
                     sent += 1
                     continue
                 if getattr(self.notifier, "last_error_kind", "") == "permanent":
-                    # Bad chat/token will never succeed; do not poison queue.
+                    # Bad chat/token will never succeed now; do not poison
+                    # the queue. Drop the alert record too, so a later
+                    # catch-up (after the user fixes Start/token) can
+                    # retry this exact message instead of dedup eating it.
                     logger.warning("حذف تنبيه معلّق غير قابل للإرسال: %s", item["dedupe_key"])
                     self.storage.delete_pending_alert(int(item["id"]))
+                    dedupe_key = str(item.get("dedupe_key") or "")
+                    if dedupe_key.startswith("alert:"):
+                        try:
+                            self.storage.delete_alert(int(dedupe_key.split(":", 1)[1]))
+                        except Exception:
+                            pass
                     continue
                 attempts = int(item.get("attempts") or 0)
                 delay = min(120.0, 5.0 * (2 ** min(attempts, 4)))
@@ -758,8 +807,15 @@ class StudentMonitorApp:
         out first (newest first, without waiting for the whole scan),
         then older requests in chronological order. A chat's checkpoint
         advances only after that chat is fully scanned and every message
-        handled, so a crash mid-scan rescans safely; message-id + text
-        dedup prevents any duplicate alert.
+        handled (alert sent/queued, or a final rejection), so a crash
+        mid-scan rescans safely; exact message dedup prevents any
+        duplicate alert.
+
+        The fetch window is the BROADER of (messages after the chat
+        checkpoint) and (messages since the disconnect, plus a small
+        overlap for late disconnect detection). A checkpoint that
+        jumped ahead on a newer live message must never hide an older
+        missed request below it.
         """
         if acc.key in self._catchup_running:
             return 0, False
@@ -779,6 +835,7 @@ class StudentMonitorApp:
         if since < floor:
             since = floor
         recent_start = now - CATCHUP_RECENT_WINDOW
+        scan_since = max(floor, since - CATCHUP_OVERLAP)
         self._catchup_running.add(acc.key)
         sent = 0
         completed = True
@@ -788,7 +845,7 @@ class StudentMonitorApp:
 
         # Per-chat bookkeeping: checkpoint only when fully done + all ok.
         chat_state: dict[int, dict] = {}
-        queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
+        queue: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=1000)
         seq = 0
         producers_done = asyncio.Event()
 
@@ -797,7 +854,7 @@ class StudentMonitorApp:
             if not st or st["checkpointed"]:
                 return
             if st["fetch_done"] and st["processed"] >= st["fetched"]:
-                if st["all_ok"] and st["max_event"] is not None:
+                if st["all_ok"] and st.get("fetch_complete", True) and st["max_event"] is not None:
                     self._mark_checkpoint(acc, st["max_event"])
                 st["checkpointed"] = True
 
@@ -811,7 +868,8 @@ class StudentMonitorApp:
                 checkpoint = 0
             st = chat_state.setdefault(int(chat_id), {
                 "fetched": 0, "processed": 0, "all_ok": True,
-                "fetch_done": False, "checkpointed": False, "max_event": None,
+                "fetch_done": False, "fetch_complete": True,
+                "checkpointed": False, "max_event": None,
             })
             try:
                 max_id = 0
@@ -820,8 +878,9 @@ class StudentMonitorApp:
                         "limit": CATCHUP_PAGE_SIZE,
                         "reverse": False,  # newest first: fresh requests surface early
                     }
-                    if checkpoint:
-                        kwargs["min_id"] = checkpoint
+                    # No min_id: a jumped-ahead checkpoint would hide
+                    # older missed messages. The date/id boundary below
+                    # stops paging instead.
                     if max_id:
                         kwargs["max_id"] = max_id
                     page = 0
@@ -832,7 +891,15 @@ class StudentMonitorApp:
                             continue
                         if msg_date.tzinfo is None:
                             msg_date = msg_date.replace(tzinfo=timezone.utc)
-                        if not checkpoint and msg_date < since:
+                        msg_id = int(getattr(msg, "id", 0) or 0)
+                        if msg_date <= scan_since and (not checkpoint or msg_id <= checkpoint):
+                            reached_boundary = True
+                            break
+                        if st["fetched"] >= CATCHUP_MAX_MESSAGES_PER_CHAT:
+                            # One message past the cap proves unscanned
+                            # older messages remain: no checkpoint past them.
+                            st["fetch_complete"] = False
+                            completed = False
                             reached_boundary = True
                             break
                         page += 1
@@ -866,16 +933,19 @@ class StudentMonitorApp:
                     if reached_boundary or page < CATCHUP_PAGE_SIZE:
                         break
                 else:
-                    completed = False  # cap hit; retry continues via dedup
+                    completed = False  # cap hit: do not checkpoint past unscanned older messages
+                    st["fetch_complete"] = False
             except FloodWaitError as exc:
                 logger.warning("FloodWait أثناء المسح التعويضي %s: %ds", acc.label, exc.seconds)
                 st["all_ok"] = False
+                st["fetch_complete"] = False
                 completed = False
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("تعذر مسح مجموعة في الحساب %s: %s", acc.label, exc)
                 st["all_ok"] = False
+                st["fetch_complete"] = False
                 completed = False
             finally:
                 st["fetch_done"] = True
@@ -961,6 +1031,9 @@ class StudentMonitorApp:
             acc = self.accounts.get(key)
             if acc is None or not targets.get(key, ("", False))[1]:
                 continue
+            retry_after = self._parse_iso(info.get("retry_after")) if isinstance(info, dict) else None
+            if retry_after is not None and retry_after > now:
+                continue  # incomplete scan retries shortly, not every check
             since = self._parse_iso(info.get("since") if isinstance(info, dict) else info)
             if since is None:
                 self._catchup_pending.pop(key, None)
@@ -982,12 +1055,13 @@ class StudentMonitorApp:
                 return key, acc, since, reason, sent, completed
 
         lines: list[str] = []
+        total_sent = 0
         for key, acc, since, reason, sent, completed in await asyncio.gather(
             *(_one(*job) for job in jobs)
         ):
+            total_sent += sent
             if completed:
                 self._catchup_pending.pop(key, None)
-                self._last_missed_count = sent
                 duration = self._format_stop_duration(since, now)
                 # A short stop with nothing missed needs no noise.
                 if sent or (now - since) >= CONNECTION_NOTICE_AFTER:
@@ -995,6 +1069,23 @@ class StudentMonitorApp:
                         f"📥 طلبات فائتة أثناء التوقف ({html.escape(acc.label)}): {sent}"
                         f" — مدة التوقف: {duration}"
                     )
+            else:
+                # Keep the pending window; retry on a later return/check
+                # without re-sending what already arrived (exact dedup).
+                info = self._catchup_pending.get(key)
+                if isinstance(info, dict):
+                    info["retry_after"] = (now + CATCHUP_RETRY_AFTER).isoformat()
+        if jobs:
+            self._last_catchup_at = now.isoformat()
+            self._last_missed_sent = total_sent
+            self._last_missed_count = total_sent
+            pending_alerts = 0
+            try:
+                if hasattr(self.storage, "pending_alert_count"):
+                    pending_alerts = int(self.storage.pending_alert_count())
+            except Exception:
+                pending_alerts = 0
+            self._last_missed_waiting = len(self._catchup_pending) + pending_alerts
         return lines
 
     async def check_connection_changes(self, now: datetime | None = None) -> None:
@@ -1010,6 +1101,7 @@ class StudentMonitorApp:
         now_iso = now.isoformat()
         targets = self._connection_targets()
         events: list[str] = []
+        reconnected = False
         first = not self._connection_monitor_ready
         if first and not self._startup_catchup_scheduled:
             # Phone-off / process-kill leaves no disconnect event. The
@@ -1084,6 +1176,7 @@ class StudentMonitorApp:
                 previous["connected"] = True
                 previous["since"] = ""
                 previous["notified"] = False
+                reconnected = True
                 self._last_reconnect_at = now_iso
                 if long_stop:
                     detail = f" (انفصل {self._connection_time(since)})" if since else ""
@@ -1091,7 +1184,10 @@ class StudentMonitorApp:
                         f"🟢 رجع الاتصال: {html.escape(label)} — {self._connection_time(now_iso)}{detail}"
                     )
         self._connection_monitor_ready = True
-        await self.flush_pending_alerts()
+        # Persist pending catch-up BEFORE scanning: a crash/update
+        # mid-scan must not lose the missed window.
+        self._save_connection_monitor()
+        await self.flush_pending_alerts(force_due=bool(first or reconnected))
         events.extend(await self._run_pending_catchups(targets, now))
         if events:
             connected_count = sum(
@@ -1325,7 +1421,10 @@ class StudentMonitorApp:
                     checkpoint_ok = True
                     return False
                 dedup_h = self.get_dedup_hours()
-                if self.storage.is_duplicate(text, dedup_h, acc.owner_telegram_id):
+                # A missed distinct message must not be swallowed by an
+                # identical text alerted earlier; exact chat/message
+                # dedup above already prevents true duplicates.
+                if not missed and self.storage.is_duplicate(text, dedup_h, acc.owner_telegram_id):
                     logger.debug("رسالة مكررة في %s (%s)", chat_id, acc.label)
                     checkpoint_ok = True
                     return False

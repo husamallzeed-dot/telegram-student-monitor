@@ -351,6 +351,16 @@ class AlertStorage:
         row = self._conn.execute("SELECT COUNT(*) FROM pending_alerts").fetchone()
         return int(row[0]) if row else 0
 
+    def make_pending_alerts_due(self) -> int:
+        """Make every queued alert due now (startup/reconnect retry)."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE pending_alerts SET next_attempt_at=? WHERE next_attempt_at>?",
+                (now, now),
+            )
+            return int(cur.rowcount or 0)
+
     def delete_pending_alert(self, pending_id: int) -> bool:
         with self._conn:
             cur = self._conn.execute("DELETE FROM pending_alerts WHERE id=?", (int(pending_id),))

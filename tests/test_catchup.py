@@ -7,7 +7,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import main as main_module
 from main import ManagedAccount, StudentMonitorApp
+from matcher import MatchResult
 from storage import AlertStorage
 
 
@@ -101,6 +103,9 @@ def bare_app(messages):
     app._catchup_pending = {}
     app._catchup_running = set()
     app._last_missed_count = None
+    app._last_catchup_at = ""
+    app._last_missed_sent = None
+    app._last_missed_waiting = 0
     app._last_disconnect_at = ""
     app._last_reconnect_at = ""
     app._connection_monitor_ready = False
@@ -356,6 +361,135 @@ class TestMissedFirstPriority(unittest.TestCase):
         self.assertTrue(done)
         self.assertEqual(sent, 2)
         self.assertLess(stamps[0] - started, 0.5)  # streamed, not batched
+
+
+class TestCatchupRegression(unittest.TestCase):
+    def test_checkpoint_jumped_ahead_does_not_hide_missed(self):
+        """Outage request, then a newer live message checkpoints past it;
+        on return the missed request below the checkpoint still arrives."""
+        t0 = datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc)
+        msgs = [
+            FakeMsg(3, "كلام عادي", t0 + timedelta(minutes=6)),
+            FakeMsg(2, "احد يسوي مشاريع", t0 + timedelta(minutes=3)),  # during outage
+            FakeMsg(1, "احد يسوي مشاريع", t0 - timedelta(minutes=30)),  # before
+        ]
+        app = bare_app(msgs)
+        app.storage.checkpoints[("primary", -1001)] = 3  # jumped ahead live
+        sent, done = asyncio.run(
+            app.catch_up_account(app.accounts["primary"], t0 + timedelta(minutes=1))
+        )
+        self.assertTrue(done)
+        self.assertEqual(sent, 1)
+        self.assertIn(2, [p[0] for p in app.processed])
+        self.assertNotIn(1, [p[0] for p in app.processed])
+
+    def test_cap_hit_does_not_advance_checkpoint(self):
+        now = datetime.now(timezone.utc)
+        msgs = [FakeMsg(i, "احد يسوي مشاريع", now - timedelta(minutes=i)) for i in (3, 2, 1)]
+        app = bare_app(msgs)
+        old = main_module.CATCHUP_MAX_MESSAGES_PER_CHAT
+        main_module.CATCHUP_MAX_MESSAGES_PER_CHAT = 2
+        try:
+            sent, done = asyncio.run(
+                app.catch_up_account(app.accounts["primary"], now - timedelta(days=1))
+            )
+        finally:
+            main_module.CATCHUP_MAX_MESSAGES_PER_CHAT = old
+        self.assertFalse(done)
+        self.assertEqual(sent, 2)
+        # Unscanned older message must not be checkpointed past.
+        self.assertEqual(app.storage.checkpoints.get(("primary", -1001), 0), 0)
+
+    def test_incomplete_catchup_stays_pending_and_retries_later(self):
+        t0 = datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc)
+        app = bare_app([])
+        app._catchup_pending = {"primary": {"since": t0.isoformat(), "reason": "offline"}}
+        calls = []
+
+        async def incomplete(acc, since, reason="offline"):
+            calls.append(1)
+            return 0, False
+
+        app.catch_up_account = incomplete
+        targets = {"primary": ("الحساب الأساسي", True)}
+        asyncio.run(app._run_pending_catchups(targets, t0 + timedelta(minutes=5)))
+        self.assertIn("primary", app._catchup_pending)
+        self.assertTrue(app._catchup_pending["primary"].get("retry_after"))
+        self.assertEqual(app._last_missed_sent, 0)
+        self.assertEqual(app._last_missed_waiting, 1)
+        # Immediate re-check does not hammer; after the delay it retries.
+        asyncio.run(app._run_pending_catchups(targets, t0 + timedelta(minutes=5, seconds=30)))
+        self.assertEqual(len(calls), 1)
+        asyncio.run(app._run_pending_catchups(targets, t0 + timedelta(minutes=7)))
+        self.assertEqual(len(calls), 2)
+
+    def test_status_shows_last_catchup_sent_and_waiting(self):
+        app = bare_app([])
+        app._last_catchup_at = "2026-12-24T00:00:00+00:00"
+        app._last_missed_sent = 2
+        app._catchup_pending = {"primary": {"since": "2026-12-24T00:00:00+00:00"}}
+        text = app.connection_status_text()
+        self.assertIn("آخر مسح تعويضي", text)
+        self.assertIn("طلبات فائتة أُرسلت في آخر مسح: 2", text)
+        self.assertIn("المنتظر للمسح/الإرسال: 1", text)
+
+    def test_missed_same_text_not_swallowed_by_text_dedup(self):
+        with tempfile.TemporaryDirectory() as d:
+            app = StudentMonitorApp.__new__(StudentMonitorApp)
+            app.storage = AlertStorage(Path(d) / "t.db")
+            app.settings = SimpleNamespace(
+                ignore_self=True, ignore_bots=True, alert_target=None)
+            app.me_id = 999
+            app.monitoring_allowed = lambda acc: True
+            app._should_monitor_chat = lambda *a, **k: True
+            app.get_min_message_length = lambda: 10
+            app.get_dedup_hours = lambda: 48
+            app.get_strictness_for = lambda owner=0: "balanced"
+            app.get_smart_options = lambda owner=0: SimpleNamespace(show_reason=False)
+            app.get_matcher = lambda owner=0: SimpleNamespace(match=lambda *a, **k: MatchResult(
+                matched=True, score=9, confidence="عالية", categories=["مشاريع"]))
+            sent = []
+
+            async def send_alert(html_text, reply_markup=None, fallback_client=None):
+                sent.append(html_text)
+                return True
+
+            app.notifier = SimpleNamespace(
+                send_alert=send_alert, alert_bot_chat_id="999", last_error_kind="")
+            app.total_match_ms = 0.0
+            app.messages_scanned = 0
+            app.last_message_monotonic = 0.0
+            app.last_alert_process_ms = None
+            app.last_alert_latency_ms = None
+            acc = ManagedAccount(key="primary", label="x", client=FakeClient([]),
+                                 is_primary=True, user_id=999)
+            # Identical text already alerted earlier (different message).
+            app.storage.record_alert(
+                chat_id=-1001, chat_title="g", sender_id=42, sender_name="x",
+                sender_username=None, message_id=1, message_link=None,
+                categories=[], keywords=[], confidence="عالية",
+                message_text="احد يسوي مشاريع")
+
+            def event(mid):
+                async def no_entity():
+                    return None
+                return SimpleNamespace(
+                    raw_text="احد يسوي مشاريع", chat_id=-1001, sender_id=42,
+                    id=mid, date=datetime.now(timezone.utc), is_group=True,
+                    is_channel=False, sender=None,
+                    chat=SimpleNamespace(title="مجموعة", username=None),
+                    get_sender=no_entity, get_chat=no_entity)
+
+            # Live copy: text dedup still suppresses the repeat.
+            self.assertFalse(asyncio.run(app._process_incoming(acc, event(2))))
+            # Missed distinct message during outage: must arrive.
+            self.assertTrue(asyncio.run(app._process_incoming(acc, event(3), missed=True)))
+            self.assertEqual(len(sent), 1)
+            self.assertIn("وصلت أثناء الانقطاع", sent[0])
+            # Exact same missed message again: no duplicate.
+            self.assertFalse(asyncio.run(app._process_incoming(acc, event(3), missed=True)))
+            self.assertEqual(len(sent), 1)
+            app.storage.close()
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,7 @@ class AlertStorage:
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema()
         self._excluded_cache: dict[int, set[int]] = {}
@@ -152,6 +152,18 @@ class AlertStorage:
             )
             self._conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS message_checkpoints (
+                    account_key TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    last_message_id INTEGER NOT NULL,
+                    last_message_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (account_key, chat_id)
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS alert_feedback (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     owner_telegram_id INTEGER NOT NULL DEFAULT 0,
@@ -238,6 +250,48 @@ class AlertStorage:
                 ),
             )
             return int(cur.lastrowid)
+
+    def get_message_checkpoint(self, account_key: str, chat_id: int) -> int:
+        row = self._conn.execute(
+            "SELECT last_message_id FROM message_checkpoints WHERE account_key=? AND chat_id=?",
+            (str(account_key), int(chat_id)),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def set_message_checkpoint(
+        self, account_key: str, chat_id: int, message_id: int, message_at: str = ""
+    ) -> None:
+        """Durably advance one account/chat checkpoint; never move it back."""
+        if not chat_id or not message_id:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO message_checkpoints(
+                    account_key,chat_id,last_message_id,last_message_at,updated_at
+                ) VALUES (?,?,?,?,?)
+                ON CONFLICT(account_key,chat_id) DO UPDATE SET
+                    last_message_id=MAX(message_checkpoints.last_message_id, excluded.last_message_id),
+                    last_message_at=CASE
+                        WHEN excluded.last_message_id >= message_checkpoints.last_message_id
+                        THEN excluded.last_message_at ELSE message_checkpoints.last_message_at END,
+                    updated_at=excluded.updated_at
+                """,
+                (str(account_key), int(chat_id), int(message_id), str(message_at or ""), now),
+            )
+
+    def has_message_checkpoints(self, account_key: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM message_checkpoints WHERE account_key=? LIMIT 1",
+            (str(account_key),),
+        ).fetchone()
+        return row is not None
+
+    def delete_alert(self, alert_id: int) -> bool:
+        with self._conn:
+            cur = self._conn.execute("DELETE FROM alerts WHERE id=?", (int(alert_id),))
+            return cur.rowcount > 0
 
     def get_alert(self, alert_id: int) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_id),)).fetchone()

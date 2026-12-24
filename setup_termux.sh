@@ -155,13 +155,27 @@ fi
 mkdir -p "$HOME/.termux/boot"
 cat > "$HOME/.termux/boot/start-student-monitor.sh" <<EOF
 #!/data/data/com.termux/files/usr/bin/sh
-termux-wake-lock
+export PATH="/data/data/com.termux/files/usr/bin:\$PATH"
+termux-wake-lock 2>/dev/null || true
+cd "$APP_DIR" || exit 1
+mkdir -p "$APP_DIR/logs"
+echo "\$(date '+%Y-%m-%d %H:%M:%S') boot start" >> "$APP_DIR/logs/boot.txt"
 # Do not kill a healthy running session; the supervisor lock also
 # prevents a second copy if Boot fires twice.
 if tmux has-session -t monitor 2>/dev/null; then
   exit 0
 fi
-tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
+# At phone boot tmux/network may need a moment; retry briefly. The bot
+# itself reconnects and catch-up scans missed requests on first start.
+i=0
+while [ \$i -lt 5 ]; do
+  if tmux new-session -d -s monitor "$APP_DIR/run_forever.sh" 2>/dev/null; then
+    exit 0
+  fi
+  i=\$((i + 1))
+  sleep 3
+done
+nohup "$APP_DIR/run_forever.sh" >> "$APP_DIR/logs/boot.txt" 2>&1 &
 EOF
 chmod +x "$HOME/.termux/boot/start-student-monitor.sh"
 

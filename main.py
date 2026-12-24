@@ -49,6 +49,12 @@ from ui import (
 
 logger = logging.getLogger("student_monitor")
 ROOT = Path(__file__).resolve().parent
+# Long-outage catch-up: scan up to a week back, oldest-first, per chat.
+# Per-chat checkpoints make this resumable instead of one fragile sweep.
+CATCHUP_WINDOW = timedelta(days=7)
+CATCHUP_MAX_DIALOGS = 1000
+CATCHUP_MAX_MESSAGES_PER_CHAT = 2000
+CATCHUP_TIMEOUT_SECONDS = 600
 
 
 def setup_logging(level_name: str) -> None:
@@ -204,9 +210,12 @@ class StudentMonitorApp:
         self._last_disconnect_at = ""
         self._last_reconnect_at = ""
         self._connection_monitor_ready = False
-        self._catchup_pending: dict[str, str] = {}
+        self._catchup_pending: dict[str, dict[str, str]] = {}
         self._catchup_running: set[str] = set()
         self._last_missed_count: int | None = None
+        self._previous_alive_at = ""
+        self._last_alive_at = ""
+        self._startup_catchup_scheduled = False
         self._load_connection_monitor()
 
         # Runtime activity metrics
@@ -375,7 +384,34 @@ class StudentMonitorApp:
         )
 
     # --- Connection follow-up: notify owner on drop / return, no spam ---
+    @staticmethod
+    def _parse_iso(value: object) -> datetime | None:
+        try:
+            dt = datetime.fromisoformat(str(value or ""))
+        except Exception:
+            return None
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+    @staticmethod
+    def _format_stop_duration(since: datetime, until: datetime) -> str:
+        seconds = max(0, int((until - since).total_seconds()))
+        days, rem = divmod(seconds, 86400)
+        hours, rem = divmod(rem, 3600)
+        minutes = rem // 60
+        parts = []
+        if days:
+            parts.append(f"{days} يوم")
+        if hours:
+            parts.append(f"{hours} ساعة")
+        if minutes or not parts:
+            parts.append(f"{minutes} دقيقة")
+        return " و".join(parts[:2])
+
     def _load_connection_monitor(self) -> None:
+        # Previous heartbeat survives phone-off/process-kill; it is the
+        # start of the stop window when no disconnect was ever observed.
+        self._previous_alive_at = self.storage.get_state("bot_last_alive_at", "")
+        self._last_alive_at = self._previous_alive_at
         try:
             raw = self.storage.get_state("connection_monitor_v1", "")
             data = json.loads(raw) if raw else {}
@@ -385,7 +421,16 @@ class StudentMonitorApp:
                 self._last_reconnect_at = str(data.get("last_reconnect_at", ""))
                 pending = data.get("catchup_pending", {})
                 if isinstance(pending, dict):
-                    self._catchup_pending = {str(k): str(v) for k, v in pending.items() if v}
+                    for key, value in pending.items():
+                        if isinstance(value, dict) and value.get("since"):
+                            self._catchup_pending[str(key)] = {
+                                "since": str(value["since"]),
+                                "reason": str(value.get("reason") or "offline"),
+                            }
+                        elif value:  # legacy format: key -> since iso
+                            self._catchup_pending[str(key)] = {
+                                "since": str(value), "reason": "offline"
+                            }
                 missed = data.get("last_missed_count")
                 self._last_missed_count = int(missed) if isinstance(missed, int) else None
         except Exception:
@@ -393,6 +438,8 @@ class StudentMonitorApp:
 
     def _save_connection_monitor(self) -> None:
         try:
+            if self._last_alive_at:
+                self.storage.set_state("bot_last_alive_at", self._last_alive_at)
             self.storage.set_state(
                 "connection_monitor_v1",
                 json.dumps(
@@ -405,6 +452,28 @@ class StudentMonitorApp:
                     },
                     ensure_ascii=False,
                 ),
+            )
+        except Exception:
+            pass
+
+    def _schedule_catchup(self, key: str, since: datetime, reason: str) -> None:
+        if key == "alert_bot":
+            return
+        existing = self._catchup_pending.get(key)
+        existing_since = self._parse_iso(existing.get("since")) if existing else None
+        if existing_since is None or since < existing_since:
+            self._catchup_pending[key] = {"since": since.isoformat(), "reason": reason}
+        elif existing is not None and reason == "startup":
+            existing["reason"] = "startup"
+
+    def _mark_checkpoint(self, acc: ManagedAccount, event) -> None:
+        try:
+            chat_id = int(getattr(event, "chat_id", 0) or 0)
+            message_id = int(getattr(event, "id", 0) or 0)
+            date = getattr(event, "date", None)
+            self.storage.set_message_checkpoint(
+                acc.key, chat_id, message_id,
+                date.isoformat() if isinstance(date, datetime) else "",
             )
         except Exception:
             pass
@@ -588,11 +657,16 @@ class StudentMonitorApp:
             return False
 
 
-    async def catch_up_account(self, acc: ManagedAccount, since: datetime) -> tuple[int, bool]:
-        """Scan monitored groups for requests that arrived while offline.
+    async def catch_up_account(
+        self, acc: ManagedAccount, since: datetime, reason: str = "offline"
+    ) -> tuple[int, bool]:
+        """Scan monitored groups from each chat's durable checkpoint.
 
-        Returns (missed_alerts_sent, completed). Already-alerted messages are
-        skipped by message id + text dedup, so nothing is sent twice.
+        Oldest-first and checkpointed per message, so a timeout, crash or
+        phone-off mid-scan resumes where it stopped. Chats without a
+        checkpoint (new groups, first run) scan from ``since`` — capped
+        to the catch-up window. Already-alerted messages are skipped by
+        message id + text dedup, so nothing is sent twice.
         """
         if acc.key in self._catchup_running:
             return 0, False
@@ -607,8 +681,12 @@ class StudentMonitorApp:
             return 0, True
         if since.tzinfo is None:
             since = since.replace(tzinfo=timezone.utc)
+        floor = datetime.now(timezone.utc) - CATCHUP_WINDOW
+        if since < floor:
+            since = floor
         self._catchup_running.add(acc.key)
         sent = 0
+        completed = True
 
         async def _no_entity():
             return None
@@ -618,20 +696,37 @@ class StudentMonitorApp:
                 if not (getattr(dialog, "is_group", False) or getattr(dialog, "is_channel", False)):
                     continue
                 dialogs += 1
-                if dialogs > 300:
+                if dialogs > CATCHUP_MAX_DIALOGS:
+                    completed = False
                     break
                 chat_id = getattr(dialog, "id", None)
                 is_broadcast = bool(getattr(dialog, "is_channel", False) and not getattr(dialog, "is_group", False))
                 if not self._should_monitor_chat(chat_id, is_channel=is_broadcast, owner_telegram_id=acc.owner_telegram_id):
                     continue
-                async for msg in acc.client.iter_messages(dialog.entity, limit=100):
+                checkpoint = 0
+                try:
+                    checkpoint = self.storage.get_message_checkpoint(acc.key, int(chat_id))
+                except Exception:
+                    checkpoint = 0
+                kwargs: dict[str, object] = {
+                    "limit": CATCHUP_MAX_MESSAGES_PER_CHAT,
+                    "reverse": True,
+                }
+                if checkpoint:
+                    kwargs["min_id"] = checkpoint
+                else:
+                    kwargs["offset_date"] = since
+                seen_in_chat = 0
+                checkpoint_blocked = False
+                async for msg in acc.client.iter_messages(dialog.entity, **kwargs):
                     msg_date = getattr(msg, "date", None)
                     if msg_date is None:
                         continue
                     if msg_date.tzinfo is None:
                         msg_date = msg_date.replace(tzinfo=timezone.utc)
-                    if msg_date < since:
-                        break  # iter_messages is newest-first
+                    if msg_date < since and not checkpoint:
+                        continue
+                    seen_in_chat += 1
                     event = SimpleNamespace(
                         raw_text=(getattr(msg, "message", None) or getattr(msg, "text", None) or ""),
                         chat_id=getattr(msg, "chat_id", None) or chat_id,
@@ -647,38 +742,62 @@ class StudentMonitorApp:
                     )
                     if await self._process_incoming(acc, event, missed=True):
                         sent += 1
-            return sent, True
+                    if getattr(event, "_checkpoint_ok", True):
+                        if not checkpoint_blocked:
+                            self._mark_checkpoint(acc, event)
+                    else:
+                        # Undelivered/paused: keep pending for a later retry
+                        # instead of checkpointing past a lost request.
+                        checkpoint_blocked = True
+                        completed = False
+                if seen_in_chat >= CATCHUP_MAX_MESSAGES_PER_CHAT:
+                    # More may remain; checkpoint already advanced, so the
+                    # next cycle continues from here instead of restarting.
+                    completed = False
+            return sent, completed
         except FloodWaitError as exc:
             logger.warning("FloodWait أثناء المسح التعويضي %s: %ds", acc.label, exc.seconds)
             return sent, False
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.warning("تعذر المسح التعويضي للحساب %s: %s", acc.label, exc)
             return sent, False
         finally:
             self._catchup_running.discard(acc.key)
 
-    async def _run_pending_catchups(self, targets: dict[str, tuple[str, bool]]) -> list[str]:
-        """After reconnect, scan each recovered account once; return summary lines."""
+    async def _run_pending_catchups(
+        self, targets: dict[str, tuple[str, bool]], now: datetime | None = None
+    ) -> list[str]:
+        """Scan each recovered account once; return summary lines."""
+        now = now or datetime.now(timezone.utc)
         lines: list[str] = []
-        for key, since_iso in list(self._catchup_pending.items()):
+        for key, info in list(self._catchup_pending.items()):
             acc = self.accounts.get(key)
             if acc is None or not targets.get(key, ("", False))[1]:
                 continue
-            try:
-                since = datetime.fromisoformat(since_iso)
-            except Exception:
+            since = self._parse_iso(info.get("since") if isinstance(info, dict) else info)
+            if since is None:
                 self._catchup_pending.pop(key, None)
                 continue
+            reason = str(info.get("reason") or "offline") if isinstance(info, dict) else "offline"
             try:
                 sent, completed = await asyncio.wait_for(
-                    self.catch_up_account(acc, since), timeout=90
+                    self.catch_up_account(acc, since, reason),
+                    timeout=CATCHUP_TIMEOUT_SECONDS,
                 )
             except asyncio.TimeoutError:
                 sent, completed = 0, False
             if completed:
                 self._catchup_pending.pop(key, None)
                 self._last_missed_count = sent
-                lines.append(f"📥 طلبات فائتة أثناء الانقطاع ({html.escape(acc.label)}): {sent}")
+                duration = self._format_stop_duration(since, now)
+                # A quick restart with nothing missed needs no noise.
+                if sent or reason != "startup" or (now - since) >= timedelta(minutes=2):
+                    lines.append(
+                        f"📥 طلبات فائتة أثناء التوقف ({html.escape(acc.label)}): {sent}"
+                        f" — مدة التوقف: {duration}"
+                    )
         return lines
 
     async def check_connection_changes(self, now: datetime | None = None) -> None:
@@ -686,11 +805,44 @@ class StudentMonitorApp:
             self._catchup_pending = {}
             self._catchup_running = set()
             self._last_missed_count = None
+        if not hasattr(self, "_previous_alive_at"):
+            self._previous_alive_at = self.storage.get_state("bot_last_alive_at", "")
+            self._last_alive_at = self._previous_alive_at
+            self._startup_catchup_scheduled = False
         now = now or datetime.now(timezone.utc)
         now_iso = now.isoformat()
         targets = self._connection_targets()
         events: list[str] = []
         first = not self._connection_monitor_ready
+        if first and not self._startup_catchup_scheduled:
+            # Phone-off / process-kill leaves no disconnect event. The
+            # durable last-alive time + per-chat checkpoints are the
+            # evidence: schedule a startup scan for every account.
+            self._startup_catchup_scheduled = True
+            previous_alive = self._parse_iso(self._previous_alive_at)
+            last_disconnect = self._parse_iso(self._last_disconnect_at)
+            for key in targets:
+                if key == "alert_bot":
+                    continue
+                has_checkpoints = False
+                try:
+                    has_checkpoints = self.storage.has_message_checkpoints(key)
+                except Exception:
+                    pass
+                if key in self._catchup_pending:
+                    info = self._catchup_pending[key]
+                    since = self._parse_iso(info.get("since") if isinstance(info, dict) else info)
+                    if since is not None:
+                        self._schedule_catchup(key, since, "startup")
+                elif previous_alive is not None:
+                    self._schedule_catchup(key, previous_alive, "startup")
+                elif last_disconnect is not None:
+                    self._schedule_catchup(key, last_disconnect, "startup")
+                elif has_checkpoints:
+                    self._schedule_catchup(key, now - CATCHUP_WINDOW, "startup")
+            if self._catchup_pending:
+                # Persist before scanning: another crash must not lose it.
+                self._save_connection_monitor()
         for key, (label, connected) in targets.items():
             previous = self._connection_state.get(key)
             if previous is None:
@@ -701,8 +853,7 @@ class StudentMonitorApp:
                 }
                 if not first and not connected:
                     self._last_disconnect_at = now_iso
-                    if key != "alert_bot":
-                        self._catchup_pending.setdefault(key, now_iso)
+                    self._schedule_catchup(key, now, "offline")
                     events.append(f"🔴 انفصل: {html.escape(label)} — {self._connection_time(now_iso)}")
                 continue
             was = bool(previous.get("connected"))
@@ -711,8 +862,7 @@ class StudentMonitorApp:
                 previous["connected"] = False
                 previous["since"] = now_iso
                 self._last_disconnect_at = now_iso
-                if key != "alert_bot":
-                    self._catchup_pending.setdefault(key, now_iso)
+                self._schedule_catchup(key, now, "offline")
                 events.append(f"🔴 انفصل: {html.escape(label)} — {self._connection_time(now_iso)}")
             elif not was and connected:
                 since = str(previous.get("since") or "")
@@ -724,7 +874,7 @@ class StudentMonitorApp:
                     f"🟢 رجع الاتصال: {html.escape(label)} — {self._connection_time(now_iso)}{detail}"
                 )
         self._connection_monitor_ready = True
-        events.extend(await self._run_pending_catchups(targets))
+        events.extend(await self._run_pending_catchups(targets, now))
         if events:
             connected_count = sum(
                 1 for k, (_, ok) in targets.items() if k != "alert_bot" and ok
@@ -738,6 +888,7 @@ class StudentMonitorApp:
                 self._connection_pending.pop(0)
             else:
                 break
+        self._last_alive_at = now_iso
         self._save_connection_monitor()
 
     def accounts_status_snapshot(self) -> list[dict[str, object]]:
@@ -856,10 +1007,12 @@ class StudentMonitorApp:
         """Match one message and alert if it is a real request. True if alerted."""
         if True:
             received_mono = time.monotonic()
+            checkpoint_ok = False
             try:
                 if not self.monitoring_allowed(acc):
                     return False
                 if not (event.is_group or event.is_channel):
+                    checkpoint_ok = True
                     return False
 
                 now_mono = time.monotonic()
@@ -873,17 +1026,21 @@ class StudentMonitorApp:
                     and not detect_links(text)
                     and not clear_service_request(text)[0]
                 ):
+                    checkpoint_ok = True
                     return False
 
                 chat_id = event.chat_id
                 if isinstance(self.settings.alert_target, int) and chat_id == self.settings.alert_target:
+                    checkpoint_ok = True
                     return False
                 is_broadcast_channel = bool(event.is_channel and not event.is_group)
                 if not self._should_monitor_chat(chat_id, is_channel=is_broadcast_channel, owner_telegram_id=acc.owner_telegram_id):
+                    checkpoint_ok = True
                     return False
 
                 # Fast zero-network self check before matching
                 if self.settings.ignore_self and acc.user_id and event.sender_id == acc.user_id:
+                    checkpoint_ok = True
                     return False
 
                 # Match FIRST using pre-compiled regexes (avoids network lookup on 99% of chatter!)
@@ -923,6 +1080,7 @@ class StudentMonitorApp:
                 neg_score, pos_score = self.storage.feedback_scores(acc.owner_telegram_id, text)
                 if neg_score >= 0.74:
                     logger.debug("مستبعدة نهائيًا بتقييم صاحبها في %s", chat_id)
+                    checkpoint_ok = True
                     return False
                 if pos_score >= 0.8 and not str(result.excluded_reason).startswith(("competitor", "exclude_word", "embedded_instruction")):
                     if result.matched:
@@ -938,13 +1096,16 @@ class StudentMonitorApp:
                 if not result.matched:
                     if result.excluded_reason:
                         logger.debug("استبعاد في %s (%s)", chat_id, result.excluded_reason)
+                    checkpoint_ok = True
                     return False
 
                 if self.storage.has_alert_for_message(chat_id, event.id, acc.owner_telegram_id):
+                    checkpoint_ok = True
                     return False
                 dedup_h = self.get_dedup_hours()
                 if self.storage.is_duplicate(text, dedup_h, acc.owner_telegram_id):
                     logger.debug("رسالة مكررة في %s (%s)", chat_id, acc.label)
+                    checkpoint_ok = True
                     return False
 
                 # Fetch sender/chat ONLY after match & dedup pass (prefer cached event properties)
@@ -956,8 +1117,10 @@ class StudentMonitorApp:
                     sender_id = event.sender_id
 
                 if self.settings.ignore_bots and is_bot:
+                    checkpoint_ok = True
                     return False
                 if self.settings.ignore_self and acc.user_id and sender_id == acc.user_id:
+                    checkpoint_ok = True
                     return False
 
                 chat = event.chat
@@ -997,7 +1160,7 @@ class StudentMonitorApp:
                     timestamp=getattr(event, "date", None),
                 )
                 if missed:
-                    alert_html = "⏰ <b>وصلت أثناء الانقطاع</b>\n" + alert_html
+                    alert_html = "⏰ <b>وصلت أثناء التوقف</b>\n" + alert_html
                 markup = build_alert_markup(
                     alert_id=alert_id,
                     chat_id=chat_id,
@@ -1014,12 +1177,23 @@ class StudentMonitorApp:
                     if not sent:
                         logger.warning("تعذر إرسال تنبيه للعميل %s", acc.owner_telegram_id)
                 else:
-                    if not await self.notifier.send_alert(
+                    sent = await self.notifier.send_alert(
                         alert_html,
                         reply_markup=markup,
                         fallback_client=acc.client,
-                    ):
+                    )
+                    if not sent:
                         logger.warning("تعذر إرسال تنبيه المالك عبر بوت التنبيهات")
+                if not sent:
+                    # Do not let dedup/checkpoint bury an undelivered alert:
+                    # remove the record so catch-up retries it after return.
+                    try:
+                        self.storage.delete_alert(alert_id)
+                    except Exception:
+                        pass
+                    acc.alerts_caught = max(0, acc.alerts_caught - 1)
+                    return False
+                checkpoint_ok = True
                 self.last_alert_process_ms = round((time.monotonic() - received_mono) * 1000, 1)
                 event_date = getattr(event, "date", None)
                 if event_date is not None:
@@ -1047,6 +1221,13 @@ class StudentMonitorApp:
             except Exception as exc:
                 logger.warning("خطأ أثناء معالجة رسالة في الحساب %s: %s", acc.label, exc)
                 return False
+            finally:
+                try:
+                    event._checkpoint_ok = checkpoint_ok
+                except Exception:
+                    pass
+                if checkpoint_ok:
+                    self._mark_checkpoint(acc, event)
 
     def _register_primary_commands(self) -> None:
         # Private admin commands strictly inside Saved Messages (legacy backup)

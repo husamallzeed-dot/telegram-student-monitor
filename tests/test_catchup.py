@@ -35,14 +35,29 @@ class FakeClient:
             entity=SimpleNamespace(title="مجموعة", username=None),
         )
 
-    async def iter_messages(self, entity, limit=100):
-        for m in self.messages:
+    async def iter_messages(self, entity, limit=100, reverse=False, min_id=0, offset_date=None):
+        msgs = [m for m in self.messages if m.id > (min_id or 0)]
+        if offset_date is not None and not min_id:
+            msgs = [m for m in msgs if m.date >= offset_date]
+        msgs.sort(key=lambda m: m.id, reverse=not reverse)
+        for m in msgs[:limit]:
             yield m
 
 
 class FakeStorage:
     def __init__(self):
         self.state = {}
+        self.checkpoints = {}
+
+    def get_message_checkpoint(self, account_key, chat_id):
+        return self.checkpoints.get((account_key, chat_id), 0)
+
+    def set_message_checkpoint(self, account_key, chat_id, message_id, message_at=""):
+        key = (account_key, chat_id)
+        self.checkpoints[key] = max(self.checkpoints.get(key, 0), message_id)
+
+    def has_message_checkpoints(self, account_key):
+        return any(k[0] == account_key for k in self.checkpoints)
 
     def get_state(self, key, default=""):
         return self.state.get(key, default)
@@ -87,6 +102,9 @@ def bare_app(messages):
     app._last_disconnect_at = ""
     app._last_reconnect_at = ""
     app._connection_monitor_ready = False
+    app._previous_alive_at = ""
+    app._last_alive_at = ""
+    app._startup_catchup_scheduled = False
     app.monitoring_allowed = lambda acc: True
     app._should_monitor_chat = lambda *a, **k: True
     seen = set()
@@ -121,12 +139,13 @@ class TestCatchup(unittest.TestCase):
         asyncio.run(app.check_connection_changes(t0 + timedelta(minutes=5)))
         joined = "\n".join(app.bot_controller.sent)
         self.assertIn("رجع الاتصال", joined)
-        self.assertIn("طلبات فائتة أثناء الانقطاع", joined)
+        self.assertIn("طلبات فائتة أثناء التوقف", joined)
+        self.assertIn("مدة التوقف", joined)
         self.assertIn(": 1", joined)
         self.assertEqual(app._catchup_pending, {})
         self.assertEqual(app._last_missed_count, 1)
         # Only messages from the outage window were scanned, flagged missed.
-        self.assertEqual([p[0] for p in app.processed], [3, 2])
+        self.assertEqual([p[0] for p in app.processed], [2, 3])  # oldest-first
         self.assertTrue(all(p[1] for p in app.processed))
         # A second scan sends nothing twice.
         sent, done = asyncio.run(
@@ -148,6 +167,50 @@ class TestCatchup(unittest.TestCase):
             self.assertTrue(st.has_alert_for_message(-1001, 7, 0))
             self.assertFalse(st.has_alert_for_message(-1001, 8, 0))
             self.assertFalse(st.has_alert_for_message(-1001, 7, 99))
+
+
+
+    def test_phone_off_restart_scans_from_checkpoint_once(self):
+        t0 = datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc)
+        msgs = [
+            FakeMsg(3, "كلام عادي", t0 + timedelta(hours=2, minutes=5)),
+            FakeMsg(2, "احد يسوي مشاريع", t0 + timedelta(hours=2)),
+            FakeMsg(1, "احد يسوي مشاريع", t0 - timedelta(minutes=5)),
+        ]
+        app = bare_app(msgs)
+        # Phone was off: no disconnect event, only durable last-alive +
+        # per-chat checkpoint from before the stop.
+        app.storage.state["bot_last_alive_at"] = t0.isoformat()
+        app._previous_alive_at = t0.isoformat()
+        app._last_alive_at = t0.isoformat()
+        app.storage.checkpoints[("primary", -1001)] = 1
+        asyncio.run(app.check_connection_changes(t0 + timedelta(hours=3)))
+        joined = "\n".join(app.bot_controller.sent)
+        self.assertIn("طلبات فائتة أثناء التوقف", joined)
+        self.assertIn(": 1", joined)
+        self.assertIn("3 ساعة", joined)
+        self.assertEqual([p[0] for p in app.processed], [2, 3])
+        self.assertTrue(all(p[1] for p in app.processed))
+        self.assertEqual(app.storage.checkpoints[("primary", -1001)], 3)
+        self.assertEqual(app._catchup_pending, {})
+
+        # Restart again with a newer request: only the new one is scanned.
+        app2 = bare_app([FakeMsg(4, "احد يسوي مشاريع", t0 + timedelta(hours=4))] + msgs)
+        app2.storage = app.storage
+        app2._previous_alive_at = app.storage.state["bot_last_alive_at"]
+        app2._last_alive_at = app2._previous_alive_at
+        asyncio.run(app2.check_connection_changes(t0 + timedelta(hours=5)))
+        self.assertEqual([p[0] for p in app2.processed], [4])
+        self.assertEqual(app2.storage.checkpoints[("primary", -1001)], 4)
+
+    def test_checkpoint_never_moves_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            st = AlertStorage(Path(d) / "t.db")
+            st.set_message_checkpoint("primary", -1001, 10, "2026-12-24T00:00:00+00:00")
+            st.set_message_checkpoint("primary", -1001, 5, "2026-12-23T00:00:00+00:00")
+            self.assertEqual(st.get_message_checkpoint("primary", -1001), 10)
+            self.assertTrue(st.has_message_checkpoints("primary"))
+            self.assertFalse(st.has_message_checkpoints("sec_9"))
 
 
 if __name__ == "__main__":

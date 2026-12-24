@@ -1,8 +1,4 @@
-"""بوت بسيط ومستقر: مراقبة المجموعات وإرسال تنبيه الطلب فورًا.
-
-لا عملاء، لا اشتراكات، لا تدريب، لا تحديث تلقائي، لا مسح تعويضي.
-القائمة: الحالة، إيقاف/تشغيل فقط.
-"""
+"""بوت مراقبة المجموعات: مالك + عملاء باشتراك يدوي، جمل مخصصة، تنبيه فوري."""
 from __future__ import annotations
 
 import asyncio
@@ -17,9 +13,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 STATE_FILE = ROOT / "simple_state.json"
+CLIENTS_FILE = ROOT / "clients.json"
 STATUS_FILE = ROOT / "logs" / "status.json"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("simple-bot")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 _SERVICES = (
     "واجب|واجبات|تكليف|تكاليف|مشروع|مشاريع|بحث|ابحاث|تقرير|تقارير|"
@@ -57,6 +55,26 @@ def is_request(text: str) -> bool:
     return bool(_SERVICE_RE.search(t) and _REQUEST_RE.search(t))
 
 
+
+def load_clients() -> dict:
+    try: return json.loads(CLIENTS_FILE.read_text(encoding="utf-8"))
+    except Exception: return {}
+
+def save_clients(data: dict) -> None:
+    CLIENTS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+def phrase_match(text: str, phrases: list) -> bool:
+    t = normalize(text); tt = set(t.split())
+    if len(tt) < 3: return False
+    for ph in phrases or []:
+        n = normalize(ph); pt = set(n.split())
+        if len(pt) >= 3 and (n in t or len(tt & pt) / max(len(pt),1) >= 0.6):
+            return True
+    return False
+
+def is_active(rec: dict) -> bool:
+    return bool(rec and rec.get("expires",0) > time.time())
+
 def load_paused() -> bool:
     try:
         return bool(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("paused"))
@@ -83,7 +101,22 @@ def menu_markup(paused: bool) -> dict:
     return {"inline_keyboard": [
         [{"text": "الحالة", "callback_data": "status"},
          {"text": toggle, "callback_data": "toggle"}],
-        [{"text": "تجربة تنبيه", "callback_data": "test"}]]}
+        [{"text": "إضافة جملة", "callback_data": "addphrase"},
+         {"text": "جملي", "callback_data": "myphrases"}],
+        [{"text": "العملاء", "callback_data": "clients"},
+         {"text": "تجربة تنبيه", "callback_data": "test"}]]}
+
+def client_menu(rec: dict) -> dict:
+    if not is_active(rec):
+        return {"inline_keyboard": [[{"text": "طلب تفعيل الاشتراك", "callback_data": "reqact"}]]}
+    mute = "إلغاء الكتم" if rec.get("muted_until",0) > time.time() else "كتم ساعة"
+    return {"inline_keyboard": [
+        [{"text": "الحالة", "callback_data": "status"},
+         {"text": "ربط حسابي", "callback_data": "link"}],
+        [{"text": "إضافة جملة", "callback_data": "addphrase"},
+         {"text": "جملي", "callback_data": "myphrases"}],
+        [{"text": mute, "callback_data": "mute"},
+         {"text": "تجربة تنبيه", "callback_data": "test"}]]}
 
 
 def status_text(connected: int, total: int, paused: bool) -> str:
@@ -104,15 +137,20 @@ class SimpleBot:
         self.owner_id = os.getenv("ALERT_BOT_CHAT_ID", "").strip() or None
         self.paused = load_paused()
         self.clients: list = []
+        self.by_user: dict[str, object] = {}
+        self.store: dict = load_clients()
+        self.flow: dict[str, dict] = {}
         self.connected = 0
         self._seen: set[tuple[int, int]] = set()
         self._http = None
 
-    async def send(self, text: str, markup: dict | None = None) -> bool:
-        if not self.bot_token or not self.owner_id:
+    async def send(self, text: str, markup: dict | None = None, chat_id=None) -> bool:
+        target = chat_id or self.owner_id
+        if not self.bot_token or not target:
             log.warning("لا يوجد بوت تنبيهات/مالك بعد")
             return False
-        payload = {"chat_id": self.owner_id, "text": text, "parse_mode": "HTML"}
+        payload = {"chat_id": target, "text": text, "parse_mode": "HTML",
+                   "disable_web_page_preview": True}
         if markup:
             payload["reply_markup"] = markup
         for attempt in range(3):
@@ -142,6 +180,9 @@ class SimpleBot:
                 r = await self._http.get(
                     f"https://api.telegram.org/bot{self.bot_token}/getUpdates",
                     params={"offset": offset, "timeout": 25}, timeout=35)
+                if r.status_code != 200:
+                    log.warning("getUpdates HTTP %s", r.status_code)
+                    await asyncio.sleep(delay); delay=min(delay*2,30); continue
                 delay = 2
                 for upd in r.json().get("result", []):
                     offset = upd["update_id"] + 1
@@ -152,27 +193,167 @@ class SimpleBot:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30)
 
+    def rec(self, uid: str) -> dict:
+        return self.store.setdefault(uid, {"phrases": [], "expires": 0})
+
+    def phrases_for(self, uid: str) -> list:
+        return self.rec(uid).get("phrases", [])
+
     async def handle_update(self, upd: dict) -> None:
         msg = upd.get("message") or {}
         cb = upd.get("callback_query") or {}
+        frm = msg.get("from") or cb.get("from") or {}
+        uid = str(frm.get("id", ""))
         chat_id = str((msg.get("chat") or (cb.get("message") or {}).get("chat") or {}).get("id", ""))
-        if self.owner_id and chat_id != str(self.owner_id):
+        if not uid or chat_id != uid:
+            return
+        is_owner = self.owner_id and uid == str(self.owner_id)
+        rec = self.rec(uid)
+        if frm.get("first_name"):
+            rec["name"] = frm["first_name"]
+        text = (msg.get("text") or "").strip()
+        # خطوات إدخال: جملة / هاتف / رمز / كلمة تحقق
+        if text and uid in self.flow:
+            await self.handle_flow(uid, text, msg, is_owner)
             return
         if cb:
             await self.answer_callback(cb.get("id", ""))
-            if cb.get("data") == "toggle":
+            data = cb.get("data", "")
+            if is_owner and data.startswith(("act:", "rej:")):
+                cid = data.split(":", 1)[1]
+                if data.startswith("act:"):
+                    r = self.rec(cid)
+                    r["expires"] = int(time.time()) + 30 * 86400
+                    r["reminded"] = []
+                    save_clients(self.store)
+                    await self.send("<b>تم تفعيل اشتراكك 30 يومًا</b>\nاضغط «ربط حسابي» لبدء المراقبة.",
+                                    client_menu(r), chat_id=cid)
+                    await self.send(f"تم تفعيل العميل {cid} لمدة 30 يومًا.", menu_markup(self.paused))
+                else:
+                    await self.send("تم رفض طلب التفعيل.", client_menu(self.rec(cid)), chat_id=cid)
+                return
+            if data == "reqact" and not is_owner:
+                name = html.escape(rec.get("name", "عميل"))
+                await self.send("وصل طلبك، بانتظار تفعيل المالك.", client_menu(rec), chat_id=uid)
+                await self.send(f"<b>طلب تفعيل جديد</b>\n{name} ({uid})",
+                                {"inline_keyboard": [[
+                                    {"text": "تفعيل 30 يوم", "callback_data": f"act:{uid}"},
+                                    {"text": "رفض", "callback_data": f"rej:{uid}"}]]})
+                return
+            if data == "clients" and is_owner:
+                lines = []
+                for cid, r in self.store.items():
+                    if cid == str(self.owner_id):
+                        continue
+                    left = max(0, int((r.get("expires", 0) - time.time()) // 86400))
+                    lines.append(f"{html.escape(r.get('name','عميل'))} ({cid}): {'مفعّل، باقي '+str(left)+' يوم' if is_active(r) else 'غير مفعّل'}")
+                await self.send("<b>العملاء</b>\n" + ("\n".join(lines) or "لا عملاء بعد."),
+                                menu_markup(self.paused))
+                return
+            if data == "addphrase" and (is_owner or is_active(rec)):
+                self.flow[uid] = {"step": "phrase"}
+                await self.send("اكتب جملة طلب كاملة، مثال: ابغى أحد يسوي لي بحث تخرج",
+                                chat_id=uid)
+                return
+            if data == "myphrases":
+                ph = self.phrases_for(uid)
+                await self.send("<b>جملي</b>\n" + ("\n".join("• " + html.escape(x) for x in ph) or "لا جمل بعد."),
+                                menu_markup(self.paused) if is_owner else client_menu(rec), chat_id=uid)
+                return
+            if data == "link" and is_active(rec):
+                self.flow[uid] = {"step": "phone"}
+                await self.send("اكتب رقم هاتف حسابك بصيغة دولية، مثال: +9665xxxxxxxx", chat_id=uid)
+                return
+            if data == "mute" and is_active(rec):
+                rec["muted_until"] = 0 if rec.get("muted_until", 0) > time.time() else int(time.time()) + 3600
+                save_clients(self.store)
+                await self.send("تم الكتم ساعة." if rec["muted_until"] else "تم إلغاء الكتم.",
+                                client_menu(rec), chat_id=uid)
+                return
+            if data == "toggle" and is_owner:
                 self.paused = not self.paused
                 save_paused(self.paused)
                 write_status(self.connected, len(self.clients), self.paused)
-            if cb.get("data") == "test":
+            if data == "test" and (is_owner or is_active(rec)):
                 await self.send("<b>تنبيه تجريبي</b>\nالبوت يرسل التنبيهات بشكل صحيح.",
-                                menu_markup(self.paused))
+                                menu_markup(self.paused) if is_owner else client_menu(rec), chat_id=uid)
                 return
-            await self.send(status_text(self.connected, len(self.clients), self.paused),
-                            menu_markup(self.paused))
-        elif (msg.get("text") or "").strip() in ("/start", "/menu", "القائمة"):
-            await self.send(status_text(self.connected, len(self.clients), self.paused),
-                            menu_markup(self.paused))
+            # الحالة
+            if is_owner:
+                await self.send(status_text(self.connected, len(self.clients), self.paused),
+                                menu_markup(self.paused))
+            else:
+                await self.send(self.client_status(uid), client_menu(rec), chat_id=uid)
+        elif text in ("/start", "/menu", "القائمة"):
+            if is_owner:
+                await self.send(status_text(self.connected, len(self.clients), self.paused),
+                                menu_markup(self.paused))
+            else:
+                await self.send(self.client_status(uid), client_menu(rec), chat_id=uid)
+
+    def client_status(self, uid: str) -> str:
+        rec = self.rec(uid)
+        if not is_active(rec):
+            return "<b>مراقبة المجموعات</b>\nاشتراكك غير مفعّل بعد. اضغط «طلب تفعيل الاشتراك»."
+        left = max(0, int((rec["expires"] - time.time()) // 86400))
+        linked = "مربوط" if uid in self.by_user else "غير مربوط"
+        today = rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0
+        return (f"<b>مراقبة المجموعات</b>\nالاشتراك: مفعّل، باقي {left} يوم\n"
+                f"حسابك: {linked}\nتنبيهات اليوم: {today}")
+
+    async def handle_flow(self, uid: str, text: str, msg: dict, is_owner: bool) -> None:
+        flow = self.flow[uid]
+        rec = self.rec(uid)
+        menu = menu_markup(self.paused) if is_owner else client_menu(rec)
+        if flow["step"] == "phrase":
+            if len(text.split()) < 3:
+                await self.send("اكتب جملة كاملة من 3 كلمات على الأقل.", chat_id=uid); return
+            rec.setdefault("phrases", []).append(text[:200])
+            save_clients(self.store); self.flow.pop(uid, None)
+            await self.send("تمت إضافة الجملة ✅", menu, chat_id=uid); return
+        if flow["step"] == "phone":
+            phone = re.sub(r"[^+0-9]", "", text)
+            if len(phone) < 9:
+                await self.send("الرقم غير صحيح، اكتبه بصيغة دولية.", chat_id=uid); return
+            try:
+                client = self.make_client(ROOT / "accounts" / f"client_{uid}.session")
+                await asyncio.wait_for(client.connect(), timeout=45)
+                sent = await client.send_code_request(phone)
+                flow.update(step="code", phone=phone, hash=sent.phone_code_hash, client=client)
+                await self.send("وصلك رمز في Telegram، اكتبه هنا.", chat_id=uid)
+            except Exception as exc:
+                self.flow.pop(uid, None)
+                await self.send(f"تعذّر إرسال الرمز ({type(exc).__name__}). جرّب «ربط حسابي» من جديد.",
+                                client_menu(rec), chat_id=uid)
+            return
+        if flow["step"] in ("code", "password"):
+            client = flow["client"]
+            try:
+                if flow["step"] == "code":
+                    await client.sign_in(flow["phone"], text.replace(" ", ""),
+                                         phone_code_hash=flow["hash"])
+                else:
+                    await self.delete_msg(uid, msg.get("message_id"))
+                    await client.sign_in(password=text)
+            except Exception as exc:
+                if type(exc).__name__ == "SessionPasswordNeededError":
+                    flow["step"] = "password"
+                    await self.send("حسابك فيه تحقق بخطوتين. اكتب كلمة المرور هنا وستُحذف رسالتك فورًا.",
+                                    chat_id=uid); return
+                self.flow.pop(uid, None)
+                await self.send(f"لم يكتمل الربط ({type(exc).__name__}). جرّب من جديد.",
+                                client_menu(rec), chat_id=uid); return
+            self.flow.pop(uid, None)
+            await self.attach_client(uid, client)
+            await self.send("<b>تم ربط حسابك ✅</b>\nالمراقبة تعمل الآن على مجموعاتك.",
+                            client_menu(rec), chat_id=uid)
+
+    async def delete_msg(self, chat_id: str, message_id) -> None:
+        try:
+            await self._http.post(f"https://api.telegram.org/bot{self.bot_token}/deleteMessage",
+                                  json={"chat_id": chat_id, "message_id": message_id}, timeout=15)
+        except Exception:
+            pass
 
     def session_paths(self) -> list[Path]:
         paths: list[Path] = []
@@ -181,7 +362,8 @@ class SimpleBot:
             paths.append(primary)
         accounts = ROOT / "accounts"
         if accounts.is_dir():
-            paths += sorted(accounts.glob("*.session"))
+            paths += [x for x in sorted(accounts.glob("*.session"))
+                      if not x.name.startswith("client_")]
         seen, out = set(), []
         for p in paths:
             if p.resolve() not in seen:
@@ -189,11 +371,38 @@ class SimpleBot:
                 out.append(p)
         return out
 
-    async def _connect_one(self, path: Path):
-        from telethon import TelegramClient, events
-        client = TelegramClient(str(path.with_suffix("")), self.api_id, self.api_hash,
-                                auto_reconnect=True, connection_retries=5,
-                                retry_delay=3, timeout=20)
+    def make_client(self, path: Path):
+        from telethon import TelegramClient
+        path.parent.mkdir(exist_ok=True)
+        proxy = None
+        proxy_url = os.getenv("https_proxy") or os.getenv("HTTPS_PROXY")
+        if proxy_url:
+            from urllib.parse import unquote, urlparse
+            u = urlparse(proxy_url)
+            if u.hostname and u.port:
+                proxy = ("http", u.hostname, u.port, True,
+                         unquote(u.username or ""), unquote(u.password or ""))
+        return TelegramClient(str(path.with_suffix("")), self.api_id, self.api_hash,
+                              auto_reconnect=True, connection_retries=5,
+                              retry_delay=3, timeout=20, proxy=proxy)
+
+    async def attach_client(self, uid: str, client) -> None:
+        from telethon import events
+        old = self.by_user.get(uid)
+        if old is not None and old is not client:
+            try: await old.disconnect()
+            except Exception: pass
+        self.by_user[uid] = client
+        if client not in self.clients:
+            self.clients.append(client)
+        client.add_event_handler(
+            lambda e, u=uid: self.on_message(e, u), events.NewMessage(incoming=True))
+        asyncio.create_task(client.run_until_disconnected())
+        self.connected = len(self.by_user)
+        write_status(self.connected, max(len(self.by_user),1), self.paused)
+
+    async def _connect_one(self, path: Path, uid: str | None = None):
+        client = self.make_client(path)
         try:
             await asyncio.wait_for(client.connect(), timeout=45)
             if not await client.is_user_authorized():
@@ -203,7 +412,6 @@ class SimpleBot:
             me = await client.get_me()
             if not self.owner_id:
                 self.owner_id = str(me.id)
-            client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
             log.info("حساب متصل: %s", path.name)
             return client
         except Exception as exc:
@@ -215,20 +423,34 @@ class SimpleBot:
             return None
 
     async def connect_accounts(self) -> None:
-        # اتصال الحسابات بالتوازي: بدء أسرع، وحساب بطيء لا يعطّل الباقي
-        results = await asyncio.gather(
-            *(self._connect_one(p) for p in self.session_paths()))
-        self.clients = [c for c in results if c is not None]
-        self.connected = len(self.clients)
-        write_status(self.connected, len(self.clients), self.paused)
+        owner_paths = self.session_paths()
+        jobs = [(str(self.owner_id or "owner"), owner_paths[0])] if owner_paths else []
+        for uid, rec in self.store.items():
+            if uid != str(self.owner_id) and is_active(rec):
+                path = ROOT / "accounts" / f"client_{uid}.session"
+                if path.exists():
+                    jobs.append((uid, path))
+        async def one(uid, path):
+            client = await self._connect_one(path, uid)
+            if client is not None:
+                real_uid = str(self.owner_id) if uid == "owner" else uid
+                await self.attach_client(real_uid, client)
+            return client
+        await asyncio.gather(*(one(u, p) for u, p in jobs))
+        self.connected = len(self.by_user)
+        write_status(self.connected, max(len(jobs), 1), self.paused)
 
-    async def on_message(self, event) -> None:
-        if self.paused or not (event.is_group or event.is_channel):
+    async def on_message(self, event, uid: str | None = None) -> None:
+        uid = uid or str(self.owner_id)
+        rec = self.rec(uid)
+        if uid != str(self.owner_id) and (not is_active(rec) or rec.get('muted_until',0) > time.time()):
+            return
+        if (uid == str(self.owner_id) and self.paused) or not (event.is_group or event.is_channel):
             return
         text = event.raw_text or ""
-        if not is_request(text):
+        if not (is_request(text) or phrase_match(text, self.phrases_for(uid))):
             return
-        key = (event.chat_id, event.id)
+        key = (uid, event.chat_id, event.id)
         if key in self._seen:
             return
         self._seen.add(key)
@@ -250,8 +472,21 @@ class SimpleBot:
                  f"المجموعة: {group}\n"
                  f"المرسل: {who}\n\n"
                  f"{html.escape(text[:800])}{link}")
+        day = time.strftime("%F")
+        if rec.get("day") != day:
+            rec["day"], rec["alerts"] = day, 0
+        rec["alerts"] = rec.get("alerts", 0) + 1
+        save_clients(self.store)
+        markup = {"inline_keyboard": [[
+            {"text": "نسخ الطلب", "copy_text": {"text": text[:256]}}]]}
         # لا نعطّل استقبال الرسائل التالية بانتظار الإرسال
-        asyncio.create_task(self.send(alert))
+        asyncio.create_task(self.send(alert, markup, chat_id=uid))
+
+    async def retry_accounts(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            if str(self.owner_id) not in self.by_user:
+                await self.connect_accounts()
 
     async def watchdog(self) -> None:
         while True:
@@ -265,19 +500,48 @@ class SimpleBot:
                     return 0
             alive = sum(await asyncio.gather(*(revive(c) for c in self.clients)))
             self.connected = alive
-            write_status(alive, len(self.clients), self.paused)
+            write_status(alive, max(len(self.by_user),1), self.paused)
+            await self.check_subscriptions()
+
+    async def check_subscriptions(self) -> None:
+        changed = False
+        for uid, rec in list(self.store.items()):
+            if uid == str(self.owner_id) or not rec.get("expires"):
+                continue
+            left = rec["expires"] - time.time()
+            reminded = rec.setdefault("reminded", [])
+            for days in (3, 1):
+                if 0 < left <= days * 86400 and days not in reminded:
+                    reminded.append(days); changed = True
+                    await self.send(f"تنبيه: اشتراكك ينتهي بعد {days} يوم تقريبًا.",
+                                    client_menu(rec), chat_id=uid)
+            if left <= 0 and uid in self.by_user:
+                client = self.by_user.pop(uid)
+                if client in self.clients:
+                    self.clients.remove(client)
+                try: await client.disconnect()
+                except Exception: pass
+                await self.send("انتهى اشتراكك وتوقفت المراقبة. جدّد من المالك للمتابعة.",
+                                client_menu(rec), chat_id=uid)
+        if changed:
+            save_clients(self.store)
 
     async def run(self) -> None:
         import httpx
         if not self.api_id or not self.api_hash or not self.bot_token:
             raise SystemExit("ناقص API_ID أو API_HASH أو ALERT_BOT_TOKEN في .env")
-        self._http = httpx.AsyncClient(trust_env=False)
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = "localhost,127.0.0.1"
+        self._http = httpx.AsyncClient(trust_env=True)
+        try:
+            await self._http.post(
+                f"https://api.telegram.org/bot{self.bot_token}/setMyCommands",
+                json={"commands": [{"command": "start", "description": "القائمة الرئيسية"}]},
+                timeout=15)
+        except Exception:
+            pass
         await self.connect_accounts()
-        if not self.clients:
-            raise SystemExit("لا حسابات متصلة — تحقق من الجلسات والنت")
         log.info("البوت يعمل: %s حساب", self.connected)
-        await asyncio.gather(self.poll_bot(), self.watchdog(),
-                             *(c.run_until_disconnected() for c in self.clients))
+        await asyncio.gather(self.poll_bot(), self.watchdog(), self.retry_accounts())
 
 
 def selftest() -> int:
@@ -294,7 +558,13 @@ def selftest() -> int:
     assert not is_request("https://t.me/example")
     assert "الحالة" in status_text(2, 2, False)
     assert menu_markup(False)["inline_keyboard"][0][1]["text"] == "إيقاف المراقبة"
-    assert menu_markup(True)["inline_keyboard"][1][0]["callback_data"] == "test"
+    assert menu_markup(True)["inline_keyboard"][2][1]["callback_data"] == "test"
+    assert phrase_match("ابغى أحد يسوي لي بحث تخرج ضروري", ["ابغى أحد يسوي لي بحث تخرج"])
+    assert not phrase_match("سلام عليكم كيف الحال اليوم", ["ابغى أحد يسوي لي بحث تخرج"])
+    assert is_active({"expires": time.time() + 100})
+    assert not is_active({"expires": time.time() - 100})
+    assert client_menu({"expires": 0})["inline_keyboard"][0][0]["callback_data"] == "reqact"
+    assert client_menu({"expires": time.time()+9999})["inline_keyboard"][0][1]["callback_data"] == "link"
     print("selftest ok")
     return 0
 

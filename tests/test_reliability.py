@@ -121,6 +121,9 @@ class TestMultiAccountReliability(unittest.TestCase):
             return True, ""
 
         app._connect_secondary_row = fake_connect  # type: ignore[method-assign]
+        # Weak network: first slow probes keep the account; the third
+        # consecutive failure proves a dead socket and reconnects.
+        app.accounts["sec_2"].probe_failures = 2
         asyncio.run(app._supervise_accounts())
         self.assertFalse(dead.connected)
         self.assertEqual(calls, [2])

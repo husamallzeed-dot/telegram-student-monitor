@@ -56,14 +56,20 @@ ROOT = Path(__file__).resolve().parent
 CATCHUP_WINDOW = timedelta(days=7)
 CATCHUP_MAX_DIALOGS = 1000
 CATCHUP_MAX_MESSAGES_PER_CHAT = 20000
-CATCHUP_PAGE_SIZE = 500
+CATCHUP_PAGE_SIZE = 200
 CATCHUP_TIMEOUT_SECONDS = 600
-CATCHUP_PARALLEL_CHATS = 4
-CATCHUP_PARALLEL_ACCOUNTS = 3
+CATCHUP_PARALLEL_CHATS = 3
+CATCHUP_PARALLEL_ACCOUNTS = 2
 CATCHUP_RECENT_WINDOW = timedelta(hours=2)
 # Brief reorder grace: while chats still scan, wait this long for a
 # fresher request to surface before sending an older one.
 CATCHUP_REORDER_SECONDS = 0.35
+# Weak-network flapping must not spam "انفصل/رجع الاتصال": only a stop
+# this long is worth a notice. Short drops recover silently + catch up.
+CONNECTION_NOTICE_AFTER = timedelta(minutes=3)
+# A probe failure alone does not prove a dead socket on a weak network.
+PROBE_FAILURES_BEFORE_DISCONNECT = 3
+PROBE_INTERVAL_SECONDS = 60
 
 
 def setup_logging(level_name: str) -> None:
@@ -199,9 +205,13 @@ class StudentMonitorApp:
             session,
             settings.api_id,
             settings.api_hash,
-            connection_retries=5,
+            connection_retries=10,
+            request_retries=5,
             retry_delay=1,
             auto_reconnect=True,
+            timeout=20,
+            flood_sleep_threshold=30,
+            entity_cache_limit=1000,
         )
         self.notifier = AlertNotifier(self.client, settings)
         self.bot_controller: AlertBotController | None = (
@@ -225,6 +235,9 @@ class StudentMonitorApp:
         self._previous_alive_at = ""
         self._last_alive_at = ""
         self._startup_catchup_scheduled = False
+        self._flushing_pending_alerts = False
+        self._connection_check_task: asyncio.Task | None = None
+        self._update_check_task: asyncio.Task | None = None
         self._load_connection_monitor()
 
         # Runtime activity metrics
@@ -650,6 +663,42 @@ class StudentMonitorApp:
         except Exception as exc:
             logger.warning("تعذر بدء التحديث التلقائي: %s", exc)
 
+    async def flush_pending_alerts(self) -> int:
+        """Send queued alerts newest-first; stop at first network failure
+        so a weak network is not hammered. Returns how many were sent."""
+        if getattr(self, "_flushing_pending_alerts", False):
+            return 0
+        due_fn = getattr(self.storage, "due_pending_alerts", None)
+        if due_fn is None:
+            return 0
+        self._flushing_pending_alerts = True
+        sent = 0
+        try:
+            for item in due_fn(limit=20):
+                ok = await self.notifier.send_bot_message(
+                    item["html_text"],
+                    reply_markup=item.get("reply_markup"),
+                    chat_id=item["target_chat_id"],
+                )
+                if ok:
+                    self.storage.delete_pending_alert(int(item["id"]))
+                    sent += 1
+                    continue
+                if getattr(self.notifier, "last_error_kind", "") == "permanent":
+                    # Bad chat/token will never succeed; do not poison queue.
+                    logger.warning("حذف تنبيه معلّق غير قابل للإرسال: %s", item["dedupe_key"])
+                    self.storage.delete_pending_alert(int(item["id"]))
+                    continue
+                attempts = int(item.get("attempts") or 0)
+                delay = min(120.0, 5.0 * (2 ** min(attempts, 4)))
+                self.storage.defer_pending_alert(int(item["id"]), delay, "network")
+                break
+        except Exception as exc:
+            logger.warning("تعذر إرسال التنبيهات المعلّقة: %s", exc)
+        finally:
+            self._flushing_pending_alerts = False
+        return sent
+
     async def _send_connection_notice(self, text: str) -> bool:
         if self.bot_controller is not None:
             try:
@@ -909,8 +958,8 @@ class StudentMonitorApp:
                 self._catchup_pending.pop(key, None)
                 self._last_missed_count = sent
                 duration = self._format_stop_duration(since, now)
-                # A quick restart with nothing missed needs no noise.
-                if sent or reason != "startup" or (now - since) >= timedelta(minutes=2):
+                # A short stop with nothing missed needs no noise.
+                if sent or (now - since) >= CONNECTION_NOTICE_AFTER:
                     lines.append(
                         f"📥 طلبات فائتة أثناء التوقف ({html.escape(acc.label)}): {sent}"
                         f" — مدة التوقف: {duration}"
@@ -967,30 +1016,51 @@ class StudentMonitorApp:
                     "label": label,
                     "connected": connected,
                     "since": "" if connected else now_iso,
+                    "notified": False,
                 }
                 if not first and not connected:
                     self._last_disconnect_at = now_iso
                     self._schedule_catchup(key, now, "offline")
-                    events.append(f"🔴 انفصل: {html.escape(label)} — {self._connection_time(now_iso)}")
                 continue
             was = bool(previous.get("connected"))
             previous["label"] = label
             if was and not connected:
                 previous["connected"] = False
                 previous["since"] = now_iso
+                previous["notified"] = False
                 self._last_disconnect_at = now_iso
                 self._schedule_catchup(key, now, "offline")
-                events.append(f"🔴 انفصل: {html.escape(label)} — {self._connection_time(now_iso)}")
+                # No notice yet: weak-network drops usually recover alone.
+            elif not connected:
+                since_dt = self._parse_iso(str(previous.get("since") or ""))
+                if (
+                    not previous.get("notified")
+                    and since_dt is not None
+                    and now - since_dt >= CONNECTION_NOTICE_AFTER
+                ):
+                    previous["notified"] = True
+                    events.append(
+                        f"🔴 انفصل من {self._format_stop_duration(since_dt, now)}: "
+                        f"{html.escape(label)} — {self._connection_time(str(previous.get('since') or now_iso))}"
+                    )
             elif not was and connected:
                 since = str(previous.get("since") or "")
+                since_dt = self._parse_iso(since)
+                long_stop = bool(
+                    previous.get("notified")
+                    or (since_dt is not None and now - since_dt >= CONNECTION_NOTICE_AFTER)
+                )
                 previous["connected"] = True
                 previous["since"] = ""
+                previous["notified"] = False
                 self._last_reconnect_at = now_iso
-                detail = f" (انفصل {self._connection_time(since)})" if since else ""
-                events.append(
-                    f"🟢 رجع الاتصال: {html.escape(label)} — {self._connection_time(now_iso)}{detail}"
-                )
+                if long_stop:
+                    detail = f" (انفصل {self._connection_time(since)})" if since else ""
+                    events.append(
+                        f"🟢 رجع الاتصال: {html.escape(label)} — {self._connection_time(now_iso)}{detail}"
+                    )
         self._connection_monitor_ready = True
+        await self.flush_pending_alerts()
         events.extend(await self._run_pending_catchups(targets, now))
         if events:
             connected_count = sum(
@@ -1066,6 +1136,10 @@ class StudentMonitorApp:
                 "last_disconnect_at": self._last_disconnect_at,
                 "last_reconnect_at": self._last_reconnect_at,
                 "connection_pending_notices": len(self._connection_pending),
+                "pending_alerts": (
+                    self.storage.pending_alert_count()
+                    if hasattr(self.storage, "pending_alert_count") else 0
+                ),
                 "last_alert_latency_ms": self.last_alert_latency_ms,
                 "last_alert_process_ms": self.last_alert_process_ms,
                 "accounts": self.accounts_status_snapshot(),
@@ -1302,14 +1376,35 @@ class StudentMonitorApp:
                     if not sent:
                         logger.warning("تعذر إرسال تنبيه المالك عبر بوت التنبيهات")
                 if not sent:
-                    # Do not let dedup/checkpoint bury an undelivered alert:
-                    # remove the record so catch-up retries it after return.
-                    try:
-                        self.storage.delete_alert(alert_id)
-                    except Exception:
-                        pass
-                    acc.alerts_caught = max(0, acc.alerts_caught - 1)
-                    return False
+                    # Weak network: keep the alert record (dedup) and queue
+                    # delivery durably; it goes out newest-first as soon as
+                    # the network improves, even after a restart.
+                    target = (
+                        str(acc.owner_telegram_id)
+                        if acc.owner_telegram_id
+                        else str(getattr(self.notifier, "alert_bot_chat_id", "") or self.me_id or "")
+                    )
+                    queued = False
+                    if target and getattr(self.notifier, "last_error_kind", "") != "permanent":
+                        try:
+                            self.storage.enqueue_pending_alert(
+                                dedupe_key=f"alert:{alert_id}",
+                                target_chat_id=target,
+                                html_text=alert_html,
+                                reply_markup=markup,
+                                created_at=getattr(event, "date", None),
+                            )
+                            queued = True
+                        except Exception:
+                            queued = False
+                    if not queued:
+                        try:
+                            self.storage.delete_alert(alert_id)
+                        except Exception:
+                            pass
+                        acc.alerts_caught = max(0, acc.alerts_caught - 1)
+                        return False
+                    logger.info("تنبيه محفوظ في قائمة الانتظار لضعف النت: %s", alert_id)
                 checkpoint_ok = True
                 self.last_alert_process_ms = round((time.monotonic() - received_mono) * 1000, 1)
                 event_date = getattr(event, "date", None)
@@ -1610,9 +1705,13 @@ class StudentMonitorApp:
             session_base,
             self.settings.api_id,
             self.settings.api_hash,
-            connection_retries=5,
+            connection_retries=10,
+            request_retries=5,
             retry_delay=1,
             auto_reconnect=True,
+            timeout=20,
+            flood_sleep_threshold=30,
+            entity_cache_limit=1000,
         )
         try:
             # A single stuck account must not block every other account.
@@ -1679,11 +1778,16 @@ class StudentMonitorApp:
         if not acc.client.is_connected():
             return False
         now = time.monotonic()
-        if now - acc.last_probe_monotonic < 45:
+        # Messages arriving prove the socket is alive; do not spend
+        # weak-network bandwidth probing, and never flap a live account.
+        if acc.last_message_monotonic and now - acc.last_message_monotonic < 120:
+            acc.probe_failures = 0
+            return True
+        if now - acc.last_probe_monotonic < PROBE_INTERVAL_SECONDS:
             return True
         acc.last_probe_monotonic = now
         try:
-            me = await asyncio.wait_for(acc.client.get_me(), timeout=15)
+            me = await asyncio.wait_for(acc.client.get_me(), timeout=25)
             if me is None:
                 raise ConnectionError("لم يرد تيليجرام على فحص الاتصال")
             acc.probe_failures = 0
@@ -1691,12 +1795,19 @@ class StudentMonitorApp:
             return True
         except Exception as exc:
             acc.probe_failures += 1
-            acc.last_error = f"انقطع الاتصال: {exc}"
+            acc.last_error = f"ضعف الاتصال: {exc}"
+            if acc.probe_failures < PROBE_FAILURES_BEFORE_DISCONNECT:
+                # One slow probe on a weak network is not a dead socket.
+                logger.info(
+                    "فحص اتصال «%s» بطيء (%d/%d) — يبقى متصلًا.",
+                    acc.label, acc.probe_failures, PROBE_FAILURES_BEFORE_DISCONNECT,
+                )
+                return True
             logger.warning(
-                "فحص اتصال الحساب «%s» فشل (%s) — سيُعاد ربطه تلقائيًا.",
-                acc.label,
-                exc,
+                "فحص اتصال الحساب «%s» فشل %d مرات (%s) — سيُعاد ربطه تلقائيًا.",
+                acc.label, acc.probe_failures, exc,
             )
+            acc.probe_failures = 0
             try:
                 await asyncio.wait_for(acc.client.disconnect(), timeout=10)
             except Exception:
@@ -1838,7 +1949,7 @@ class StudentMonitorApp:
                         primary.next_reconnect_monotonic = 0.0
                     else:
                         primary.reconnect_attempts += 1
-                        delay = min(30, 2 * (2 ** min(primary.reconnect_attempts - 1, 4)))
+                        delay = min(30, 1 * (2 ** min(primary.reconnect_attempts - 1, 5)))
                         primary.next_reconnect_monotonic = time.monotonic() + delay
                         logger.warning("%s (محاولة أخرى بعد %ds)", reason, delay)
                     continue
@@ -1847,7 +1958,7 @@ class StudentMonitorApp:
                 else:
                     attempts, _ = self._account_retry_state.get(key, (0, 0.0))
                     attempts += 1
-                    delay = min(30, 2 * (2 ** min(attempts - 1, 4)))
+                    delay = min(30, 1 * (2 ** min(attempts - 1, 5)))
                     self._account_retry_state[key] = (
                         attempts,
                         time.monotonic() + delay,
@@ -1865,8 +1976,18 @@ class StudentMonitorApp:
             try:
                 self.write_heartbeat()
                 await asyncio.wait_for(self._supervise_accounts(), timeout=120)
-                await self.check_connection_changes()
-                await self.maybe_check_for_update()
+                # Queued alerts first; catch-up scan and update check run
+                # in the background so a weak network cannot stall the
+                # supervisor, heartbeat, or reconnects for minutes.
+                await self.flush_pending_alerts()
+                if self._connection_check_task is None or self._connection_check_task.done():
+                    self._connection_check_task = asyncio.create_task(
+                        self.check_connection_changes()
+                    )
+                if self._update_check_task is None or self._update_check_task.done():
+                    self._update_check_task = asyncio.create_task(
+                        self.maybe_check_for_update()
+                    )
                 self.write_heartbeat()
                 # 1. Auto-resume timed pause if expired
                 until = self.storage.get_pause_until()
@@ -2009,7 +2130,18 @@ class StudentMonitorApp:
             self.notifier.set_alert_bot_chat_id(effective_chat_id)
             self.bot_controller.set_owner_chat_id(effective_chat_id)
 
-            banner_ok, bot_username = await self.bot_controller.send_startup_banner()
+            previous_alive = self._parse_iso(self._previous_alive_at)
+            long_stop = (
+                previous_alive is None
+                or datetime.now(timezone.utc) - previous_alive >= timedelta(minutes=10)
+            )
+            if long_stop:
+                banner_ok, bot_username = await self.bot_controller.send_startup_banner()
+            else:
+                # Quick restart (update/crash loop): no repeated
+                # "يعمل الآن" banner; monitoring simply continues.
+                await self.bot_controller.register_commands()
+                banner_ok, bot_username = True, ""
             if banner_ok and self.account_warnings:
                 warn_lines = "\n".join(f"• {html.escape(w)}" for w in self.account_warnings)
                 await self.bot_controller.send(

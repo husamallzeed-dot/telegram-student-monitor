@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import stat
@@ -162,6 +163,27 @@ class AlertStorage:
                 )
                 """
             )
+            # Durable outbox: alerts that could not be sent on a weak
+            # network survive restarts and are retried newest-first.
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dedupe_key TEXT NOT NULL UNIQUE,
+                    target_chat_id TEXT NOT NULL,
+                    html_text TEXT NOT NULL,
+                    reply_markup TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TEXT NOT NULL,
+                    last_error TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pending_alerts_due "
+                "ON pending_alerts(next_attempt_at, created_at DESC)"
+            )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS alert_feedback (
@@ -287,6 +309,68 @@ class AlertStorage:
             (str(account_key),),
         ).fetchone()
         return row is not None
+
+    # --- Durable pending-alert outbox (weak-network delivery) ---
+    def enqueue_pending_alert(
+        self, *, dedupe_key: str, target_chat_id: str | int,
+        html_text: str, reply_markup: dict[str, Any] | None = None,
+        created_at: datetime | None = None,
+    ) -> bool:
+        """Queue once per dedupe_key. True if newly queued."""
+        now = (created_at or datetime.now(timezone.utc)).isoformat()
+        with self._conn:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO pending_alerts"
+                "(dedupe_key,target_chat_id,html_text,reply_markup,created_at,next_attempt_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (str(dedupe_key), str(target_chat_id), html_text,
+                 json.dumps(reply_markup, ensure_ascii=False) if reply_markup else "",
+                 now, now),
+            )
+            return cur.rowcount > 0
+
+    def due_pending_alerts(self, limit: int = 20, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Due alerts, newest first (freshest customer first)."""
+        stamp = (now or datetime.now(timezone.utc)).isoformat()
+        rows = self._conn.execute(
+            "SELECT * FROM pending_alerts WHERE next_attempt_at<=? "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (stamp, max(1, int(limit))),
+        ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["reply_markup"] = json.loads(item["reply_markup"]) if item["reply_markup"] else None
+            except (TypeError, ValueError):
+                item["reply_markup"] = None
+            out.append(item)
+        return out
+
+    def pending_alert_count(self) -> int:
+        row = self._conn.execute("SELECT COUNT(*) FROM pending_alerts").fetchone()
+        return int(row[0]) if row else 0
+
+    def delete_pending_alert(self, pending_id: int) -> bool:
+        with self._conn:
+            cur = self._conn.execute("DELETE FROM pending_alerts WHERE id=?", (int(pending_id),))
+            return cur.rowcount > 0
+
+    def defer_pending_alert(self, pending_id: int, delay_seconds: float, error: str = "") -> int:
+        """Record a failed attempt; short graduated retry. Returns attempts."""
+        row = self._conn.execute(
+            "SELECT attempts FROM pending_alerts WHERE id=?", (int(pending_id),)
+        ).fetchone()
+        if row is None:
+            return 0
+        attempts = int(row[0]) + 1
+        nxt = (datetime.now(timezone.utc) + timedelta(seconds=max(1.0, delay_seconds))).isoformat()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE pending_alerts SET attempts=?, next_attempt_at=?, last_error=? WHERE id=?",
+                (attempts, nxt, str(error)[:200], int(pending_id)),
+            )
+        return attempts
 
     def delete_alert(self, alert_id: int) -> bool:
         with self._conn:

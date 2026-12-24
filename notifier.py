@@ -118,6 +118,9 @@ class AlertNotifier:
         self.settings = settings
         self.alert_bot_chat_id = settings.alert_bot_chat_id.strip()
         self._http: httpx.AsyncClient | None = None
+        self.consecutive_failures = 0
+        # 'network' (retry/queue) vs 'permanent' (bad chat/token: drop).
+        self.last_error_kind = ""
 
     @property
     def use_alert_bot(self) -> bool:
@@ -126,11 +129,19 @@ class AlertNotifier:
     def set_alert_bot_chat_id(self, chat_id: str | int) -> None:
         self.alert_bot_chat_id = str(chat_id).strip()
 
+    def _timeout(self) -> httpx.Timeout:
+        # Weak network: give slow requests more time instead of failing
+        # fast and flapping; shrink back after a success.
+        read = min(30.0, 12.0 + 6.0 * self.consecutive_failures)
+        connect = min(12.0, 6.0 + 2.0 * self.consecutive_failures)
+        return httpx.Timeout(read, connect=connect)
+
     async def _get_http(self) -> httpx.AsyncClient:
         if self._http is None:
             self._http = httpx.AsyncClient(
-                timeout=httpx.Timeout(10.0, connect=5.0),
-                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                timeout=self._timeout(),
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+                headers={"Accept-Encoding": "gzip"},
             )
         return self._http
 
@@ -144,12 +155,16 @@ class AlertNotifier:
         if self.use_alert_bot:
             # Alerts belong in the alert bot. Retry the bot itself; never
             # silently divert to Saved Messages ("me") on a transient failure.
-            for attempt in range(3):
+            # Two quick tries only: on a weak network the durable outbox
+            # retries later instead of blocking monitoring here.
+            for attempt in range(2):
                 if await self._send_via_bot(html_text, reply_markup=reply_markup):
                     return True
-                if attempt < 2:
-                    await asyncio.sleep(1.5 * (attempt + 1))
-            logger.error("تعذر الإرسال عبر بوت التنبيهات بعد 3 محاولات؛ لن يُرسل للرسائل المحفوظة.")
+                if self.last_error_kind == "permanent":
+                    break
+                if attempt < 1:
+                    await asyncio.sleep(1.0)
+            logger.error("تعذر الإرسال عبر بوت التنبيهات؛ سيُحفظ في قائمة الانتظار.")
             if not self.settings.allow_saved_messages_fallback:
                 return False
         elif not self.settings.allow_saved_messages_fallback:
@@ -226,12 +241,21 @@ class AlertNotifier:
             payload["reply_markup"] = reply_markup
         try:
             http = await self._get_http()
-            resp = await http.post(url, json=payload)
+            resp = await http.post(url, json=payload, timeout=self._timeout())
             if resp.status_code == 200 and resp.json().get("ok"):
+                self.consecutive_failures = 0
+                self.last_error_kind = ""
                 return True
+            self.consecutive_failures += 1
+            self.last_error_kind = (
+                "network" if resp.status_code in (408, 429) or resp.status_code >= 500
+                else "permanent"
+            )
             logger.error("خطأ من Telegram Bot API (%s): %s", resp.status_code, resp.text)
             return False
         except Exception as exc:
+            self.consecutive_failures += 1
+            self.last_error_kind = "network"
             err_text = str(exc)
             if self.settings.alert_bot_token:
                 err_text = err_text.replace(self.settings.alert_bot_token, "***")

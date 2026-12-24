@@ -80,10 +80,12 @@ class TestConnectionMonitor(unittest.TestCase):
         app.accounts["primary"].client.connected = False
         asyncio.run(app.check_connection_changes(t0 + timedelta(minutes=1)))
         asyncio.run(app.check_connection_changes(t0 + timedelta(minutes=2)))
+        self.assertEqual(app.bot_controller.sent, [])  # short drop: silent
+        asyncio.run(app.check_connection_changes(t0 + timedelta(minutes=5)))
         self.assertEqual(len(app.bot_controller.sent), 1)
         self.assertIn("انفصل", app.bot_controller.sent[0])
         app.accounts["primary"].client.connected = True
-        asyncio.run(app.check_connection_changes(t0 + timedelta(minutes=5)))
+        asyncio.run(app.check_connection_changes(t0 + timedelta(minutes=6)))
         self.assertEqual(len(app.bot_controller.sent), 2)
         self.assertIn("رجع الاتصال", app.bot_controller.sent[1])
         self.assertIn("الحسابات المتصلة: 1/1", app.connection_status_text())
@@ -99,14 +101,13 @@ class TestConnectionMonitor(unittest.TestCase):
         app.bot_controller.online = False
         asyncio.run(app.check_connection_changes(t0 + timedelta(minutes=1)))
         self.assertEqual(app.bot_controller.sent, [])
-        self.assertTrue(app._connection_pending)
+        self.assertEqual(app._connection_pending, [])  # short drop so far: silent
         app.accounts["primary"].client.connected = True
         app.bot_controller.consecutive_failures = 0
         app.bot_controller.online = True
         asyncio.run(app.check_connection_changes(t0 + timedelta(minutes=9)))
         joined = "\n".join(app.bot_controller.sent)
-        self.assertIn("انفصل", joined)
-        self.assertIn("رجع الاتصال", joined)
+        self.assertIn("رجع الاتصال", joined)  # one summary, no flap spam
         self.assertEqual(app._connection_pending, [])
 
 

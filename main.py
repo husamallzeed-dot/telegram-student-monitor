@@ -104,7 +104,8 @@ def menu_markup(paused: bool) -> dict:
         [{"text": "إضافة جملة", "callback_data": "addphrase"},
          {"text": "جملي", "callback_data": "myphrases"}],
         [{"text": "العملاء", "callback_data": "clients"},
-         {"text": "تجربة تنبيه", "callback_data": "test"}]]}
+         {"text": "ربط حسابي", "callback_data": "link"}],
+        [{"text": "تجربة تنبيه", "callback_data": "test"}]]}
 
 def client_menu(rec: dict) -> dict:
     if not is_active(rec):
@@ -260,7 +261,7 @@ class SimpleBot:
                 await self.send("<b>جملي</b>\n" + ("\n".join("• " + html.escape(x) for x in ph) or "لا جمل بعد."),
                                 menu_markup(self.paused) if is_owner else client_menu(rec), chat_id=uid)
                 return
-            if data == "link" and is_active(rec):
+            if data == "link" and (is_owner or is_active(rec)):
                 self.flow[uid] = {"step": "phone"}
                 await self.send("اكتب رقم هاتف حسابك بصيغة دولية، مثال: +9665xxxxxxxx", chat_id=uid)
                 return
@@ -316,7 +317,7 @@ class SimpleBot:
             if len(phone) < 9:
                 await self.send("الرقم غير صحيح، اكتبه بصيغة دولية.", chat_id=uid); return
             try:
-                client = self.make_client(ROOT / "accounts" / f"client_{uid}.session")
+                client = self.make_client((ROOT / f"{os.getenv('SESSION_NAME','student_monitor')}.session") if is_owner else (ROOT / "accounts" / f"client_{uid}.session"))
                 await asyncio.wait_for(client.connect(), timeout=45)
                 sent = await client.send_code_request(phone)
                 flow.update(step="code", phone=phone, hash=sent.phone_code_hash, client=client)
@@ -558,7 +559,7 @@ def selftest() -> int:
     assert not is_request("https://t.me/example")
     assert "الحالة" in status_text(2, 2, False)
     assert menu_markup(False)["inline_keyboard"][0][1]["text"] == "إيقاف المراقبة"
-    assert menu_markup(True)["inline_keyboard"][2][1]["callback_data"] == "test"
+    assert menu_markup(True)["inline_keyboard"][3][0]["callback_data"] == "test"
     assert phrase_match("ابغى أحد يسوي لي بحث تخرج ضروري", ["ابغى أحد يسوي لي بحث تخرج"])
     assert not phrase_match("سلام عليكم كيف الحال اليوم", ["ابغى أحد يسوي لي بحث تخرج"])
     assert is_active({"expires": time.time() + 100})

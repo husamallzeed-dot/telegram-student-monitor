@@ -49,12 +49,21 @@ from ui import (
 
 logger = logging.getLogger("student_monitor")
 ROOT = Path(__file__).resolve().parent
-# Long-outage catch-up: scan up to a week back, oldest-first, per chat.
-# Per-chat checkpoints make this resumable instead of one fragile sweep.
+# Long-outage catch-up: scan up to a week back. Chats and accounts scan
+# in parallel (bounded, so Telegram is not flooded); requests close to
+# "now" are alerted first, immediately, then older ones in time order.
+# Per-chat checkpoints + message dedup make this resumable, no duplicates.
 CATCHUP_WINDOW = timedelta(days=7)
 CATCHUP_MAX_DIALOGS = 1000
-CATCHUP_MAX_MESSAGES_PER_CHAT = 2000
+CATCHUP_MAX_MESSAGES_PER_CHAT = 20000
+CATCHUP_PAGE_SIZE = 500
 CATCHUP_TIMEOUT_SECONDS = 600
+CATCHUP_PARALLEL_CHATS = 4
+CATCHUP_PARALLEL_ACCOUNTS = 3
+CATCHUP_RECENT_WINDOW = timedelta(hours=2)
+# Brief reorder grace: while chats still scan, wait this long for a
+# fresher request to surface before sending an older one.
+CATCHUP_REORDER_SECONDS = 0.35
 
 
 def setup_logging(level_name: str) -> None:
@@ -660,13 +669,15 @@ class StudentMonitorApp:
     async def catch_up_account(
         self, acc: ManagedAccount, since: datetime, reason: str = "offline"
     ) -> tuple[int, bool]:
-        """Scan monitored groups from each chat's durable checkpoint.
+        """Fast parallel catch-up, freshest requests first.
 
-        Oldest-first and checkpointed per message, so a timeout, crash or
-        phone-off mid-scan resumes where it stopped. Chats without a
-        checkpoint (new groups, first run) scan from ``since`` — capped
-        to the catch-up window. Already-alerted messages are skipped by
-        message id + text dedup, so nothing is sent twice.
+        Chats scan in parallel (bounded) newest-first and stream into a
+        priority queue: requests from the last CATCHUP_RECENT_WINDOW go
+        out first (newest first, without waiting for the whole scan),
+        then older requests in chronological order. A chat's checkpoint
+        advances only after that chat is fully scanned and every message
+        handled, so a crash mid-scan rescans safely; message-id + text
+        dedup prevents any duplicate alert.
         """
         if acc.key in self._catchup_running:
             return 0, False
@@ -681,79 +692,173 @@ class StudentMonitorApp:
             return 0, True
         if since.tzinfo is None:
             since = since.replace(tzinfo=timezone.utc)
-        floor = datetime.now(timezone.utc) - CATCHUP_WINDOW
+        now = datetime.now(timezone.utc)
+        floor = now - CATCHUP_WINDOW
         if since < floor:
             since = floor
+        recent_start = now - CATCHUP_RECENT_WINDOW
         self._catchup_running.add(acc.key)
         sent = 0
         completed = True
 
         async def _no_entity():
             return None
+
+        # Per-chat bookkeeping: checkpoint only when fully done + all ok.
+        chat_state: dict[int, dict] = {}
+        queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
+        seq = 0
+        producers_done = asyncio.Event()
+
+        def _maybe_checkpoint(chat_id: int) -> None:
+            st = chat_state.get(chat_id)
+            if not st or st["checkpointed"]:
+                return
+            if st["fetch_done"] and st["processed"] >= st["fetched"]:
+                if st["all_ok"] and st["max_event"] is not None:
+                    self._mark_checkpoint(acc, st["max_event"])
+                st["checkpointed"] = True
+
+        async def _scan_chat(dialog) -> None:
+            nonlocal completed, seq
+            chat_id = getattr(dialog, "id", None)
+            checkpoint = 0
+            try:
+                checkpoint = self.storage.get_message_checkpoint(acc.key, int(chat_id))
+            except Exception:
+                checkpoint = 0
+            st = chat_state.setdefault(int(chat_id), {
+                "fetched": 0, "processed": 0, "all_ok": True,
+                "fetch_done": False, "checkpointed": False, "max_event": None,
+            })
+            try:
+                max_id = 0
+                while st["fetched"] < CATCHUP_MAX_MESSAGES_PER_CHAT:
+                    kwargs: dict[str, object] = {
+                        "limit": CATCHUP_PAGE_SIZE,
+                        "reverse": False,  # newest first: fresh requests surface early
+                    }
+                    if checkpoint:
+                        kwargs["min_id"] = checkpoint
+                    if max_id:
+                        kwargs["max_id"] = max_id
+                    page = 0
+                    reached_boundary = False
+                    async for msg in acc.client.iter_messages(dialog.entity, **kwargs):
+                        msg_date = getattr(msg, "date", None)
+                        if msg_date is None:
+                            continue
+                        if msg_date.tzinfo is None:
+                            msg_date = msg_date.replace(tzinfo=timezone.utc)
+                        if not checkpoint and msg_date < since:
+                            reached_boundary = True
+                            break
+                        page += 1
+                        max_id = int(getattr(msg, "id", 0) or 0)
+                        event = SimpleNamespace(
+                            raw_text=(getattr(msg, "message", None) or getattr(msg, "text", None) or ""),
+                            chat_id=getattr(msg, "chat_id", None) or chat_id,
+                            sender_id=getattr(msg, "sender_id", None),
+                            id=getattr(msg, "id", 0),
+                            date=msg_date,
+                            is_group=bool(getattr(dialog, "is_group", False)),
+                            is_channel=bool(getattr(dialog, "is_channel", False)),
+                            sender=getattr(msg, "sender", None),
+                            chat=dialog.entity,
+                            get_sender=getattr(msg, "get_sender", None) if callable(getattr(msg, "get_sender", None)) else _no_entity,
+                            get_chat=getattr(msg, "get_chat", None) if callable(getattr(msg, "get_chat", None)) else _no_entity,
+                        )
+                        # Checkpoint handled per-chat after full scan, so a
+                        # newest-first alert never jumps past older messages.
+                        event._defer_checkpoint = True
+                        if st["max_event"] is None or event.id > st["max_event"].id:
+                            st["max_event"] = event
+                        st["fetched"] += 1
+                        seq += 1
+                        ts = msg_date.timestamp()
+                        if msg_date >= recent_start:
+                            item = (0, -ts, seq, int(chat_id), event)  # recent: newest first
+                        else:
+                            item = (1, ts, seq, int(chat_id), event)  # older: time order
+                        await queue.put(item)
+                    if reached_boundary or page < CATCHUP_PAGE_SIZE:
+                        break
+                else:
+                    completed = False  # cap hit; retry continues via dedup
+            except FloodWaitError as exc:
+                logger.warning("FloodWait أثناء المسح التعويضي %s: %ds", acc.label, exc.seconds)
+                st["all_ok"] = False
+                completed = False
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("تعذر مسح مجموعة في الحساب %s: %s", acc.label, exc)
+                st["all_ok"] = False
+                completed = False
+            finally:
+                st["fetch_done"] = True
+                _maybe_checkpoint(int(chat_id))
+
+        async def _produce(dialogs) -> None:
+            sem = asyncio.Semaphore(CATCHUP_PARALLEL_CHATS)
+
+            async def _guarded(dialog):
+                async with sem:
+                    await _scan_chat(dialog)
+
+            try:
+                await asyncio.gather(*(_guarded(d) for d in dialogs))
+            finally:
+                producers_done.set()
+
         try:
-            dialogs = 0
+            dialogs = []
             async for dialog in acc.client.iter_dialogs():
                 if not (getattr(dialog, "is_group", False) or getattr(dialog, "is_channel", False)):
                     continue
-                dialogs += 1
-                if dialogs > CATCHUP_MAX_DIALOGS:
+                if len(dialogs) >= CATCHUP_MAX_DIALOGS:
                     completed = False
                     break
                 chat_id = getattr(dialog, "id", None)
                 is_broadcast = bool(getattr(dialog, "is_channel", False) and not getattr(dialog, "is_group", False))
                 if not self._should_monitor_chat(chat_id, is_channel=is_broadcast, owner_telegram_id=acc.owner_telegram_id):
                     continue
-                checkpoint = 0
-                try:
-                    checkpoint = self.storage.get_message_checkpoint(acc.key, int(chat_id))
-                except Exception:
-                    checkpoint = 0
-                kwargs: dict[str, object] = {
-                    "limit": CATCHUP_MAX_MESSAGES_PER_CHAT,
-                    "reverse": True,
-                }
-                if checkpoint:
-                    kwargs["min_id"] = checkpoint
-                else:
-                    kwargs["offset_date"] = since
-                seen_in_chat = 0
-                checkpoint_blocked = False
-                async for msg in acc.client.iter_messages(dialog.entity, **kwargs):
-                    msg_date = getattr(msg, "date", None)
-                    if msg_date is None:
-                        continue
-                    if msg_date.tzinfo is None:
-                        msg_date = msg_date.replace(tzinfo=timezone.utc)
-                    if msg_date < since and not checkpoint:
-                        continue
-                    seen_in_chat += 1
-                    event = SimpleNamespace(
-                        raw_text=(getattr(msg, "message", None) or getattr(msg, "text", None) or ""),
-                        chat_id=getattr(msg, "chat_id", None) or chat_id,
-                        sender_id=getattr(msg, "sender_id", None),
-                        id=getattr(msg, "id", 0),
-                        date=msg_date,
-                        is_group=bool(getattr(dialog, "is_group", False)),
-                        is_channel=bool(getattr(dialog, "is_channel", False)),
-                        sender=getattr(msg, "sender", None),
-                        chat=dialog.entity,
-                        get_sender=getattr(msg, "get_sender", None) if callable(getattr(msg, "get_sender", None)) else _no_entity,
-                        get_chat=getattr(msg, "get_chat", None) if callable(getattr(msg, "get_chat", None)) else _no_entity,
-                    )
+                dialogs.append(dialog)
+
+            producer = asyncio.create_task(_produce(dialogs))
+            try:
+                while True:
+                    if queue.empty():
+                        if producers_done.is_set():
+                            break
+                        try:
+                            item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                        except asyncio.TimeoutError:
+                            continue
+                    else:
+                        # Reorder grace only while more may still arrive:
+                        # let a fresher request jump ahead of older ones.
+                        if not producers_done.is_set():
+                            await asyncio.sleep(CATCHUP_REORDER_SECONDS)
+                        item = queue.get_nowait()
+                    _bucket, _key, _seq, chat_id, event = item
                     if await self._process_incoming(acc, event, missed=True):
                         sent += 1
-                    if getattr(event, "_checkpoint_ok", True):
-                        if not checkpoint_blocked:
-                            self._mark_checkpoint(acc, event)
-                    else:
-                        # Undelivered/paused: keep pending for a later retry
-                        # instead of checkpointing past a lost request.
-                        checkpoint_blocked = True
-                        completed = False
-                if seen_in_chat >= CATCHUP_MAX_MESSAGES_PER_CHAT:
-                    # More may remain; checkpoint already advanced, so the
-                    # next cycle continues from here instead of restarting.
-                    completed = False
+                    st = chat_state.get(chat_id)
+                    if st is not None:
+                        st["processed"] += 1
+                        if not getattr(event, "_checkpoint_ok", True):
+                            st["all_ok"] = False
+                            completed = False
+                        _maybe_checkpoint(chat_id)
+                    queue.task_done()
+            finally:
+                if not producer.done():
+                    producer.cancel()
+                try:
+                    await producer
+                except (asyncio.CancelledError, Exception):
+                    pass
             return sent, completed
         except FloodWaitError as exc:
             logger.warning("FloodWait أثناء المسح التعويضي %s: %ds", acc.label, exc.seconds)
@@ -769,9 +874,9 @@ class StudentMonitorApp:
     async def _run_pending_catchups(
         self, targets: dict[str, tuple[str, bool]], now: datetime | None = None
     ) -> list[str]:
-        """Scan each recovered account once; return summary lines."""
+        """Scan recovered accounts in parallel; return summary lines."""
         now = now or datetime.now(timezone.utc)
-        lines: list[str] = []
+        jobs = []
         for key, info in list(self._catchup_pending.items()):
             acc = self.accounts.get(key)
             if acc is None or not targets.get(key, ("", False))[1]:
@@ -781,13 +886,25 @@ class StudentMonitorApp:
                 self._catchup_pending.pop(key, None)
                 continue
             reason = str(info.get("reason") or "offline") if isinstance(info, dict) else "offline"
-            try:
-                sent, completed = await asyncio.wait_for(
-                    self.catch_up_account(acc, since, reason),
-                    timeout=CATCHUP_TIMEOUT_SECONDS,
-                )
-            except asyncio.TimeoutError:
-                sent, completed = 0, False
+            jobs.append((key, acc, since, reason))
+
+        sem = asyncio.Semaphore(CATCHUP_PARALLEL_ACCOUNTS)
+
+        async def _one(key, acc, since, reason):
+            async with sem:
+                try:
+                    sent, completed = await asyncio.wait_for(
+                        self.catch_up_account(acc, since, reason),
+                        timeout=CATCHUP_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    sent, completed = 0, False
+                return key, acc, since, reason, sent, completed
+
+        lines: list[str] = []
+        for key, acc, since, reason, sent, completed in await asyncio.gather(
+            *(_one(*job) for job in jobs)
+        ):
             if completed:
                 self._catchup_pending.pop(key, None)
                 self._last_missed_count = sent
@@ -1226,7 +1343,7 @@ class StudentMonitorApp:
                     event._checkpoint_ok = checkpoint_ok
                 except Exception:
                     pass
-                if checkpoint_ok:
+                if checkpoint_ok and not getattr(event, "_defer_checkpoint", False):
                     self._mark_checkpoint(acc, event)
 
     def _register_primary_commands(self) -> None:

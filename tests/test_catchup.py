@@ -35,8 +35,10 @@ class FakeClient:
             entity=SimpleNamespace(title="مجموعة", username=None),
         )
 
-    async def iter_messages(self, entity, limit=100, reverse=False, min_id=0, offset_date=None):
+    async def iter_messages(self, entity, limit=100, reverse=False, min_id=0, offset_date=None, max_id=0):
         msgs = [m for m in self.messages if m.id > (min_id or 0)]
+        if max_id:
+            msgs = [m for m in msgs if m.id < max_id]
         if offset_date is not None and not min_id:
             msgs = [m for m in msgs if m.date >= offset_date]
         msgs.sort(key=lambda m: m.id, reverse=not reverse)
@@ -145,7 +147,7 @@ class TestCatchup(unittest.TestCase):
         self.assertEqual(app._catchup_pending, {})
         self.assertEqual(app._last_missed_count, 1)
         # Only messages from the outage window were scanned, flagged missed.
-        self.assertEqual([p[0] for p in app.processed], [2, 3])  # oldest-first
+        self.assertEqual([p[0] for p in app.processed], [3, 2])  # freshest first
         self.assertTrue(all(p[1] for p in app.processed))
         # A second scan sends nothing twice.
         sent, done = asyncio.run(
@@ -189,7 +191,7 @@ class TestCatchup(unittest.TestCase):
         self.assertIn("طلبات فائتة أثناء التوقف", joined)
         self.assertIn(": 1", joined)
         self.assertIn("3 ساعة", joined)
-        self.assertEqual([p[0] for p in app.processed], [2, 3])
+        self.assertEqual([p[0] for p in app.processed], [3, 2])  # freshest first
         self.assertTrue(all(p[1] for p in app.processed))
         self.assertEqual(app.storage.checkpoints[("primary", -1001)], 3)
         self.assertEqual(app._catchup_pending, {})
@@ -212,6 +214,83 @@ class TestCatchup(unittest.TestCase):
             self.assertTrue(st.has_message_checkpoints("primary"))
             self.assertFalse(st.has_message_checkpoints("sec_9"))
 
+
+
+class SlowChatClient(FakeClient):
+    """Two chats: a slow one with an old request, a fast one with a fresh."""
+
+    def __init__(self, slow_msgs, fast_msgs, delay=0.6):
+        super().__init__([])
+        self.slow_msgs = slow_msgs
+        self.fast_msgs = fast_msgs
+        self.delay = delay
+
+    async def iter_dialogs(self):
+        yield SimpleNamespace(
+            id=-1001, is_group=True, is_channel=False,
+            entity=SimpleNamespace(title="بطيئة", username=None, slow=True),
+        )
+        yield SimpleNamespace(
+            id=-1002, is_group=True, is_channel=False,
+            entity=SimpleNamespace(title="سريعة", username=None, slow=False),
+        )
+
+    async def iter_messages(self, entity, limit=100, reverse=False, min_id=0, offset_date=None, max_id=0):
+        if getattr(entity, "slow", False):
+            await asyncio.sleep(self.delay)
+            msgs = list(self.slow_msgs)
+        else:
+            msgs = list(self.fast_msgs)
+        msgs = [m for m in msgs if m.id > (min_id or 0)]
+        if max_id:
+            msgs = [m for m in msgs if m.id < max_id]
+        msgs.sort(key=lambda m: m.id, reverse=not reverse)
+        for m in msgs[:limit]:
+            yield m
+
+
+class TestCatchupSpeedOrder(unittest.TestCase):
+    def test_recent_first_then_older_in_time_order(self):
+        now = datetime.now(timezone.utc)
+        msgs = [
+            FakeMsg(5, "احد يسوي مشاريع", now - timedelta(minutes=5)),
+            FakeMsg(4, "احد يسوي مشاريع", now - timedelta(minutes=30)),
+            FakeMsg(3, "احد يسوي مشاريع", now - timedelta(hours=5)),
+            FakeMsg(2, "احد يسوي مشاريع", now - timedelta(hours=9)),
+            FakeMsg(1, "احد يسوي مشاريع", now - timedelta(hours=20)),
+        ]
+        for m in msgs:
+            m.chat_id = -1001
+        app = bare_app(msgs)
+        sent, done = asyncio.run(
+            app.catch_up_account(app.accounts["primary"], now - timedelta(days=1))
+        )
+        self.assertTrue(done)
+        self.assertEqual(sent, 5)
+        # Recent (last 2h) newest-first, then older oldest-first.
+        self.assertEqual([p[0] for p in app.processed], [5, 4, 1, 2, 3])
+
+    def test_parallel_chats_fresh_not_blocked_by_slow_chat(self):
+        import time as _time
+
+        now = datetime.now(timezone.utc)
+        slow = [FakeMsg(1, "احد يسوي مشاريع", now - timedelta(hours=6))]
+        fast = [FakeMsg(9, "احد يسوي مشاريع", now - timedelta(minutes=2))]
+        slow[0].chat_id = -1001
+        fast[0].chat_id = -1002
+        app = bare_app([])
+        app.accounts["primary"].client = SlowChatClient(slow, fast, delay=0.8)
+        started = _time.monotonic()
+        sent, done = asyncio.run(
+            app.catch_up_account(app.accounts["primary"], now - timedelta(days=1))
+        )
+        elapsed = _time.monotonic() - started
+        self.assertTrue(done)
+        self.assertEqual(sent, 2)
+        # Fresh request first, and total time ~ slow chat only (parallel),
+        # not slow + serial waits.
+        self.assertEqual([p[0] for p in app.processed], [9, 1])
+        self.assertLess(elapsed, 1.6)
 
 if __name__ == "__main__":
     unittest.main()

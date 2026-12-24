@@ -8,8 +8,8 @@ cd "$APP_DIR" 2>/dev/null || exit 0
 mkdir -p "$APP_DIR/logs" 2>/dev/null || true
 
 HEARTBEAT_FILE="$APP_DIR/logs/heartbeat.json"
-FRESH_SECONDS="${REVIVE_FRESH_SECONDS:-180}"
-STUCK_SECONDS="${REVIVE_STUCK_SECONDS:-600}"
+FRESH_SECONDS="${REVIVE_FRESH_SECONDS:-90}"
+STUCK_SECONDS="${REVIVE_STUCK_SECONDS:-90}"
 NOW_TS="$(date +%s)"
 HB_TS=0
 if [[ -f "$HEARTBEAT_FILE" ]]; then

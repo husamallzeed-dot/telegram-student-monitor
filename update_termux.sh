@@ -204,10 +204,10 @@ nohup "$APP_DIR/run_forever.sh" >> "$APP_DIR/logs/boot.txt" 2>&1 &
 EOF
 chmod +x "$HOME/.termux/boot/start-student-monitor.sh"
 
-# Termux:API powers the ongoing notification + periodic revive job that
-# bring the bot back if Android kills Termux with the screen locked.
-if ! command -v termux-job-scheduler >/dev/null 2>&1 && command -v pkg >/dev/null 2>&1; then
-  pkg install -y termux-api >/dev/null 2>&1 || true
+# Termux:API only powers the ongoing notification + periodic revive job.
+# Its absence must never block the bot or the update: warn only.
+if ! command -v termux-job-scheduler >/dev/null 2>&1; then
+  echo "⚠️ Termux:API غير مثبت — تحذير فقط، البوت والتحديث يكملان بدونه."
 fi
 chmod +x "$APP_DIR/revive_bot.sh" 2>/dev/null || true
 
@@ -226,12 +226,11 @@ RESTART_EPOCH="$(date +%s)"
 # from (tmux, Boot, or manually with a relative path). Matching by cwd or
 # by absolute path avoids killing unrelated Python jobs, and killing the
 # supervisor together with main.py prevents it restarting the old code.
-stop_app_processes() {
-  "$PYTHON_BIN" - "$APP_DIR" "$1" <<'PY'
-import os, signal, sys
+app_pids() {
+  "$PYTHON_BIN" - "$APP_DIR" <<'PY'
+import os, sys
 from pathlib import Path
-app_dir, sig_name = sys.argv[1], sys.argv[2]
-sig = signal.SIGKILL if sig_name == "KILL" else signal.SIGTERM
+app_dir = sys.argv[1]
 me = os.getpid()
 for proc in Path("/proc").iterdir():
     if not proc.name.isdigit() or int(proc.name) == me:
@@ -241,37 +240,48 @@ for proc in Path("/proc").iterdir():
         cwd = os.readlink(proc / "cwd")
     except OSError:
         continue
-    is_main = "main.py" in cmd and (app_dir in cmd or cwd == app_dir)
-    is_supervisor = "run_forever.sh" in cmd and (app_dir in cmd or cwd == app_dir)
-    if is_main or is_supervisor:
-        try:
-            os.kill(int(proc.name), sig)
-        except OSError:
-            pass
+    if ("main.py" in cmd or "run_forever.sh" in cmd) and (app_dir in cmd or cwd == app_dir):
+        print(proc.name)
 PY
+}
+
+stop_app_processes() {
+  local sig="$1" pid
+  for pid in $(app_pids); do
+    kill -"$sig" "$pid" 2>/dev/null || true
+  done
+}
+
+wait_app_dead() {
+  local tries="$1" i
+  for i in $(seq 1 "$tries"); do
+    [[ -z "$(app_pids)" ]] && return 0
+    sleep 1
+  done
+  [[ -z "$(app_pids)" ]]
 }
 
 tmux kill-session -t monitor 2>/dev/null || true
 stop_app_processes TERM
 pkill -f "$APP_DIR/main.py" 2>/dev/null || true
-# Wait for the old processes (and the flock they may hold) to actually die.
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if [[ -z "$OLD_PID" ]] || ! kill -0 "$OLD_PID" 2>/dev/null; then
-    break
-  fi
-  sleep 1
-done
-if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
-  echo "⚠️ العملية القديمة (PID=$OLD_PID) لم تتوقف — إيقاف قسري..."
+pkill -f "$APP_DIR/run_forever.sh" 2>/dev/null || true
+if ! wait_app_dead 15; then
+  echo "⚠️ العملية القديمة عالقة — إيقاف قسري..."
   stop_app_processes KILL
-  sleep 2
+  pkill -9 -f "$APP_DIR/main.py" 2>/dev/null || true
+  pkill -9 -f "$APP_DIR/run_forever.sh" 2>/dev/null || true
+  wait_app_dead 10 || true
 fi
-# Clear a stale fallback lockdir left by a killed supervisor.
-if [[ -d "$APP_DIR/logs/run_forever.lockdir" ]]; then
-  LOCK_PID="$(cat "$APP_DIR/logs/run_forever.lockdir/pid" 2>/dev/null || true)"
-  if [[ -z "$LOCK_PID" ]] || ! kill -0 "$LOCK_PID" 2>/dev/null; then
-    rm -rf "$APP_DIR/logs/run_forever.lockdir"
-  fi
+if [[ -n "$(app_pids)" ]]; then
+  echo "❌ ما زالت عملية قديمة حية: $(app_pids | tr '\n' ' ')"
+  exit 1
+fi
+# All old processes confirmed dead: clear locks + stale heartbeat so
+# verification can only pass on the NEW process.
+rm -rf "$APP_DIR/logs/run_forever.lockdir"
+rm -f "$APP_DIR/logs/run_forever.lock" "$APP_DIR/logs/heartbeat.json.tmp"
+if [[ -f "$APP_DIR/logs/heartbeat.json" ]]; then
+  mv "$APP_DIR/logs/heartbeat.json" "$APP_DIR/logs/heartbeat.stale.json" 2>/dev/null || rm -f "$APP_DIR/logs/heartbeat.json"
 fi
 
 tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
@@ -280,7 +290,7 @@ tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
 # this restart, by a different PID, with the expected git version.
 echo "⏳ انتظار إثبات أن النسخة الجديدة ($EXPECTED_VERSION) هي الشغالة..."
 NEW_OK=""
-for _ in $(seq 1 45); do
+for _ in $(seq 1 60); do
   sleep 2
   if "$PYTHON_BIN" - "$OLD_PID" "$EXPECTED_VERSION" "$RESTART_EPOCH" <<'PY'
 import json, sys
@@ -311,6 +321,21 @@ done
 echo ""
 if [[ -n "$NEW_OK" ]]; then
   echo "🎉 تم التحديث وإعادة التشغيل بنجاح — النسخة الجديدة ($EXPECTED_VERSION) هي الشغالة الآن 24/7!"
+  # Accounts may still connect on weak internet: warn, never fail update.
+  ACCOUNTS_LINE="?/?"
+  for _ in $(seq 1 15); do
+    ACCOUNTS_LINE="$("$PYTHON_BIN" - <<'PY' 2>/dev/null || echo "?/?"
+import json
+from pathlib import Path
+d = json.loads(Path("logs/heartbeat.json").read_text(encoding="utf-8"))
+r = d.get("accounts") or []
+print(f"{sum(1 for x in r if x.get('connected'))}/{len(r)}")
+PY
+)"
+    [[ "$ACCOUNTS_LINE" != 0/* && "$ACCOUNTS_LINE" != "?/?" ]] && break
+    sleep 2
+  done
+  echo "📡 الحسابات المتصلة الآن: $ACCOUNTS_LINE (إن كانت 0 فالنت ضعيف، وسيعيد الربط وحده)"
 else
   echo "❌ لم يثبت أن النسخة الجديدة تعمل (قد تكون القديمة ما زالت شغالة أو الجديدة عالقة عند تسجيل الدخول)."
   echo "   افحص: tmux attach -t monitor   ثم   bash ./check_status.sh"

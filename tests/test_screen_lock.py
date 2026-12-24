@@ -34,7 +34,10 @@ class TestScreenLockHardening(unittest.TestCase):
 
     def test_setup_and_update_install_termux_api(self) -> None:
         self.assertIn("termux-api", (ROOT / "setup_termux.sh").read_text(encoding="utf-8"))
-        self.assertIn("termux-api", (ROOT / "update_termux.sh").read_text(encoding="utf-8"))
+        # Update only warns when Termux:API is missing; it must not block.
+        update = (ROOT / "update_termux.sh").read_text(encoding="utf-8")
+        self.assertIn("Termux:API غير مثبت — تحذير فقط", update)
+        self.assertNotIn("pkg install -y termux-api", update)
 
     def test_revive_leaves_fresh_heartbeat_alone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

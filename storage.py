@@ -175,11 +175,17 @@ class AlertStorage:
                     reply_markup TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
+                    priority INTEGER NOT NULL DEFAULT 1,
                     next_attempt_at TEXT NOT NULL,
                     last_error TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(pending_alerts)")}
+            if "priority" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE pending_alerts ADD COLUMN priority INTEGER NOT NULL DEFAULT 1"
+                )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_pending_alerts_due "
                 "ON pending_alerts(next_attempt_at, created_at ASC)"
@@ -207,13 +213,20 @@ class AlertStorage:
         normalized = normalize_text(text)
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
-    def is_duplicate(self, text: str, dedup_hours: int, owner_telegram_id: int = 0) -> bool:
+    def is_duplicate(self, text: str, dedup_hours: int, owner_telegram_id: int = 0,
+                     sender_id: int | None = None, chat_id: int | None = None) -> bool:
+        """Same text again. With sender+chat given (live lane), only the
+        same person repeating in the same chat counts: a current request
+        from another student is a new client, never suppressed."""
         digest = self.hash_message(text)
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=dedup_hours)).isoformat()
-        row = self._conn.execute(
-            "SELECT 1 FROM alerts WHERE owner_telegram_id = ? AND text_hash = ? AND created_at >= ? LIMIT 1",
-            (int(owner_telegram_id), digest, cutoff),
-        ).fetchone()
+        sql = ("SELECT 1 FROM alerts WHERE owner_telegram_id = ? AND text_hash = ? "
+               "AND created_at >= ?")
+        params: list = [int(owner_telegram_id), digest, cutoff]
+        if sender_id is not None and chat_id is not None:
+            sql += " AND sender_id = ? AND chat_id = ?"
+            params += [int(sender_id), int(chat_id)]
+        row = self._conn.execute(sql + " LIMIT 1", params).fetchone()
         return row is not None
 
     def has_alert_for_message(self, chat_id: int, message_id: int, owner_telegram_id: int = 0) -> bool:
@@ -314,27 +327,27 @@ class AlertStorage:
     def enqueue_pending_alert(
         self, *, dedupe_key: str, target_chat_id: str | int,
         html_text: str, reply_markup: dict[str, Any] | None = None,
-        created_at: datetime | None = None,
+        created_at: datetime | None = None, priority: int = 1,
     ) -> bool:
         """Queue once per dedupe_key. True if newly queued."""
         now = (created_at or datetime.now(timezone.utc)).isoformat()
         with self._conn:
             cur = self._conn.execute(
                 "INSERT OR IGNORE INTO pending_alerts"
-                "(dedupe_key,target_chat_id,html_text,reply_markup,created_at,next_attempt_at) "
-                "VALUES (?,?,?,?,?,?)",
+                "(dedupe_key,target_chat_id,html_text,reply_markup,created_at,next_attempt_at,priority) "
+                "VALUES (?,?,?,?,?,?,?)",
                 (str(dedupe_key), str(target_chat_id), html_text,
                  json.dumps(reply_markup, ensure_ascii=False) if reply_markup else "",
-                 now, now),
+                 now, now, int(priority)),
             )
             return cur.rowcount > 0
 
     def due_pending_alerts(self, limit: int = 20, now: datetime | None = None) -> list[dict[str, Any]]:
-        """Due alerts in time order: oldest missed first, latest last."""
+        """Due alerts: live (priority 0) first, then missed in time order."""
         stamp = (now or datetime.now(timezone.utc)).isoformat()
         rows = self._conn.execute(
             "SELECT * FROM pending_alerts WHERE next_attempt_at<=? "
-            "ORDER BY created_at ASC, id ASC LIMIT ?",
+            "ORDER BY priority ASC, created_at ASC, id ASC LIMIT ?",
             (stamp, max(1, int(limit))),
         ).fetchall()
         out = []

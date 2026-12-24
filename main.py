@@ -49,17 +49,18 @@ from ui import (
 
 logger = logging.getLogger("student_monitor")
 ROOT = Path(__file__).resolve().parent
-# Long-outage catch-up: scan up to a week back. Chats and accounts scan
-# in parallel (bounded, so Telegram is not flooded); requests close to
-# "now" are alerted first, immediately, then older ones in time order.
-# Per-chat checkpoints + message dedup make this resumable, no duplicates.
+# Live messages are the top priority and travel in their own lane:
+# catch-up scans/sends in the background, bounded, and yields to any
+# live alert in flight. Missed requests go out in time order, from
+# the first after the disconnect to the latest. Per-chat checkpoints
+# + message dedup make this resumable, no duplicates.
 CATCHUP_WINDOW = timedelta(days=7)
 CATCHUP_MAX_DIALOGS = 1000
 CATCHUP_MAX_MESSAGES_PER_CHAT = 20000
-CATCHUP_PAGE_SIZE = 200
+CATCHUP_PAGE_SIZE = 100
 CATCHUP_TIMEOUT_SECONDS = 600
-CATCHUP_PARALLEL_CHATS = 3
-CATCHUP_PARALLEL_ACCOUNTS = 2
+CATCHUP_PARALLEL_CHATS = 2
+CATCHUP_PARALLEL_ACCOUNTS = 1
 CATCHUP_RECENT_WINDOW = timedelta(hours=2)
 # Disconnect detection can lag the real drop on a weak network.
 CATCHUP_OVERLAP = timedelta(minutes=5)
@@ -242,6 +243,9 @@ class StudentMonitorApp:
         self._last_alive_at = ""
         self._startup_catchup_scheduled = False
         self._flushing_pending_alerts = False
+        self._live_inflight = 0
+        self._live_tasks: set[asyncio.Task] = set()
+        self._message_claims: set[tuple[int, int, int]] = set()
         self._connection_check_task: asyncio.Task | None = None
         self._update_check_task: asyncio.Task | None = None
         self._deferred_notices: list[str] = []
@@ -780,6 +784,9 @@ class StudentMonitorApp:
             logger.warning("تعذر إرسال التنبيهات المعلّقة: %s", exc)
         finally:
             self._flushing_pending_alerts = False
+        self._live_inflight = 0
+        self._live_tasks: set[asyncio.Task] = set()
+        self._message_claims: set[tuple[int, int, int]] = set()
         return sent
 
     async def _send_connection_notice(self, text: str) -> bool:
@@ -968,6 +975,10 @@ class StudentMonitorApp:
             # Chronological: first missed message -> latest current one.
             found.sort(key=lambda x: (x[0], x[1], x[2]))
             for _date, chat_id, _msg_id, event in found:
+                # Live lane first: a current request never waits behind
+                # the missed backlog, however long the scan was.
+                while getattr(self, "_live_inflight", 0) > 0:
+                    await asyncio.sleep(0.05)
                 if await self._process_incoming(acc, event, missed=True):
                     sent += 1
                 st = chat_state.get(chat_id)
@@ -977,6 +988,7 @@ class StudentMonitorApp:
                         st["all_ok"] = False
                         completed = False
                     _maybe_checkpoint(chat_id)
+                await asyncio.sleep(0)  # let live updates run between sends
             return sent, completed
         except FloodWaitError as exc:
             logger.warning("FloodWait أثناء المسح التعويضي %s: %ds", acc.label, exc.seconds)
@@ -1287,7 +1299,20 @@ class StudentMonitorApp:
 
         @acc.client.on(events.NewMessage(incoming=True))
         async def on_group_message(event: events.NewMessage.Event) -> None:
-            await self._process_incoming(acc, event)
+            # Independent live lane: never queued behind catch-up,
+            # reconnect, update, or another account's slow message.
+            task = asyncio.create_task(self._process_live(acc, event))
+            if not hasattr(self, "_live_tasks"):
+                self._live_tasks = set()
+            self._live_tasks.add(task)
+            task.add_done_callback(self._live_tasks.discard)
+
+    async def _process_live(self, acc: ManagedAccount, event) -> bool:
+        self._live_inflight = getattr(self, "_live_inflight", 0) + 1
+        try:
+            return await self._process_incoming(acc, event, missed=False)
+        finally:
+            self._live_inflight -= 1
 
     async def _process_incoming(self, acc: ManagedAccount, event, missed: bool = False) -> bool:
         """Match one message and alert if it is a real request. True if alerted."""
@@ -1388,11 +1413,19 @@ class StudentMonitorApp:
                 if self.storage.has_alert_for_message(chat_id, event.id, acc.owner_telegram_id):
                     checkpoint_ok = True
                     return False
+                claim = (int(acc.owner_telegram_id or 0), int(chat_id or 0), int(event.id or 0))
+                claims = getattr(self, "_message_claims", None)
+                if claims is None:
+                    claims = self._message_claims = set()
+                if claim in claims:
+                    checkpoint_ok = True
+                    return False
+                claims.add(claim)
                 dedup_h = self.get_dedup_hours()
                 # A missed distinct message must not be swallowed by an
                 # identical text alerted earlier; exact chat/message
                 # dedup above already prevents true duplicates.
-                if not missed and self.storage.is_duplicate(text, dedup_h, acc.owner_telegram_id):
+                if not missed and self.storage.is_duplicate(text, dedup_h, acc.owner_telegram_id, sender_id=event.sender_id, chat_id=chat_id):
                     logger.debug("رسالة مكررة في %s (%s)", chat_id, acc.label)
                     checkpoint_ok = True
                     return False
@@ -1491,6 +1524,7 @@ class StudentMonitorApp:
                                 html_text=alert_html,
                                 reply_markup=markup,
                                 created_at=getattr(event, "date", None),
+                                priority=1 if missed else 0,
                             )
                             queued = True
                         except Exception:
@@ -1532,6 +1566,12 @@ class StudentMonitorApp:
                 logger.warning("خطأ أثناء معالجة رسالة في الحساب %s: %s", acc.label, exc)
                 return False
             finally:
+                try:
+                    self._message_claims.discard(
+                        (int(acc.owner_telegram_id or 0), int(event.chat_id or 0), int(event.id or 0))
+                    )
+                except Exception:
+                    pass
                 try:
                     event._checkpoint_ok = checkpoint_ok
                 except Exception:
@@ -2160,7 +2200,8 @@ class StudentMonitorApp:
                 # background; status/update/other notices wait for it
                 # in _after_catchup_notices, so they never jump ahead
                 # of missed requests and never stall supervision.
-                await self.flush_pending_alerts()
+                if getattr(self, "_flush_task", None) is None or self._flush_task.done():
+                    self._flush_task = asyncio.create_task(self.flush_pending_alerts())
                 if self._connection_check_task is None or self._connection_check_task.done():
                     self._connection_check_task = asyncio.create_task(
                         self.check_connection_changes()

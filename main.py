@@ -1,3 +1,8 @@
+"""بوت بسيط ومستقر: مراقبة المجموعات وإرسال تنبيه الطلب فورًا.
+
+لا عملاء، لا اشتراكات، لا تدريب، لا تحديث تلقائي، لا مسح تعويضي.
+القائمة: الحالة، إيقاف/تشغيل فقط.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -5,1796 +10,265 @@ import html
 import json
 import logging
 import os
-import shutil
-import subprocess
+import re
 import sys
 import time
-from dataclasses import dataclass
-from types import SimpleNamespace
-from datetime import datetime, timedelta, timezone
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from telethon import TelegramClient, events, utils
-from telethon.errors import FloodWaitError
-from telethon.sessions import StringSession
-from telethon.tl.types import Channel, User
-
-from ai_classifier import classify_external
-from bot_control import AlertBotController, main_menu_markup
-from config import Settings, load_settings
-from matcher import (
-    STRICTNESS_LABELS,
-    VALID_SENSITIVITY,
-    VALID_STRICTNESS,
-    MatchOptions,
-    MatchResult,
-    StudentLeadMatcher,
-    clear_service_request,
-    detect_links,
-)
-from notifier import AlertNotifier, build_alert_markup, format_alert_html
-from storage import AlertStorage
-from ui import (
-    YEMEN_TZ,
-    TermuxColorFormatter,
-    brand_header,
-    bold,
-    emerald,
-    muted,
-    progress_bar,
-    render_startup_banner,
-    teal,
-)
-
-logger = logging.getLogger("student_monitor")
 ROOT = Path(__file__).resolve().parent
-
-
-def setup_logging(level_name: str) -> None:
-    logs_dir = Path("logs")
-    logs_dir.mkdir(exist_ok=True)
-    level = getattr(logging, level_name.upper(), logging.INFO)
-
-    console = logging.StreamHandler()
-    console.setFormatter(TermuxColorFormatter())
-
-    file_formatter = logging.Formatter(
-        "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-    file_handler = RotatingFileHandler(
-        logs_dir / "monitor.log",
-        maxBytes=5 * 1024 * 1024,
-        backupCount=3,
-        encoding="utf-8",
-    )
-    file_handler.setFormatter(file_formatter)
-
-    root = logging.getLogger()
-    root.setLevel(level)
-    root.handlers.clear()
-    root.addHandler(console)
-    root.addHandler(file_handler)
-
-    # Prevent httpx from logging full Bot API URLs (which contain the bot token)
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-
-
-def build_message_link(chat, message_id: int) -> str | None:
-    username = getattr(chat, "username", None)
-    if username:
-        return f"https://t.me/{username}/{message_id}"
-    if isinstance(chat, Channel) and chat.id:
-        return f"https://t.me/c/{chat.id}/{message_id}"
-    return None
-
-
-def get_sender_info(sender) -> tuple[int | None, str, str | None, bool]:
-    if isinstance(sender, User):
-        name = " ".join(part for part in (sender.first_name, sender.last_name) if part).strip()
-        return sender.id, (name or "مستخدم"), sender.username, bool(sender.bot)
-    if sender is not None:
-        title = getattr(sender, "title", None) or "قناة/مجموعة"
-        return getattr(sender, "id", None), title, getattr(sender, "username", None), False
-    return None, "مستخدم غير معروف", None, False
-
-
-def update_available(local_sha: str, remote_sha: str) -> bool:
-    """True only when both SHAs are known and differ (never guess)."""
-    local_sha = (local_sha or "").strip().lower()
-    remote_sha = (remote_sha or "").strip().lower()
-    return bool(local_sha and remote_sha and local_sha != remote_sha)
-
-
-def parse_ls_remote(output: str) -> str:
-    """Extract the main-branch SHA from `git ls-remote` output."""
-    for line in (output or "").splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[1].endswith("refs/heads/main"):
-            return parts[0].strip()
-    return ""
-
-
-HELP_TEXT = """<b>أوامر الإدارة</b>
-(تُرسل فقط داخل <b>الرسائل المحفوظة</b> ولا يراها أي شخص)
-
-• <code>.status</code> — عرض حالة المراقبة وإحصائيات اليوم والإجمالي
-• <code>.pause</code> — إيقاف المراقبة مؤقتًا
-• <code>.resume</code> — استئناف المراقبة
-• <code>.groups</code> — عرض قائمة المجموعات في حسابك مع أرقام الـ ID
-• <code>.keywords</code> — عرض التصنيفات والكلمات المفتاحية الحالية
-• <code>.add كلمة</code> — إضافة كلمة لتصنيف "مخصصة"
-• <code>.add مشاريع: كلمة</code> — إضافة كلمة لتصنيف محدد
-• <code>.del كلمة</code> — حذف كلمة مفتاحية
-• <code>.exclude عبارة</code> — استبعاد عبارة (لإعلانات المنافسين)
-• <code>.unexclude عبارة</code> — إزالة عبارة من الاستبعاد
-• <code>.reload</code> — إعادة تحميل ملف keywords.json
-• <code>.test نص الرسالة</code> — اختبار الفلتر على رسالة معينة"""
-
-
-@dataclass
-class ManagedAccount:
-    key: str
-    label: str
-    client: TelegramClient
-    is_primary: bool
-    db_id: int | None = None
-    user_id: int | None = None
-    username: str = ""
-    display_name: str = ""
-    enabled: bool = True
-    owner_telegram_id: int = 0
-    messages_scanned: int = 0
-    alerts_caught: int = 0
-    last_message_monotonic: float = 0.0
-    handler_registered: bool = False
-    last_error: str = ""
-    reconnect_attempts: int = 0
-    next_reconnect_monotonic: float = 0.0
-    last_probe_monotonic: float = 0.0
-    probe_failures: int = 0
-
-
-class StudentMonitorApp:
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
-        self.storage = AlertStorage(settings.db_path)
-        ignore_comp = self.storage.get_bool_state(
-            "ignore_competitor_ads", settings.ignore_competitor_ads
-        )
-        saved_strictness = self.storage.get_state("filter_strictness", "").strip().lower()
-        effective_strictness = (
-            saved_strictness
-            if saved_strictness in VALID_STRICTNESS
-            else settings.filter_strictness
-        )
-        self.matcher = StudentLeadMatcher(
-            keywords_file=settings.keywords_file,
-            ignore_competitor_ads=ignore_comp,
-            strictness=effective_strictness,
-        )
-        session = (
-            StringSession(settings.session_string)
-            if settings.session_string
-            else settings.session_name
-        )
-        self.client = TelegramClient(
-            session,
-            settings.api_id,
-            settings.api_hash,
-            connection_retries=5,
-            retry_delay=1,
-            auto_reconnect=True,
-        )
-        self.notifier = AlertNotifier(self.client, settings)
-        self.bot_controller: AlertBotController | None = (
-            AlertBotController(self) if settings.has_alert_bot_token else None
-        )
-        self.accounts: dict[str, ManagedAccount] = {}
-        self.me_id: int | None = None
-        self.account_warnings: list[str] = []
-        self._account_retry_state: dict[str, tuple[int, float]] = {}
-        self._supervising_accounts = False
-        self._connecting_accounts: set[str] = set()
-        self._client_matchers: dict[int, StudentLeadMatcher] = {}
-        self._connection_state: dict[str, dict[str, object]] = {}
-        self._connection_pending: list[str] = []
-        self._last_disconnect_at = ""
-        self._last_reconnect_at = ""
-        self._connection_monitor_ready = False
-        self._catchup_pending: dict[str, str] = {}
-        self._catchup_running: set[str] = set()
-        self._last_missed_count: int | None = None
-        self._load_connection_monitor()
-
-        # Runtime activity metrics
-        self.started_monotonic = time.monotonic()
-        self.last_message_monotonic = 0.0
-        self.messages_scanned = 0
-        self.total_match_ms = 0.0
-        self.last_alert_latency_ms: float | None = None
-        self.last_alert_process_ms: float | None = None
-
-    # --- Dynamic settings backed by SQLite state with .env defaults ---
-    def get_monitor_channels(self) -> bool:
-        return self.storage.get_bool_state("monitor_channels", self.settings.monitor_channels)
-
-    def get_min_message_length(self) -> int:
-        return max(1, self.storage.get_int_state("min_message_length", self.settings.min_message_length))
-
-    def get_dedup_hours(self) -> int:
-        return max(1, self.storage.get_int_state("dedup_hours", self.settings.dedup_hours))
-
-    def get_strictness(self) -> str:
-        val = self.storage.get_state("filter_strictness", "").strip().lower()
-        if val in VALID_STRICTNESS:
-            return val
-        return self.matcher.strictness
-
-    def set_strictness(self, mode: str) -> bool:
-        if not self.matcher.set_strictness(mode):
-            return False
-        self.storage.set_state("filter_strictness", mode)
-        return True
-
-    # --- Per-client settings / matcher isolation (owner id 0 = operator) ---
-    def _client_key(self, owner_telegram_id: int, name: str) -> str:
-        return f"client:{int(owner_telegram_id)}:{name}"
-
-    def is_paused_for(self, owner_telegram_id: int = 0) -> bool:
-        if int(owner_telegram_id) == 0:
-            return self.storage.is_paused()
-        return self.storage.get_bool_state(self._client_key(owner_telegram_id, "paused"), False)
-
-    def set_paused_for(self, owner_telegram_id: int, paused: bool) -> None:
-        if int(owner_telegram_id) == 0:
-            self.storage.set_paused(paused)
-        else:
-            self.storage.set_bool_state(self._client_key(owner_telegram_id, "paused"), paused)
-
-    def get_smart_options(self, owner_telegram_id: int = 0) -> MatchOptions:
-        owner = int(owner_telegram_id)
-        # One-time precise-default migration: old installs had links on and
-        # balanced sensitivity, which produced unwanted alerts.
-        if not self.storage.get_bool_state(self._client_key(owner, "precise_defaults_v1"), False):
-            self.storage.set_bool_state(self._client_key(owner, "whatsapp_links"), False)
-            self.storage.set_bool_state(self._client_key(owner, "telegram_invite_links"), False)
-            self.storage.set_state(self._client_key(owner, "smart_sensitivity"), "conservative")
-            if owner == 0:
-                self.storage.set_state("filter_strictness", "strict")
-                self.matcher.set_strictness("strict")
-            else:
-                self.storage.set_state(self._client_key(owner, "strictness"), "strict")
-            self.storage.set_bool_state(self._client_key(owner, "precise_defaults_v1"), True)
-        sensitivity = self.storage.get_state(
-            self._client_key(owner, "smart_sensitivity"), "conservative"
-        ).strip().lower()
-        pos_fb, neg_fb = self.storage.feedback_texts(owner)
-        return MatchOptions(
-            smart_enabled=self.storage.get_bool_state(
-                self._client_key(owner, "smart_enabled"), True
-            ),
-            whatsapp_links=self.storage.get_bool_state(
-                self._client_key(owner, "whatsapp_links"), False
-            ),
-            telegram_invite_links=self.storage.get_bool_state(
-                self._client_key(owner, "telegram_invite_links"), False
-            ),
-            sensitivity=sensitivity if sensitivity in VALID_SENSITIVITY else "conservative",
-            show_reason=self.storage.get_bool_state(
-                self._client_key(owner, "show_match_reason"), True
-            ),
-            ai_enabled=self.storage.get_bool_state(
-                self._client_key(owner, "ai_enabled"), True
-            ),
-            external_ai_enabled=self.storage.get_bool_state(
-                self._client_key(owner, "external_ai_enabled"), False
-            ),
-            positive_feedback=tuple(pos_fb),
-            negative_feedback=tuple(neg_fb),
-        ).normalized()
-
-    def set_smart_option(self, owner_telegram_id: int, name: str, value: object) -> MatchOptions:
-        owner = int(owner_telegram_id)
-        if name == "smart_sensitivity":
-            if str(value) not in VALID_SENSITIVITY:
-                raise ValueError("حساسية غير صالحة")
-            self.storage.set_state(self._client_key(owner, name), str(value))
-        elif name in {"smart_enabled", "whatsapp_links", "telegram_invite_links", "show_match_reason", "ai_enabled", "external_ai_enabled"}:
-            self.storage.set_bool_state(self._client_key(owner, name), bool(value))
-        else:
-            raise ValueError("إعداد غير معروف")
-        opts = self.get_smart_options(owner)
-        self.get_matcher(owner).options = opts
-        return opts
-
-    def get_matcher(self, owner_telegram_id: int = 0) -> StudentLeadMatcher:
-        owner = int(owner_telegram_id)
-        if owner == 0:
-            self.matcher.options = self.get_smart_options(0)
-            return self.matcher
-        cached = self._client_matchers.get(owner)
-        if cached is not None:
-            cached.options = self.get_smart_options(owner)
-            return cached
-        accounts_dir = ROOT / "accounts"
-        accounts_dir.mkdir(exist_ok=True)
-        try:
-            os.chmod(accounts_dir, 0o700)
-        except OSError:
-            pass
-        kw_file = accounts_dir / f"client_{owner}_keywords.json"
-        if not kw_file.exists():
-            base = Path(self.settings.keywords_file)
-            if not base.is_absolute():
-                base = ROOT / base
-            if base.exists():
-                shutil.copyfile(base, kw_file)
-            else:
-                kw_file.write_text('{"categories": {}, "exclude_words": []}\n', encoding="utf-8")
-            try:
-                os.chmod(kw_file, 0o600)
-            except OSError:
-                pass
-        strict = self.storage.get_state(self._client_key(owner, "strictness"), "strict").lower()
-        if strict not in VALID_STRICTNESS:
-            strict = "strict"
-        matcher = StudentLeadMatcher(
-            keywords_file=kw_file,
-            ignore_competitor_ads=self.storage.get_bool_state(
-                self._client_key(owner, "ignore_competitor_ads"), True
-            ),
-            strictness=strict,
-            options=self.get_smart_options(owner),
-        )
-        self._client_matchers[owner] = matcher
-        return matcher
-
-    def get_strictness_for(self, owner_telegram_id: int = 0) -> str:
-        return self.get_matcher(owner_telegram_id).strictness
-
-    def set_strictness_for(self, owner_telegram_id: int, mode: str) -> bool:
-        if not self.get_matcher(owner_telegram_id).set_strictness(mode):
-            return False
-        if int(owner_telegram_id) == 0:
-            self.storage.set_state("filter_strictness", mode)
-        else:
-            self.storage.set_state(self._client_key(owner_telegram_id, "strictness"), mode)
-        return True
-
-    def monitoring_allowed(self, acc: ManagedAccount) -> bool:
-        if not acc.enabled or self.is_paused_for(acc.owner_telegram_id):
-            return False
-        return self.storage.is_subscription_active(acc.owner_telegram_id)
-
-    def active_accounts_count(self) -> int:
-        return sum(
-            1 for a in self.accounts.values() if a.enabled and a.client.is_connected()
-        )
-
-    # --- Connection follow-up: notify owner on drop / return, no spam ---
-    def _load_connection_monitor(self) -> None:
-        try:
-            raw = self.storage.get_state("connection_monitor_v1", "")
-            data = json.loads(raw) if raw else {}
-            if isinstance(data, dict):
-                self._connection_pending = [str(x) for x in data.get("pending", [])][-20:]
-                self._last_disconnect_at = str(data.get("last_disconnect_at", ""))
-                self._last_reconnect_at = str(data.get("last_reconnect_at", ""))
-                pending = data.get("catchup_pending", {})
-                if isinstance(pending, dict):
-                    self._catchup_pending = {str(k): str(v) for k, v in pending.items() if v}
-                missed = data.get("last_missed_count")
-                self._last_missed_count = int(missed) if isinstance(missed, int) else None
-        except Exception:
-            pass
-
-    def _save_connection_monitor(self) -> None:
-        try:
-            self.storage.set_state(
-                "connection_monitor_v1",
-                json.dumps(
-                    {
-                        "pending": self._connection_pending[-20:],
-                        "last_disconnect_at": self._last_disconnect_at,
-                        "last_reconnect_at": self._last_reconnect_at,
-                        "catchup_pending": self._catchup_pending,
-                        "last_missed_count": self._last_missed_count,
-                    },
-                    ensure_ascii=False,
-                ),
-            )
-        except Exception:
-            pass
-
-    @staticmethod
-    def _connection_time(value: str) -> str:
-        try:
-            dt = datetime.fromisoformat(value)
-            return dt.astimezone(YEMEN_TZ).strftime("%Y-%m-%d %I:%M %p")
-        except Exception:
-            return value or "غير معروف"
-
-    def _connection_targets(self) -> dict[str, tuple[str, bool]]:
-        targets: dict[str, tuple[str, bool]] = {}
-        for item in self.accounts_status_snapshot():
-            if not item.get("enabled") or not item.get("subscription_active", True):
-                continue
-            targets[str(item["key"])] = (str(item["label"]), bool(item["connected"]))
-        if self.bot_controller is not None:
-            failures = int(getattr(self.bot_controller, "consecutive_failures", 0) or 0)
-            last_ok = float(getattr(self.bot_controller, "last_success_monotonic", 0) or 0)
-            stale = bool(last_ok and time.monotonic() - last_ok > 180)
-            targets["alert_bot"] = ("بوت التنبيهات", failures < 3 and not stale)
-        return targets
-
-    def connection_status_text(self) -> str:
-        targets = self._connection_targets()
-        account_targets = {k: v for k, v in targets.items() if k != "alert_bot"}
-        connected = sum(1 for _, ok in account_targets.values() if ok)
-        lines = [f"الحسابات المتصلة: {connected}/{len(account_targets)}"]
-        if "alert_bot" in targets:
-            lines.append("بوت التنبيهات: " + ("متصل" if targets["alert_bot"][1] else "منفصل"))
-        if self._last_disconnect_at:
-            lines.append(f"آخر انقطاع: {self._connection_time(self._last_disconnect_at)}")
-        if self._last_reconnect_at:
-            lines.append(f"آخر رجوع: {self._connection_time(self._last_reconnect_at)}")
-        if self._last_missed_count is not None:
-            lines.append(f"طلبات فائتة في آخر مسح تعويضي: {self._last_missed_count}")
-        return "\n".join(lines)
-
-    def device_health_text(self) -> str:
-        """Boot / Wake Lock / battery readiness, with clear warnings.
-
-        Battery exemption cannot be read from inside Termux, so it is
-        reported as unverified with the exact setting to check instead
-        of pretending it is fine.
-        """
-        lines: list[str] = []
-        boot_script = Path.home() / ".termux" / "boot" / "start-student-monitor.sh"
-        if boot_script.exists() and os.access(boot_script, os.X_OK):
-            lines.append("التشغيل بعد إعادة تشغيل الجوال (Boot): جاهز ✅")
-        elif boot_script.exists():
-            lines.append("⚠️ سكربت Boot موجود لكنه غير قابل للتنفيذ — اكتب botupdate لإصلاحه.")
-        else:
-            lines.append("⚠️ سكربت Boot غير موجود — اكتب botupdate، وافتح Termux:Boot مرة واحدة.")
-        wake_file = ROOT / "logs" / "wake_lock.txt"
-        try:
-            ts_text, wake_status = wake_file.read_text(encoding="utf-8").split(maxsplit=1)
-            wake_age = int(time.time() - int(ts_text))
-            if wake_status.strip() == "active" and wake_age <= 180:
-                lines.append(f"منع النوم مع قفل الشاشة (Wake Lock): مفعّل ✅ (آخر تجديد قبل {wake_age} ثانية)")
-            elif wake_status.strip() == "active":
-                lines.append(f"⚠️ Wake Lock قديم (آخر تجديد قبل {wake_age} ثانية) — قد يتوقف مع قفل الشاشة.")
-            else:
-                lines.append("⚠️ Wake Lock غير مفعّل — قد يتوقف البوت مع قفل الشاشة.")
-        except Exception:
-            lines.append("⚠️ لا يوجد سجل Wake Lock بعد — قد يتوقف البوت مع قفل الشاشة.")
-        lines.append(
-            "⚠️ البطارية لا أقدر أتحقق منها من داخل Termux: خلّ بطارية Termux وTermux:Boot "
-            "على «غير مقيدة» ولا تغلق Termux من التطبيقات الحديثة."
-        )
-        return "\n".join(lines)
-
-    def auto_update_enabled(self) -> bool:
-        """Auto-update is ON by default; owner toggles it from the bot."""
-        return self.storage.get_bool_state("auto_update_enabled", True)
-
-    async def maybe_report_auto_update(self) -> None:
-        """Notify the owner about a finished auto-update, once."""
-        result_file = ROOT / "logs" / "auto_update_result.json"
-        try:
-            if not result_file.exists():
-                return
-            data = json.loads(result_file.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        status = str(data.get("status") or "")
-        accounts = str(data.get("accounts_connected") or "")
-        if status == "success":
-            text = "✅ <b>تم تحديث البوت تلقائيًا</b> وإعادة تشغيله."
-            if accounts:
-                text += f"\nالحسابات المتصلة: {accounts}"
-        elif status == "rolled_back":
-            text = "⚠️ <b>فشل التحديث الجديد</b>، ورجع البوت تلقائيًا للإصدار السابق ويعمل."
-            # Do not retry the same broken version in a loop.
-            self.storage.set_state("auto_update_failed_sha", str(data.get("to_sha") or ""))
-        elif status == "failed":
-            text = "❌ <b>فشل التحديث والرجوع</b> — افحص Termux واكتب: <code>botupdate</code>"
-            self.storage.set_state("auto_update_failed_sha", str(data.get("to_sha") or ""))
-        else:
-            return
-        if await self._send_connection_notice(text):
-            try:
-                result_file.unlink()
-            except OSError:
-                pass
-
-    async def maybe_check_for_update(self) -> None:
-        """Check GitHub every ~30min; auto-update safely when enabled.
-
-        Offline (ls-remote fails) means: do nothing, retry next check.
-        A version that already failed once is never retried automatically.
-        """
-        await self.maybe_report_auto_update()
-        now = time.monotonic()
-        if now - getattr(self, "_last_update_check_monotonic", 0.0) < 30 * 60:
-            return
-        self._last_update_check_monotonic = now
-        try:
-            local = await asyncio.to_thread(
-                subprocess.run,
-                ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
-                capture_output=True, text=True, timeout=15,
-            )
-            remote = await asyncio.to_thread(
-                subprocess.run,
-                ["git", "-C", str(ROOT), "ls-remote", "origin", "refs/heads/main"],
-                capture_output=True, text=True, timeout=30,
-            )
-        except Exception:
-            return
-        local_sha = (local.stdout or "").strip()
-        remote_sha = parse_ls_remote(remote.stdout or "")
-        if not update_available(local_sha, remote_sha):
-            return
-        if self.storage.get_state("auto_update_failed_sha") == remote_sha:
-            return
-        if not self.auto_update_enabled():
-            if self.storage.get_state("update_notified_sha") == remote_sha:
-                return
-            self.storage.set_state("update_notified_sha", remote_sha)
-            await self._send_connection_notice(
-                "🔄 <b>فيه تحديث جديد للبوت</b>\n"
-                "التحديث التلقائي معطّل — اكتب في Termux: <code>botupdate</code>"
-            )
-            return
-        if getattr(self, "_auto_update_started_sha", "") == remote_sha:
-            return
-        self._auto_update_started_sha = remote_sha
-        await self._send_connection_notice(
-            "🔄 <b>يحدّث البوت نفسه الآن…</b>\n"
-            "نسخة احتياطية ثم تحديث وإعادة تشغيل، وإذا فشل يرجع للإصدار السابق وحده."
-        )
-        try:
-            log_path = ROOT / "logs" / "auto_update.log"
-            log_path.parent.mkdir(exist_ok=True)
-            with log_path.open("ab") as log_fh:
-                subprocess.Popen(
-                    ["bash", str(ROOT / "auto_update.sh"), local_sha, remote_sha],
-                    cwd=str(ROOT),
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-        except Exception as exc:
-            logger.warning("تعذر بدء التحديث التلقائي: %s", exc)
-
-    async def _send_connection_notice(self, text: str) -> bool:
-        if self.bot_controller is not None:
-            try:
-                if await self.bot_controller.send(text):
-                    return True
-            except Exception:
-                pass
-        try:
-            fallback = next(
-                (a.client for a in self.accounts.values() if a.client.is_connected()), None
-            )
-            return await self.notifier.send_alert(text, fallback_client=fallback)
-        except Exception:
-            return False
-
-
-    async def catch_up_account(self, acc: ManagedAccount, since: datetime) -> tuple[int, bool]:
-        """Scan monitored groups for requests that arrived while offline.
-
-        Returns (missed_alerts_sent, completed). Already-alerted messages are
-        skipped by message id + text dedup, so nothing is sent twice.
-        """
-        if acc.key in self._catchup_running:
-            return 0, False
-        if not acc.client.is_connected():
-            return 0, False
-        try:
-            if not self.monitoring_allowed(acc):
-                return 0, False
-        except Exception:
-            return 0, False
-        if not hasattr(acc.client, "iter_dialogs") or not hasattr(acc.client, "iter_messages"):
-            return 0, True
-        if since.tzinfo is None:
-            since = since.replace(tzinfo=timezone.utc)
-        self._catchup_running.add(acc.key)
-        sent = 0
-
-        async def _no_entity():
-            return None
-        try:
-            dialogs = 0
-            async for dialog in acc.client.iter_dialogs():
-                if not (getattr(dialog, "is_group", False) or getattr(dialog, "is_channel", False)):
-                    continue
-                dialogs += 1
-                if dialogs > 300:
-                    break
-                chat_id = getattr(dialog, "id", None)
-                is_broadcast = bool(getattr(dialog, "is_channel", False) and not getattr(dialog, "is_group", False))
-                if not self._should_monitor_chat(chat_id, is_channel=is_broadcast, owner_telegram_id=acc.owner_telegram_id):
-                    continue
-                async for msg in acc.client.iter_messages(dialog.entity, limit=100):
-                    msg_date = getattr(msg, "date", None)
-                    if msg_date is None:
-                        continue
-                    if msg_date.tzinfo is None:
-                        msg_date = msg_date.replace(tzinfo=timezone.utc)
-                    if msg_date < since:
-                        break  # iter_messages is newest-first
-                    event = SimpleNamespace(
-                        raw_text=(getattr(msg, "message", None) or getattr(msg, "text", None) or ""),
-                        chat_id=getattr(msg, "chat_id", None) or chat_id,
-                        sender_id=getattr(msg, "sender_id", None),
-                        id=getattr(msg, "id", 0),
-                        date=msg_date,
-                        is_group=bool(getattr(dialog, "is_group", False)),
-                        is_channel=bool(getattr(dialog, "is_channel", False)),
-                        sender=getattr(msg, "sender", None),
-                        chat=dialog.entity,
-                        get_sender=getattr(msg, "get_sender", None) if callable(getattr(msg, "get_sender", None)) else _no_entity,
-                        get_chat=getattr(msg, "get_chat", None) if callable(getattr(msg, "get_chat", None)) else _no_entity,
-                    )
-                    if await self._process_incoming(acc, event, missed=True):
-                        sent += 1
-            return sent, True
-        except FloodWaitError as exc:
-            logger.warning("FloodWait أثناء المسح التعويضي %s: %ds", acc.label, exc.seconds)
-            return sent, False
-        except Exception as exc:
-            logger.warning("تعذر المسح التعويضي للحساب %s: %s", acc.label, exc)
-            return sent, False
-        finally:
-            self._catchup_running.discard(acc.key)
-
-    async def _run_pending_catchups(self, targets: dict[str, tuple[str, bool]]) -> list[str]:
-        """After reconnect, scan each recovered account once; return summary lines."""
-        lines: list[str] = []
-        for key, since_iso in list(self._catchup_pending.items()):
-            acc = self.accounts.get(key)
-            if acc is None or not targets.get(key, ("", False))[1]:
-                continue
-            try:
-                since = datetime.fromisoformat(since_iso)
-            except Exception:
-                self._catchup_pending.pop(key, None)
-                continue
-            try:
-                sent, completed = await asyncio.wait_for(
-                    self.catch_up_account(acc, since), timeout=90
-                )
-            except asyncio.TimeoutError:
-                sent, completed = 0, False
-            if completed:
-                self._catchup_pending.pop(key, None)
-                self._last_missed_count = sent
-                lines.append(f"📥 طلبات فائتة أثناء الانقطاع ({html.escape(acc.label)}): {sent}")
-        return lines
-
-    async def check_connection_changes(self, now: datetime | None = None) -> None:
-        if not hasattr(self, "_catchup_pending"):
-            self._catchup_pending = {}
-            self._catchup_running = set()
-            self._last_missed_count = None
-        now = now or datetime.now(timezone.utc)
-        now_iso = now.isoformat()
-        targets = self._connection_targets()
-        events: list[str] = []
-        first = not self._connection_monitor_ready
-        for key, (label, connected) in targets.items():
-            previous = self._connection_state.get(key)
-            if previous is None:
-                self._connection_state[key] = {
-                    "label": label,
-                    "connected": connected,
-                    "since": "" if connected else now_iso,
-                }
-                if not first and not connected:
-                    self._last_disconnect_at = now_iso
-                    if key != "alert_bot":
-                        self._catchup_pending.setdefault(key, now_iso)
-                    events.append(f"🔴 انفصل: {html.escape(label)} — {self._connection_time(now_iso)}")
-                continue
-            was = bool(previous.get("connected"))
-            previous["label"] = label
-            if was and not connected:
-                previous["connected"] = False
-                previous["since"] = now_iso
-                self._last_disconnect_at = now_iso
-                if key != "alert_bot":
-                    self._catchup_pending.setdefault(key, now_iso)
-                events.append(f"🔴 انفصل: {html.escape(label)} — {self._connection_time(now_iso)}")
-            elif not was and connected:
-                since = str(previous.get("since") or "")
-                previous["connected"] = True
-                previous["since"] = ""
-                self._last_reconnect_at = now_iso
-                detail = f" (انفصل {self._connection_time(since)})" if since else ""
-                events.append(
-                    f"🟢 رجع الاتصال: {html.escape(label)} — {self._connection_time(now_iso)}{detail}"
-                )
-        self._connection_monitor_ready = True
-        events.extend(await self._run_pending_catchups(targets))
-        if events:
-            connected_count = sum(
-                1 for k, (_, ok) in targets.items() if k != "alert_bot" and ok
-            )
-            total_count = sum(1 for k in targets if k != "alert_bot")
-            events.append(f"الحسابات المتصلة الآن: {connected_count}/{total_count}")
-            self._connection_pending.append("\n".join(events))
-        # Retry queued notices (e.g. total outage) until one gets through.
-        while self._connection_pending:
-            if await self._send_connection_notice(self._connection_pending[0]):
-                self._connection_pending.pop(0)
-            else:
-                break
-        self._save_connection_monitor()
-
-    def accounts_status_snapshot(self) -> list[dict[str, object]]:
-        """Per-account state for status/heartbeat. Never includes secrets."""
-        rows: list[dict[str, object]] = []
-        seen_keys: set[str] = set()
-        for acc in self.accounts.values():
-            seen_keys.add(acc.key)
-            rows.append(
-                {
-                    "key": acc.key,
-                    "label": acc.label,
-                    "primary": acc.is_primary,
-                    "enabled": acc.enabled,
-                    "owner_telegram_id": acc.owner_telegram_id,
-                    "subscription_active": self.storage.is_subscription_active(acc.owner_telegram_id),
-                    "connected": bool(acc.client.is_connected()),
-                    "messages_scanned": acc.messages_scanned,
-                    "alerts_caught": acc.alerts_caught,
-                    "last_error": acc.last_error,
-                }
-            )
-        # Saved accounts that failed to load must still be visible, not hidden.
-        for row in self.storage.list_all_accounts():
-            key = f"sec_{int(row['id'])}"
-            if key in seen_keys:
-                continue
-            rows.append(
-                {
-                    "key": key,
-                    "label": row["label"],
-                    "primary": False,
-                    "enabled": bool(row.get("enabled", 1)),
-                    "owner_telegram_id": int(row.get("owner_telegram_id") or 0),
-                    "subscription_active": self.storage.is_subscription_active(int(row.get("owner_telegram_id") or 0)),
-                    "connected": False,
-                    "messages_scanned": 0,
-                    "alerts_caught": 0,
-                    "last_error": "غير متصل",
-                }
-            )
-        return rows
-
-    def write_heartbeat(self) -> None:
-        try:
-            logs_dir = ROOT / "logs"
-            logs_dir.mkdir(exist_ok=True)
-            payload = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "pid": os.getpid(),
-                # Set by run_forever.sh from `git rev-parse --short HEAD`.
-                # Lets update/check prove the NEW code is the one running,
-                # instead of trusting a heartbeat left by the old process.
-                "version": os.getenv("APP_VERSION", "").strip() or "unknown",
-                "owner_chat_id": str(self.me_id or ""),
-                "paused": self.storage.is_paused(),
-                "accounts_active": self.active_accounts_count(),
-                "last_disconnect_at": self._last_disconnect_at,
-                "last_reconnect_at": self._last_reconnect_at,
-                "connection_pending_notices": len(self._connection_pending),
-                "last_alert_latency_ms": self.last_alert_latency_ms,
-                "last_alert_process_ms": self.last_alert_process_ms,
-                "accounts": self.accounts_status_snapshot(),
-                "bot_polling_failures": getattr(
-                    self.bot_controller, "consecutive_failures", 0
-                ),
-                "bot_last_success_age_seconds": (
-                    round(
-                        time.monotonic()
-                        - self.bot_controller.last_success_monotonic,
-                        1,
-                    )
-                    if self.bot_controller is not None
-                    and self.bot_controller.last_success_monotonic
-                    else None
-                ),
-            }
-            tmp_path = logs_dir / "heartbeat.json.tmp"
-            tmp_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            tmp_path.replace(logs_dir / "heartbeat.json")
-        except Exception as exc:  # heartbeat must never kill monitoring
-            logger.debug("تعذر كتابة heartbeat: %s", exc)
-
-    def _should_monitor_chat(
-        self, chat_id: int, is_channel: bool, owner_telegram_id: int = 0
-    ) -> bool:
-        owner = int(owner_telegram_id)
-        monitor_channels = (
-            self.get_monitor_channels()
-            if owner == 0
-            else self.storage.get_bool_state(self._client_key(owner, "monitor_channels"), False)
-        )
-        if is_channel and not monitor_channels:
-            return False
-        if owner == 0 and chat_id in self.settings.excluded_chat_ids:
-            return False
-        if chat_id in self.storage.get_excluded_chat_ids(owner):
-            return False
-        if owner == 0 and self.settings.monitor_mode == "whitelist":
-            return chat_id in self.settings.allowed_chat_ids
-        return True
-
-    def _register_account_handlers(self, acc: ManagedAccount) -> None:
-        if acc.handler_registered:
-            return
-        acc.handler_registered = True
-
-        @acc.client.on(events.NewMessage(incoming=True))
-        async def on_group_message(event: events.NewMessage.Event) -> None:
-            await self._process_incoming(acc, event)
-
-    async def _process_incoming(self, acc: ManagedAccount, event, missed: bool = False) -> bool:
-        """Match one message and alert if it is a real request. True if alerted."""
-        if True:
-            received_mono = time.monotonic()
-            try:
-                if not self.monitoring_allowed(acc):
-                    return False
-                if not (event.is_group or event.is_channel):
-                    return False
-
-                now_mono = time.monotonic()
-                self.last_message_monotonic = now_mono
-                acc.last_message_monotonic = now_mono
-
-                text = (event.raw_text or "").strip()
-                min_len = self.get_min_message_length()
-                if not text or (
-                    len(text) < min_len
-                    and not detect_links(text)
-                    and not clear_service_request(text)[0]
-                ):
-                    return False
-
-                chat_id = event.chat_id
-                if isinstance(self.settings.alert_target, int) and chat_id == self.settings.alert_target:
-                    return False
-                is_broadcast_channel = bool(event.is_channel and not event.is_group)
-                if not self._should_monitor_chat(chat_id, is_channel=is_broadcast_channel, owner_telegram_id=acc.owner_telegram_id):
-                    return False
-
-                # Fast zero-network self check before matching
-                if self.settings.ignore_self and acc.user_id and event.sender_id == acc.user_id:
-                    return False
-
-                # Match FIRST using pre-compiled regexes (avoids network lookup on 99% of chatter!)
-                t0 = time.perf_counter()
-                result = self.get_matcher(acc.owner_telegram_id).match(
-                    text,
-                    min_length=min_len,
-                    strictness=self.get_strictness_for(acc.owner_telegram_id),
-                )
-                opts_now = self.get_smart_options(acc.owner_telegram_id)
-                if (
-                    False and opts_now.external_ai_enabled
-                    and self.settings.has_external_ai
-                    and (not result.matched or result.ai_confidence < 0.75)
-                    and (result.ai_confidence >= 0.3 or result.categories or result.keywords)
-                ):
-                    ext = await classify_external(
-                        text,
-                        api_key=self.settings.ai_api_key,
-                        model=self.settings.ai_model,
-                        base_url=self.settings.ai_base_url,
-                        timeout=self.settings.ai_timeout,
-                    )
-                    if ext is not None and ext.matched and ext.confidence >= 0.85 and ext.category in {"homework", "projects", "assignments", "medical_excuse", "companion_excuse", "postgraduate"} and not result.matched:
-                        result.matched = True
-                        result.score = max(result.score, ext.score)
-                        result.confidence = "عالية" if ext.confidence >= 0.8 else "متوسطة"
-                        if ext.label not in result.categories:
-                            result.categories.append(ext.label)
-                        result.ai_category = ext.category
-                        result.ai_confidence = ext.confidence
-                        result.ai_reason = ext.reason
-                        result.reason = ext.reason
-                self.total_match_ms += (time.perf_counter() - t0) * 1000.0
-                self.messages_scanned += 1
-                acc.messages_scanned += 1
-                neg_score, pos_score = self.storage.feedback_scores(acc.owner_telegram_id, text)
-                if neg_score >= 0.74:
-                    logger.debug("مستبعدة نهائيًا بتقييم صاحبها في %s", chat_id)
-                    return False
-                if pos_score >= 0.8 and not str(result.excluded_reason).startswith(("competitor", "exclude_word", "embedded_instruction")):
-                    if result.matched:
-                        result.score = min(10, result.score + 3)
-                        result.confidence = "عالية"
-                    else:
-                        result = MatchResult(
-                            matched=True, score=8, confidence="عالية",
-                            categories=["مشابه لطلب مناسب"],
-                            ai_reason="مشابه لرسالة قيّمتها مناسبة",
-                            reason="مشابه لرسالة قيّمتها مناسبة",
-                        )
-                if not result.matched:
-                    if result.excluded_reason:
-                        logger.debug("استبعاد في %s (%s)", chat_id, result.excluded_reason)
-                    return False
-
-                if self.storage.has_alert_for_message(chat_id, event.id, acc.owner_telegram_id):
-                    return False
-                dedup_h = self.get_dedup_hours()
-                if self.storage.is_duplicate(text, dedup_h, acc.owner_telegram_id):
-                    logger.debug("رسالة مكررة في %s (%s)", chat_id, acc.label)
-                    return False
-
-                # Fetch sender/chat ONLY after match & dedup pass (prefer cached event properties)
-                sender = event.sender
-                if sender is None and result.score < 8:
-                    sender = await event.get_sender()
-                sender_id, sender_name, sender_username, is_bot = get_sender_info(sender)
-                if sender_id is None:
-                    sender_id = event.sender_id
-
-                if self.settings.ignore_bots and is_bot:
-                    return False
-                if self.settings.ignore_self and acc.user_id and sender_id == acc.user_id:
-                    return False
-
-                chat = event.chat
-                if chat is None and result.score < 8:
-                    chat = await event.get_chat()
-                chat_title = getattr(chat, "title", None) or str(chat_id)
-                message_link = build_message_link(chat, event.id)
-
-                acc_label = acc.label
-                alert_id = self.storage.record_alert(
-                    chat_id=chat_id,
-                    chat_title=chat_title,
-                    sender_id=sender_id,
-                    sender_name=sender_name,
-                    sender_username=sender_username,
-                    message_id=event.id,
-                    message_link=message_link,
-                    categories=result.categories,
-                    keywords=(result.strong_phrases + result.keywords),
-                    confidence=result.confidence,
-                    message_text=text,
-                    account_label=acc.label,
-                    owner_telegram_id=acc.owner_telegram_id,
-                )
-                acc.alerts_caught += 1
-
-                alert_html = format_alert_html(
-                    chat_title=chat_title,
-                    sender_name=sender_name,
-                    sender_id=sender_id,
-                    sender_username=sender_username,
-                    message_text=text,
-                    message_link=message_link,
-                    result=result,
-                    account_label=acc_label,
-                    show_reason=self.get_smart_options(acc.owner_telegram_id).show_reason,
-                    timestamp=getattr(event, "date", None),
-                )
-                if missed:
-                    alert_html = "⏰ <b>وصلت أثناء الانقطاع</b>\n" + alert_html
-                markup = build_alert_markup(
-                    alert_id=alert_id,
-                    chat_id=chat_id,
-                    message_link=message_link,
-                    sender_username=sender_username,
-                    sender_id=sender_id,
-                    handled=False,
-                )
-
-                if acc.owner_telegram_id:
-                    sent = await self.notifier.send_alert_to_client(
-                        acc.owner_telegram_id, alert_html, reply_markup=markup
-                    )
-                    if not sent:
-                        logger.warning("تعذر إرسال تنبيه للعميل %s", acc.owner_telegram_id)
-                else:
-                    if not await self.notifier.send_alert(
-                        alert_html,
-                        reply_markup=markup,
-                        fallback_client=acc.client,
-                    ):
-                        logger.warning("تعذر إرسال تنبيه المالك عبر بوت التنبيهات")
-                self.last_alert_process_ms = round((time.monotonic() - received_mono) * 1000, 1)
-                event_date = getattr(event, "date", None)
-                if event_date is not None:
-                    try:
-                        self.last_alert_latency_ms = round(
-                            max(0.0, (datetime.now(timezone.utc) - event_date).total_seconds() * 1000), 1
-                        )
-                    except Exception:
-                        pass
-                return True
-                logger.info(
-                    "عميل جديد [%s] | %s | %s | %s (%d/10) | %s",
-                    acc.label,
-                    chat_title,
-                    sender_name,
-                    result.confidence,
-                    result.score,
-                    " · ".join(result.categories),
-                )
-            except FloodWaitError as exc:
-                logger.warning("FloodWait للحساب %s: الانتظار %ds", acc.label, exc.seconds)
-                return False
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("خطأ أثناء معالجة رسالة في الحساب %s: %s", acc.label, exc)
-                return False
-
-    def _register_primary_commands(self) -> None:
-        # Private admin commands strictly inside Saved Messages (legacy backup)
-        @self.client.on(events.NewMessage(outgoing=True, pattern=r"^\.[a-z]+"))
-        async def on_command(event: events.NewMessage.Event) -> None:
-            if not self.me_id or event.chat_id != self.me_id:
-                return
-
-            raw = (event.raw_text or "").strip()
-            parts = raw.split(maxsplit=1)
-            cmd = parts[0].lower()
-            arg = parts[1].strip() if len(parts) > 1 else ""
-
-            if cmd == ".help":
-                await event.reply(HELP_TEXT, parse_mode="html")
-            elif cmd == ".status":
-                stats = self.storage.get_stats()
-                state_str = "❚❚ متوقف مؤقتًا" if self.storage.is_paused() else "● يعمل ويراقب"
-                mode_str = "مجموعات محددة فقط" if self.settings.monitor_mode == "whitelist" else "كل المجموعات"
-                delivery_str = "بوت التنبيهات (Bot API)" if self.notifier.use_alert_bot else "بوت التنبيهات غير مهيأ"
-                strict_str = STRICTNESS_LABELS.get(self.get_strictness(), self.get_strictness())
-                acc_lines = []
-                for item in self.accounts_status_snapshot():
-                    if int(item.get("owner_telegram_id") or 0) != 0:
-                        continue
-                    if not item["enabled"]:
-                        dot = "❚❚"
-                    elif item["connected"]:
-                        dot = "●"
-                    else:
-                        dot = "○"
-                    acc_lines.append(
-                        f"  {dot} {html.escape(str(item['label']))} — "
-                        f"فحص {item['messages_scanned']} · التقاط {item['alerts_caught']}"
-                    )
-                total_accounts = 1 + len(self.storage.list_accounts_for_owner(0))
-                msg = (
-                    f"<b>حالة البوت:</b> {state_str}\n"
-                    f"<b>الحسابات النشطة:</b> {self.active_accounts_count()}/{total_accounts}\n"
-                    + "\n".join(acc_lines)
-                    + "\n"
-                    f"<b>حساسية الالتقاط:</b> {html.escape(strict_str)}\n"
-                    f"<b>وضع المراقبة:</b> {mode_str}\n"
-                    f"<b>التنبيهات عبر:</b> {html.escape(delivery_str)}\n"
-                    f"<b>تنبيهات اليوم (UTC):</b> {stats['today']}\n"
-                    f"<b>إجمالي التنبيهات:</b> {stats['total']}\n"
-                    f"<b>عدد التصنيفات:</b> {len(self.matcher.categories)}\n"
-                    f"<b>عبارات الاستبعاد:</b> {len(self.matcher.exclude_words)}"
-                )
-                await event.reply(msg, parse_mode="html")
-            elif cmd == ".pause":
-                self.storage.set_paused(True)
-                await event.reply("❚❚ تم إيقاف المراقبة مؤقتًا. أرسل <code>.resume</code> للاستئناف.", parse_mode="html")
-            elif cmd == ".resume":
-                self.storage.set_paused(False)
-                await event.reply("● تم استئناف مراقبة المجموعات.", parse_mode="html")
-            elif cmd == ".groups":
-                lines = ["<b>المجموعات الموجودة في حسابك:</b>\n"]
-                count = 0
-                monitor_chans = self.get_monitor_channels()
-                async for dialog in self.client.iter_dialogs():
-                    if dialog.is_group or (monitor_chans and dialog.is_channel):
-                        full_id = utils.get_peer_id(dialog.entity)
-                        title = html.escape(dialog.name or "بدون اسم")
-                        kind = "مجموعة" if dialog.is_group else "قناة"
-                        lines.append(f"• {title} ({kind})\n  <code>{full_id}</code>")
-                        count += 1
-                if count == 0:
-                    await event.reply("لم يتم العثور على مجموعات في هذا الحساب.")
-                    return
-                lines.append(f"\nالإجمالي: <b>{count}</b>")
-                chunk = ""
-                for line in lines:
-                    if len(chunk) + len(line) > 3800:
-                        await event.reply(chunk, parse_mode="html")
-                        chunk = ""
-                    chunk += line + "\n"
-                if chunk.strip():
-                    await event.reply(chunk, parse_mode="html")
-            elif cmd == ".keywords":
-                lines = ["<b>الكلمات المفتاحية حسب التصنيف:</b>\n"]
-                for cat, words in self.matcher.categories.items():
-                    lines.append(f"<b>• {html.escape(cat)}:</b> {html.escape('، '.join(words))}")
-                lines.append(f"\n<b>الاستبعادات:</b> {html.escape('، '.join(self.matcher.exclude_words[:25]))}")
-                if len(self.matcher.exclude_words) > 25:
-                    lines.append(f"(+{len(self.matcher.exclude_words) - 25} عبارة أخرى في keywords.json)")
-                await event.reply("\n".join(lines)[:4000], parse_mode="html")
-            elif cmd == ".add":
-                if not arg:
-                    await event.reply("الاستخدام: <code>.add كلمة</code> أو <code>.add التصنيف: كلمة</code>", parse_mode="html")
-                    return
-                if ":" in arg:
-                    cat, word = arg.split(":", 1)
-                    category, keyword = cat.strip() or "مخصصة", word.strip()
-                else:
-                    category, keyword = "مخصصة", arg
-                if self.matcher.add_keyword(keyword, category=category):
-                    await event.reply(f"✓ تمت إضافة <b>{html.escape(keyword)}</b> إلى تصنيف <b>{html.escape(category)}</b>.", parse_mode="html")
-                else:
-                    await event.reply("هذه الكلمة موجودة مسبقًا أو غير صالحة.")
-            elif cmd == ".del":
-                if not arg:
-                    await event.reply("الاستخدام: <code>.del كلمة</code>", parse_mode="html")
-                    return
-                removed = self.matcher.remove_keyword(arg)
-                if removed:
-                    await event.reply(f"✕ تم حذف <b>{html.escape(arg)}</b> من: {html.escape('، '.join(removed))}", parse_mode="html")
-                else:
-                    await event.reply("لم يتم العثور على هذه الكلمة.")
-            elif cmd == ".exclude":
-                if not arg:
-                    await event.reply("الاستخدام: <code>.exclude عبارة</code>", parse_mode="html")
-                    return
-                if self.matcher.add_exclude(arg):
-                    await event.reply(f"تمت إضافة عبارة الاستبعاد: <b>{html.escape(arg)}</b>", parse_mode="html")
-                else:
-                    await event.reply("هذه العبارة موجودة مسبقًا.")
-            elif cmd == ".unexclude":
-                if not arg:
-                    await event.reply("الاستخدام: <code>.unexclude عبارة</code>", parse_mode="html")
-                    return
-                if self.matcher.remove_exclude(arg):
-                    await event.reply(f"✓ تمت إزالة عبارة الاستبعاد: <b>{html.escape(arg)}</b>", parse_mode="html")
-                else:
-                    await event.reply("لم يتم العثور على هذه العبارة.")
-            elif cmd == ".reload":
-                self.matcher.load()
-                await event.reply("↻ تم إعادة تحميل ملف <code>keywords.json</code> بنجاح.", parse_mode="html")
-            elif cmd == ".test":
-                if not arg:
-                    await event.reply("الاستخدام: <code>.test نص الرسالة</code>", parse_mode="html")
-                    return
-                res = self.matcher.match(
-                    arg,
-                    min_length=self.get_min_message_length(),
-                    strictness=self.get_strictness(),
-                )
-                if res.matched:
-                    await event.reply(
-                        f"✓ <b>مطابقة!</b> ({res.score}/10) — حساسية الالتقاط: <b>{html.escape(res.confidence)}</b>\n"
-                        f"التصنيف: {html.escape(' • '.join(res.categories))}\n"
-                        f"الكلمات: {html.escape('، '.join(res.strong_phrases + res.keywords))}\n"
-                        f"التفصيل: {html.escape(res.score_breakdown or '—')}",
-                        parse_mode="html",
-                    )
-                else:
-                    reason = html.escape(res.excluded_reason or "لا توجد كلمات طلب/خدمة مطابقة")
-                    await event.reply(f"✕ <b>لن يتم إرسال تنبيه.</b>\nالسبب: <code>{reason}</code>", parse_mode="html")
-
-    async def attach_secondary_account(
-        self,
-        *,
-        db_id: int,
-        label: str,
-        client: TelegramClient,
-        user_id: int | None,
-        username: str,
-        display_name: str,
-        enabled: bool = True,
-        owner_telegram_id: int = 0,
-    ) -> None:
-        key = f"sec_{db_id}"
-        previous = self.accounts.get(key)
-        acc = ManagedAccount(
-            key=key,
-            label=label,
-            client=client,
-            is_primary=False,
-            db_id=db_id,
-            user_id=user_id,
-            username=username,
-            display_name=display_name,
-            enabled=enabled,
-            owner_telegram_id=int(owner_telegram_id),
-        )
-        if previous is not None:
-            acc.messages_scanned = previous.messages_scanned
-            acc.alerts_caught = previous.alerts_caught
-            acc.last_message_monotonic = previous.last_message_monotonic
-        self.accounts[key] = acc
-        self._register_account_handlers(acc)
-        self._account_retry_state.pop(key, None)
-        if previous is not None and previous.client is not client:
-            # One live client per saved session: an old disconnected client
-            # left around can lock the session file or double-handle updates.
-            try:
-                await previous.client.disconnect()
-            except Exception:
-                pass
-        logger.info("تم تفعيل حساب مراقبة إضافي: %s (ID=%s | نشط=%s)", label, user_id, enabled)
-
-    def set_secondary_account_enabled(self, db_id: int, enabled: bool) -> bool:
-        key = f"sec_{db_id}"
-        ok = self.storage.set_account_enabled(db_id, enabled)
-        acc = self.accounts.get(key)
-        if acc is not None:
-            acc.enabled = enabled
-        return ok
-
-    async def remove_secondary_account(self, db_id: int) -> bool:
-        key = f"sec_{db_id}"
-        acc = self.accounts.pop(key, None)
-        if acc is not None:
-            try:
-                await acc.client.disconnect()
-            except Exception:
-                pass
-        removed = self.storage.remove_account(db_id)
-        if removed:
-            session_base = removed.get("session_path", "")
-            if session_base:
-                for suffix in ("", ".session", ".session-journal"):
-                    p = Path(f"{session_base}{suffix}")
-                    if p.exists():
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
-            return True
+STATE_FILE = ROOT / "simple_state.json"
+STATUS_FILE = ROOT / "logs" / "status.json"
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("simple-bot")
+
+_SERVICES = (
+    "واجب|واجبات|تكليف|تكاليف|مشروع|مشاريع|بحث|ابحاث|تقرير|تقارير|"
+    "برزنتيشن|عرض تقديمي|عروض|رساله ماجستير|ماجستير|دبلوم|دبلومات|"
+    "عذر طبي|سكاليف|مرافق مريض|حضور محاضره|حضور محاضرات|محاضرات|"
+    "بلاك بورد|بلاكبورد|شرح|تلخيص|ملخص|كويز|اختبار قصير"
+)
+_REQUEST = (
+    "ابي|ابغى|ابغا|احتاج|محتاج|مين|من يعرف|احد يعرف|تعرفون|تعرفوا|"
+    "وين القي|دلوني|تكفون|ضروري|يسوي|يسوون|يحل|يحلون|يكتب|"
+    "يشرح|يلخص|ينجز|يطلع|يحضر|يساعدني|مساعدة"
+)
+_SERVICE_RE = re.compile(_SERVICES)
+_REQUEST_RE = re.compile(_REQUEST)
+_AD_RE = re.compile(r"(خصم|عرض خاص|ارخص|الافضل|سعر|ريال|تواصل واتساب|wa\.me|chat\.whatsapp)")
+_LINK_ONLY_RE = re.compile(r"^\s*(https?://|t\.me/|@)\S+\s*$")
+
+
+def normalize(text: str) -> str:
+    text = re.sub(r"[\u064b-\u0652\u0640]", "", text or "")
+    return (text.replace("إ", "ا").replace("أ", "ا").replace("آ", "ا")
+            .replace("ة", "ه").replace("ى", "ي").lower())
+
+
+def is_request(text: str) -> bool:
+    t = normalize(text).strip()
+    if len(t.split()) < 3 or _LINK_ONLY_RE.match(t) or _AD_RE.search(t):
+        return False
+    return bool(_SERVICE_RE.search(t) and _REQUEST_RE.search(t))
+
+
+def load_paused() -> bool:
+    try:
+        return bool(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("paused"))
+    except Exception:
         return False
 
-    async def _connect_secondary_row(self, row: dict) -> tuple[bool, str]:
-        key = f"sec_{int(row['id'])}"
-        if key in self._connecting_accounts:
-            return False, f"جارٍ الاتصال بالحساب «{row['label']}» بالفعل"
-        self._connecting_accounts.add(key)
-        try:
-            return await self._connect_secondary_row_inner(row)
-        finally:
-            self._connecting_accounts.discard(key)
 
-    async def _connect_secondary_row_inner(self, row: dict) -> tuple[bool, str]:
-        db_id = int(row["id"])
-        key = f"sec_{db_id}"
-        existing = self.accounts.get(key)
-        if existing is not None and existing.client.is_connected():
-            existing.enabled = bool(row.get("enabled", 1))
-            existing.last_error = ""
-            self._account_retry_state.pop(key, None)
-            return True, ""
-        if existing is not None:
-            # Release the stale client before opening the same session file.
-            try:
-                await asyncio.wait_for(existing.client.disconnect(), timeout=10)
-            except Exception:
-                pass
+def save_paused(paused: bool) -> None:
+    STATE_FILE.write_text(json.dumps({"paused": paused}), encoding="utf-8")
 
-        owner_id = int(row.get("owner_telegram_id") or 0)
-        if owner_id and not self.storage.is_subscription_active(owner_id):
-            return False, "اشتراك العميل غير مفعّل أو منتهٍ"
-        session_base = row["session_path"]
-        session_file = Path(f"{session_base}.session")
-        if not session_file.exists():
-            # Fallback relative to ROOT in case cwd changed
-            alt_base = str(ROOT / session_base)
-            if Path(f"{alt_base}.session").exists():
-                session_base = alt_base
-                session_file = Path(f"{alt_base}.session")
-            else:
-                return False, f"ملف الجلسة مفقود للحساب «{row['label']}»"
 
-        client = TelegramClient(
-            session_base,
-            self.settings.api_id,
-            self.settings.api_hash,
-            connection_retries=5,
-            retry_delay=1,
-            auto_reconnect=True,
-        )
-        try:
-            # A single stuck account must not block every other account.
-            await asyncio.wait_for(client.connect(), timeout=45)
-            if not await asyncio.wait_for(client.is_user_authorized(), timeout=20):
-                await client.disconnect()
-                return False, f"انتهت صلاحية جلسة الحساب «{row['label']}» — احذفه وأعد إضافته."
-            me = await asyncio.wait_for(client.get_me(), timeout=20)
-            name = " ".join(p for p in (me.first_name, me.last_name) if p).strip() or row["display_name"]
-            await self.attach_secondary_account(
-                db_id=db_id,
-                label=row["label"],
-                client=client,
-                user_id=me.id,
-                username=me.username or "",
-                display_name=name,
-                enabled=bool(row.get("enabled", 1)),
-                owner_telegram_id=owner_id,
-            )
-            try:
-                os.chmod(session_file, 0o600)
-            except OSError:
-                pass
-            return True, ""
-        except Exception as exc:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            return False, f"تعذر تشغيل الحساب «{row['label']}»: {exc}"
+def write_status(connected: int, total: int, paused: bool) -> None:
+    try:
+        STATUS_FILE.parent.mkdir(exist_ok=True)
+        STATUS_FILE.write_text(json.dumps({
+            "time": int(time.time()), "connected": connected,
+            "total": total, "paused": paused}), encoding="utf-8")
+    except Exception:
+        pass
 
-    async def _load_saved_secondary_accounts(self) -> None:
-        self.account_warnings.clear()
-        rows = [
-            r for r in self.storage.list_all_accounts()
-            if self.storage.is_subscription_active(int(r.get("owner_telegram_id") or 0))
-        ]
-        if not rows:
-            return
-        # Load in parallel: one slow/broken account cannot delay the rest.
-        results = await asyncio.gather(
-            *(self._connect_secondary_row(row) for row in rows),
-            return_exceptions=True,
-        )
-        for row, result in zip(rows, results):
-            if isinstance(result, Exception):
-                reason = f"تعذر تشغيل الحساب «{row['label']}»: {result}"
-                logger.warning("%s", reason)
-                self.account_warnings.append(reason)
-                continue
-            ok, reason = result
-            if not ok and reason:
-                logger.warning("%s", reason)
-                self.account_warnings.append(reason)
 
-    async def _probe_account(self, acc: ManagedAccount) -> bool:
-        """Verify a seemingly connected client really answers Telegram.
+def menu_markup(paused: bool) -> dict:
+    toggle = "▶️ تشغيل" if paused else "⏸️ إيقاف"
+    return {"inline_keyboard": [[
+        {"text": "📊 الحالة", "callback_data": "status"},
+        {"text": toggle, "callback_data": "toggle"}]]}
 
-        After a network drop Telethon can keep reporting ``is_connected()``
-        for a dead socket. A short real request exposes that; disconnecting
-        then lets the normal supervisor path rebuild the connection as soon
-        as the network is back, instead of waiting forever.
-        """
-        if not acc.client.is_connected():
+
+def status_text(connected: int, total: int, paused: bool) -> str:
+    state = "متوقف ⏸️" if paused else "يعمل ✅"
+    return f"الحالة: {state}\nالحسابات المتصلة: {connected}/{total}"
+
+
+class SimpleBot:
+    def __init__(self) -> None:
+        from dotenv import load_dotenv
+        load_dotenv(ROOT / ".env")
+        self.api_id = int(os.getenv("API_ID", "0") or 0)
+        self.api_hash = os.getenv("API_HASH", "").strip()
+        self.bot_token = os.getenv("ALERT_BOT_TOKEN", "").strip()
+        self.owner_id = os.getenv("ALERT_BOT_CHAT_ID", "").strip() or None
+        self.paused = load_paused()
+        self.clients: list = []
+        self.connected = 0
+        self._seen: set[tuple[int, int]] = set()
+        self._http = None
+
+    async def send(self, text: str, markup: dict | None = None) -> bool:
+        if not self.bot_token or not self.owner_id:
+            log.warning("لا يوجد بوت تنبيهات/مالك بعد")
             return False
-        now = time.monotonic()
-        if now - acc.last_probe_monotonic < 45:
-            return True
-        acc.last_probe_monotonic = now
-        try:
-            me = await asyncio.wait_for(acc.client.get_me(), timeout=15)
-            if me is None:
-                raise ConnectionError("لم يرد تيليجرام على فحص الاتصال")
-            acc.probe_failures = 0
-            acc.last_error = ""
-            return True
-        except Exception as exc:
-            acc.probe_failures += 1
-            acc.last_error = f"انقطع الاتصال: {exc}"
-            logger.warning(
-                "فحص اتصال الحساب «%s» فشل (%s) — سيُعاد ربطه تلقائيًا.",
-                acc.label,
-                exc,
-            )
+        payload = {"chat_id": self.owner_id, "text": text, "parse_mode": "HTML"}
+        if markup:
+            payload["reply_markup"] = markup
+        for attempt in range(3):
             try:
-                await asyncio.wait_for(acc.client.disconnect(), timeout=10)
-            except Exception:
-                pass
-            return False
+                r = await self._http.post(
+                    f"https://api.telegram.org/bot{self.bot_token}/sendMessage",
+                    json=payload, timeout=20)
+                if r.status_code == 200:
+                    return True
+            except Exception as exc:
+                log.warning("فشل إرسال (محاولة %s): %s", attempt + 1, type(exc).__name__)
+            await asyncio.sleep(2 * (attempt + 1))
+        return False
 
-    async def _probe_connected_accounts(self) -> None:
-        targets = [
-            acc
-            for acc in list(self.accounts.values())
-            if acc.enabled
-            and acc.client.is_connected()
-            and self.storage.is_subscription_active(acc.owner_telegram_id)
-        ]
-        if targets:
-            await asyncio.gather(
-                *(self._probe_account(acc) for acc in targets),
-                return_exceptions=True,
-            )
-
-    async def reconnect_all_accounts(self) -> tuple[int, list[str]]:
-        warnings: list[str] = []
-        reconnected = 0
-        await self._probe_connected_accounts()
-
-        primary = self.accounts.get("primary")
-        if primary is not None and not primary.client.is_connected():
-            ok, reason = await self._reconnect_primary()
-            if ok:
-                reconnected += 1
-            elif reason:
-                warnings.append(reason)
-
-        pending_rows = []
-        for row in self.storage.list_all_accounts():
-            if not self.storage.is_subscription_active(int(row.get("owner_telegram_id") or 0)):
-                continue
-            key = f"sec_{int(row['id'])}"
-            existing = self.accounts.get(key)
-            if existing is not None and existing.client.is_connected():
-                existing.enabled = bool(row.get("enabled", 1))
-                continue
-            pending_rows.append(row)
-        if pending_rows:
-            results = await asyncio.gather(
-                *(self._connect_secondary_row(row) for row in pending_rows),
-                return_exceptions=True,
-            )
-            for row, result in zip(pending_rows, results):
-                if isinstance(result, Exception):
-                    warnings.append(f"تعذر تشغيل الحساب «{row['label']}»: {result}")
-                    continue
-                ok, reason = result
-                if ok:
-                    reconnected += 1
-                elif reason:
-                    warnings.append(reason)
-        return reconnected, warnings
-
-    async def _reconnect_primary(self) -> tuple[bool, str]:
-        primary = self.accounts.get("primary")
-        if primary is None or primary.client.is_connected():
-            return True, ""
+    async def answer_callback(self, callback_id: str) -> None:
         try:
-            await asyncio.wait_for(primary.client.connect(), timeout=45)
-            if not await asyncio.wait_for(
-                primary.client.is_user_authorized(), timeout=20
-            ):
-                primary.last_error = "جلسة الحساب الأساسي غير مصرحة"
-                return False, "جلسة الحساب الأساسي انتهت — الحسابات الإضافية ما زالت تعمل."
-            primary.last_error = ""
-            primary.reconnect_attempts = 0
-            logger.info("تمت إعادة اتصال الحساب الأساسي.")
-            return True, ""
-        except Exception as exc:
-            primary.last_error = str(exc)
-            return False, f"تعذر إعادة اتصال الحساب الأساسي: {exc}"
-
-    async def _disconnect_account(self, acc: ManagedAccount) -> tuple[bool, str]:
-        try:
-            await asyncio.wait_for(acc.client.disconnect(), timeout=10)
+            await self._http.post(
+                f"https://api.telegram.org/bot{self.bot_token}/answerCallbackQuery",
+                json={"callback_query_id": callback_id}, timeout=15)
         except Exception:
             pass
-        return True, ""
 
-    async def _supervise_accounts(self) -> None:
-        """Keep every enabled account connected; one failure stops nobody."""
-        if self._supervising_accounts:
-            return
-        self._supervising_accounts = True
-        try:
-            await self._probe_connected_accounts()
-            now = time.monotonic()
-            jobs: list[tuple[str, object]] = []
-
-            primary = self.accounts.get("primary")
-            if primary is not None and not primary.client.is_connected():
-                if now >= primary.next_reconnect_monotonic:
-                    jobs.append(("primary", self._reconnect_primary()))
-
-            for row in self.storage.list_all_accounts():
-                if not bool(row.get("enabled", 1)):
-                    continue
-                if not self.storage.is_subscription_active(int(row.get("owner_telegram_id") or 0)):
-                    acc = self.accounts.get(f"sec_{int(row['id'])}")
-                    if acc is not None and acc.client.is_connected():
-                        jobs.append(
-                            (
-                                f"expire_{int(row['id'])}",
-                                self._disconnect_account(acc),
-                            )
-                        )
-                    continue
-                key = f"sec_{int(row['id'])}"
-                existing = self.accounts.get(key)
-                if existing is not None and existing.client.is_connected():
-                    existing.last_error = ""
-                    self._account_retry_state.pop(key, None)
-                    continue
-                attempts, next_retry = self._account_retry_state.get(key, (0, 0.0))
-                if now >= next_retry:
-                    jobs.append((key, self._connect_secondary_row(row)))
-
-            if not jobs:
-                return
-            results = await asyncio.gather(
-                *(job for _, job in jobs), return_exceptions=True
-            )
-            for (key, _), result in zip(jobs, results):
-                if isinstance(result, Exception):
-                    ok, reason = False, str(result)
-                else:
-                    ok, reason = result
-                if key.startswith("expire_"):
-                    continue
-                if key == "primary" and primary is not None:
-                    if ok:
-                        primary.reconnect_attempts = 0
-                        primary.next_reconnect_monotonic = 0.0
-                    else:
-                        primary.reconnect_attempts += 1
-                        delay = min(30, 2 * (2 ** min(primary.reconnect_attempts - 1, 4)))
-                        primary.next_reconnect_monotonic = time.monotonic() + delay
-                        logger.warning("%s (محاولة أخرى بعد %ds)", reason, delay)
-                    continue
-                if ok:
-                    self._account_retry_state.pop(key, None)
-                else:
-                    attempts, _ = self._account_retry_state.get(key, (0, 0.0))
-                    attempts += 1
-                    delay = min(30, 2 * (2 ** min(attempts - 1, 4)))
-                    self._account_retry_state[key] = (
-                        attempts,
-                        time.monotonic() + delay,
-                    )
-                    acc = self.accounts.get(key)
-                    if acc is not None:
-                        acc.last_error = reason
-                        acc.reconnect_attempts = attempts
-                    logger.warning("%s (محاولة أخرى بعد %ds)", reason, delay)
-        finally:
-            self._supervising_accounts = False
-
-    async def _activity_watchdog(self) -> None:
+    async def poll_bot(self) -> None:
+        offset = 0
         while True:
             try:
-                self.write_heartbeat()
-                await asyncio.wait_for(self._supervise_accounts(), timeout=120)
-                await self.check_connection_changes()
-                await self.maybe_check_for_update()
-                self.write_heartbeat()
-                # 1. Auto-resume timed pause if expired
-                until = self.storage.get_pause_until()
-                if until is not None and datetime.now(timezone.utc) >= until:
-                    self.storage.set_pause_until(None)
-                    if self.bot_controller is not None:
-                        await self.bot_controller.send(
-                            f"{brand_header('المراقبة عادت')}\nتم استئناف المراقبة على جميع الحسابات تلقائياً.",
-                            reply_markup=main_menu_markup(False),
-                        )
-
-                # Subscription reminders / expiry (once per expiry date)
-                if self.bot_controller is not None:
-                    now_utc = datetime.now(timezone.utc)
-                    for client in self.storage.list_clients():
-                        cid = int(client["telegram_user_id"])
-                        expires = self.storage.subscription_expires_at(cid)
-                        if expires is None:
-                            continue
-                        key = expires.isoformat()
-                        remaining = expires - now_utc
-                        if client.get("suspended"):
-                            continue
-                        if remaining <= timedelta(0):
-                            if client.get("notified_expired_for") != key:
-                                self.storage.mark_client_notified(cid, "notified_expired_for", key)
-                                await self.bot_controller.send_to(
-                                    cid,
-                                    f"{brand_header('انتهى اشتراكك')}\nتوقفت مراقبة حساباتك تلقائيًا. "
-                                    "جلستك محفوظة معطّلة للتجديد السريع، أو احذف الربط من القائمة. "
-                                    "تواصل مع المشغّل للتجديد.",
-                                )
-                        elif remaining <= timedelta(days=1):
-                            if client.get("notified_1d_for") != key:
-                                self.storage.mark_client_notified(cid, "notified_1d_for", key)
-                                await self.bot_controller.send_to(
-                                    cid, f"{brand_header('تذكير بالتجديد')}\nاشتراكك ينتهي خلال <b>يوم واحد</b>. تواصل مع المشغّل للتجديد."
-                                )
-                        elif remaining <= timedelta(days=3):
-                            if client.get("notified_3d_for") != key:
-                                self.storage.mark_client_notified(cid, "notified_3d_for", key)
-                                await self.bot_controller.send_to(
-                                    cid, f"{brand_header('تذكير بالتجديد')}\nاشتراكك ينتهي خلال <b>3 أيام</b>. تواصل مع المشغّل للتجديد."
-                                )
-
-                # 2. Optional daily summary at 21:00 Yemen time (UTC+3)
-                if self.bot_controller is not None and self.storage.get_bool_state(
-                    "daily_summary", True
-                ):
-                    now_ye = datetime.now(YEMEN_TZ)
-                    today_key = now_ye.strftime("%Y-%m-%d")
-                    if now_ye.hour == 21 and self.storage.get_state("last_summary_day") != today_key:
-                        self.storage.set_state("last_summary_day", today_key)
-                        summary_text = self.bot_controller._build_summary_text()
-                        await self.bot_controller.send(
-                            f"🌙 <b>التقرير اليومي التلقائي</b>\n\n{summary_text}"
-                        )
+                r = await self._http.get(
+                    f"https://api.telegram.org/bot{self.bot_token}/getUpdates",
+                    params={"offset": offset, "timeout": 25}, timeout=35)
+                for upd in r.json().get("result", []):
+                    offset = upd["update_id"] + 1
+                    await self.handle_update(upd)
             except asyncio.CancelledError:
                 raise
+            except Exception:
+                await asyncio.sleep(5)
+
+    async def handle_update(self, upd: dict) -> None:
+        msg = upd.get("message") or {}
+        cb = upd.get("callback_query") or {}
+        chat_id = str((msg.get("chat") or (cb.get("message") or {}).get("chat") or {}).get("id", ""))
+        if self.owner_id and chat_id != str(self.owner_id):
+            return
+        if cb:
+            await self.answer_callback(cb.get("id", ""))
+            if cb.get("data") == "toggle":
+                self.paused = not self.paused
+                save_paused(self.paused)
+                write_status(self.connected, len(self.clients), self.paused)
+            await self.send(status_text(self.connected, len(self.clients), self.paused),
+                            menu_markup(self.paused))
+        elif (msg.get("text") or "").strip() in ("/start", "/menu", "القائمة"):
+            await self.send(status_text(self.connected, len(self.clients), self.paused),
+                            menu_markup(self.paused))
+
+    def session_paths(self) -> list[Path]:
+        paths: list[Path] = []
+        primary = ROOT / f"{os.getenv('SESSION_NAME', 'student_monitor')}.session"
+        if primary.exists():
+            paths.append(primary)
+        accounts = ROOT / "accounts"
+        if accounts.is_dir():
+            paths += sorted(accounts.glob("*.session"))
+        seen, out = set(), []
+        for p in paths:
+            if p.resolve() not in seen:
+                seen.add(p.resolve())
+                out.append(p)
+        return out
+
+    async def connect_accounts(self) -> None:
+        from telethon import TelegramClient, events
+        for path in self.session_paths():
+            client = TelegramClient(str(path.with_suffix("")), self.api_id, self.api_hash,
+                                    auto_reconnect=True, connection_retries=3,
+                                    retry_delay=5, timeout=30)
+            try:
+                await asyncio.wait_for(client.connect(), timeout=60)
+                if not await client.is_user_authorized():
+                    log.warning("جلسة غير مفعّلة، تخطيتها: %s", path.name)
+                    await client.disconnect()
+                    continue
+                me = await client.get_me()
+                if not self.owner_id:
+                    self.owner_id = str(me.id)
+                client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
+                self.clients.append(client)
+                log.info("حساب متصل: %s", path.name)
             except Exception as exc:
-                logger.warning("خطأ في مراقب النشاط: %s", exc)
-            any_down = any(
-                acc.enabled and not acc.client.is_connected()
-                for acc in self.accounts.values()
-            )
-            await asyncio.sleep(3 if any_down else 10)
-
-    async def run(self) -> None:
-        self.write_heartbeat()
-        await self.client.start()
-        me = await self.client.get_me()
-        self.me_id = me.id
-        display_name = " ".join(p for p in (me.first_name, me.last_name) if p).strip() or "الحساب الأساسي"
-        primary = ManagedAccount(
-            key="primary",
-            label="الحساب الأساسي",
-            client=self.client,
-            is_primary=True,
-            user_id=me.id,
-            username=me.username or "",
-            display_name=display_name,
-            enabled=True,
-        )
-        self.accounts["primary"] = primary
-        # Owner alerts always go to the primary account via Bot API.
-        # Set this before handlers/secondary accounts can produce an alert,
-        # and never trust a possibly stale ALERT_BOT_CHAT_ID from .env.
-        self.notifier.set_alert_bot_chat_id(str(me.id))
-        if self.bot_controller is not None:
-            self.bot_controller.set_owner_chat_id(str(me.id))
-        self._register_account_handlers(primary)
-        self._register_primary_commands()
-
-        await self._load_saved_secondary_accounts()
-
-        stats = self.storage.get_stats()
-        strict_label = STRICTNESS_LABELS.get(self.get_strictness(), self.get_strictness())
-        delivery_str = (
-            "بوت التنبيهات (Bot API)"
-            if self.settings.has_alert_bot_token
-            else "بوت التنبيهات غير مهيأ"
-        )
-        print(
-            render_startup_banner(
-                accounts_active=self.active_accounts_count(),
-                accounts_total=len(self.storage.list_all_accounts()) + 1,
-                monitor_mode=self.settings.monitor_mode,
-                strictness_label=strict_label,
-                delivery_mode=delivery_str,
-                kw_stats=self.matcher.stats(),
-                today_alerts=stats["today"],
-                total_alerts=stats["total"],
-            )
-        )
-        logger.info(
-            "متصل: %s (@%s | ID=%s) | الحسابات النشطة: %d",
-            display_name,
-            me.username or "-",
-            me.id,
-            self.active_accounts_count(),
-        )
-
-        bg_tasks: list[asyncio.Task[None]] = [asyncio.create_task(self._activity_watchdog())]
-        if self.bot_controller is not None:
-            # The primary (owner) account is the only bot owner. Never trust
-            # ALERT_BOT_CHAT_ID blindly: it may have been auto-detected from
-            # the latest /start, which could be a client's account, turning
-            # the client into the owner and the owner into a client.
-            configured_chat_id = self.settings.alert_bot_chat_id.strip()
-            effective_chat_id = str(me.id)
-            if configured_chat_id and configured_chat_id != effective_chat_id:
-                logger.warning(
-                    "ALERT_BOT_CHAT_ID (%s) لا يطابق الحساب الأساسي (%s) — "
-                    "سيُستخدم الحساب الأساسي مالكًا لبوت التنبيهات والاشتراكات.",
-                    configured_chat_id,
-                    effective_chat_id,
-                )
-            elif not configured_chat_id:
-                logger.info("استخدام معرف حسابك تلقائياً لبوت التنبيهات: %s", effective_chat_id)
-            self.notifier.set_alert_bot_chat_id(effective_chat_id)
-            self.bot_controller.set_owner_chat_id(effective_chat_id)
-
-            banner_ok, bot_username = await self.bot_controller.send_startup_banner()
-            if banner_ok and self.account_warnings:
-                warn_lines = "\n".join(f"• {html.escape(w)}" for w in self.account_warnings)
-                await self.bot_controller.send(
-                    f"<b>تنبيه بخصوص الحسابات الإضافية:</b>\n\n{warn_lines}"
-                )
-            elif not banner_ok:
-                bot_hint = f"@{bot_username}" if bot_username else "بوت التنبيهات"
-                logger.warning(
-                    "تعذر إرسال لوحة التحكم عبر %s — افتح البوت واضغط Start مرة واحدة لتفعيل الأزرار.",
-                    bot_hint,
-                )
-            bg_tasks.append(asyncio.create_task(self.bot_controller.run()))
-        else:
-            logger.error("ALERT_BOT_TOKEN غير مضبوط — لن تصل التنبيهات حتى يُهيأ بوت التنبيهات.")
-
-        self.write_heartbeat()
-        try:
-            # Do not tie the whole process to the primary account: if it
-            # disconnects, secondary accounts + alert bot keep working while
-            # the supervisor retries the primary with backoff.
-            await asyncio.Event().wait()
-        finally:
-            for task in bg_tasks:
-                task.cancel()
-            await asyncio.gather(*bg_tasks, return_exceptions=True)
-            if self.bot_controller is not None:
-                await self.bot_controller.stop()
-            for acc in list(self.accounts.values()):
+                log.warning("تعذّر اتصال %s: %s", path.name, type(exc).__name__)
                 try:
-                    await acc.client.disconnect()
+                    await client.disconnect()
                 except Exception:
                     pass
-            await self.notifier.close()
-            self.storage.close()
+        self.connected = len(self.clients)
+        write_status(self.connected, len(self.clients), self.paused)
+
+    async def on_message(self, event) -> None:
+        if self.paused or not (event.is_group or event.is_channel):
+            return
+        text = event.raw_text or ""
+        if not is_request(text):
+            return
+        key = (event.chat_id, event.id)
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        if len(self._seen) > 5000:
+            self._seen.clear()
+        try:
+            chat = await event.get_chat()
+            sender = await event.get_sender()
+            group = html.escape(getattr(chat, "title", "") or "مجموعة")
+            name = html.escape(" ".join(filter(None, [
+                getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])) or "طالب")
+            username = getattr(sender, "username", None)
+            who = f"{name} (@{username})" if username else name
+        except Exception:
+            group, who = "مجموعة", "طالب"
+        link = ""
+        cid = str(event.chat_id)
+        if cid.startswith("-100"):
+            link = f"\n🔗 https://t.me/c/{cid[4:]}/{event.id}"
+        await self.send(f"🔔 <b>طلب جديد</b>\n👥 {group}\n👤 {who}\n\n{html.escape(text[:800])}{link}")
+
+    async def watchdog(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            alive = 0
+            for client in self.clients:
+                try:
+                    if not client.is_connected():
+                        await asyncio.wait_for(client.connect(), timeout=60)
+                    alive += 1 if client.is_connected() else 0
+                except Exception:
+                    pass
+            self.connected = alive
+            write_status(alive, len(self.clients), self.paused)
+
+    async def run(self) -> None:
+        import httpx
+        if not self.api_id or not self.api_hash or not self.bot_token:
+            raise SystemExit("ناقص API_ID أو API_HASH أو ALERT_BOT_TOKEN في .env")
+        self._http = httpx.AsyncClient(trust_env=False)
+        await self.connect_accounts()
+        if not self.clients:
+            raise SystemExit("لا حسابات متصلة — تحقق من الجلسات والنت")
+        log.info("البوت يعمل: %s حساب", self.connected)
+        await asyncio.gather(self.poll_bot(), self.watchdog(),
+                             *(c.run_until_disconnected() for c in self.clients))
 
 
-def print_status_snapshot() -> None:
-    """Print a clean Termux status card directly from SQLite and keywords.json."""
-    settings = load_settings()
-    storage = AlertStorage(settings.db_path)
-    try:
-        saved_strict = storage.get_state("filter_strictness", "").strip().lower()
-        strict = saved_strict if saved_strict in VALID_STRICTNESS else settings.filter_strictness
-        matcher = StudentLeadMatcher(settings.keywords_file, strictness=strict)
-        stats = storage.get_stats()
-        summary = storage.get_daily_summary(24)
-        extra_accounts = storage.list_all_accounts()
-        paused = storage.is_paused()
-        state_badge = "متوقف مؤقتاً" if paused else "مفعّل (يعمل بالخلفية)"
-        print(
-            render_startup_banner(
-                accounts_active=1 + sum(1 for a in extra_accounts if a.get("enabled")),
-                accounts_total=1 + len(extra_accounts),
-                monitor_mode=settings.monitor_mode,
-                strictness_label=STRICTNESS_LABELS.get(strict, strict),
-                delivery_mode="Bot API" if settings.has_alert_bot_token else "Bot غير مهيأ",
-                kw_stats=matcher.stats(),
-                today_alerts=stats["today"],
-                total_alerts=stats["total"],
-            )
-        )
-        print(f"  {muted('الحالة')}   : {emerald(state_badge)}")
-        print(f"  {muted('آخر 24س')}  : {bold(str(summary['count']))} عميل · متابعة {progress_bar(summary['handled'], summary['count'])}")
-        if summary["top_categories"]:
-            cats = " · ".join(f"{c} ({n})" for c, n in summary["top_categories"][:4])
-            print(f"  {muted('التصنيف')}  : {teal(cats)}")
-        print("")
-    finally:
-        storage.close()
-
-
-async def main() -> None:
-    if "--status" in sys.argv[1:]:
-        print_status_snapshot()
-        return
-    settings = load_settings()
-    setup_logging(settings.log_level)
-    app = StudentMonitorApp(settings)
-    await app.run()
+def selftest() -> int:
+    assert is_request("احد يسوي مشاريع")
+    assert is_request("بنات أحد تعرف أحد يحل واجب محاسبة؟")
+    assert is_request("وين ألقى سكاليف باركود؟")
+    assert not is_request("سلام عليكم كيف الحال")
+    assert not is_request("خصم كبير على حل الواجبات تواصل واتساب")
+    assert not is_request("https://t.me/example")
+    assert "الحالة" in status_text(2, 2, False)
+    assert menu_markup(False)["inline_keyboard"][0][1]["text"].startswith("⏸️")
+    print("selftest ok")
+    return 0
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        logger.info("تم إيقاف البوت يدويًا.")
+    if "--selftest" in sys.argv:
+        raise SystemExit(selftest())
+    asyncio.run(SimpleBot().run())

@@ -19,3 +19,4 @@ venv/
 # Logs
 logs/
 *.log
+simple_state.json

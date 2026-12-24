@@ -204,6 +204,13 @@ nohup "$APP_DIR/run_forever.sh" >> "$APP_DIR/logs/boot.txt" 2>&1 &
 EOF
 chmod +x "$HOME/.termux/boot/start-student-monitor.sh"
 
+# Termux:API powers the ongoing notification + periodic revive job that
+# bring the bot back if Android kills Termux with the screen locked.
+if ! command -v termux-job-scheduler >/dev/null 2>&1 && command -v pkg >/dev/null 2>&1; then
+  pkg install -y termux-api >/dev/null 2>&1 || true
+fi
+chmod +x "$APP_DIR/revive_bot.sh" 2>/dev/null || true
+
 echo "==> 3/3 إعادة تشغيل البوت في الخلفية 24/7..."
 if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true

@@ -10,7 +10,7 @@ cd "$APP_DIR"
 
 echo "==> 1/5 تحديث حزم Termux وتثبيت المتطلبات..."
 pkg update -y
-pkg install -y python git tmux
+pkg install -y python git tmux termux-api
 
 PYTHON_BIN="python"
 if ! command -v python >/dev/null 2>&1; then
@@ -194,4 +194,5 @@ echo "• لإيقافه يدويًا:         tmux kill-session -t monitor"
 echo "• لفحص النبض والحسابات:  bash ./check_status.sh"
 echo "• لتحديث البوت لاحقًا:    botupdate"
 echo "• (مهم) افتح Termux:Boot مرة واحدة، وثبّته من نفس مصدر Termux (F-Droid أو GitHub)."
-echo "• (مهم) عطّل توفير البطارية لتطبيقي Termux وTermux:Boot من إعدادات الأندرويد ليبقى يعمل دائمًا."
+echo "• (مهم) ثبّت تطبيق Termux:API من نفس مصدر Termux وافتحه مرة واحدة (للإشعار الثابت والإحياء التلقائي إذا قتل الجوال Termux مع قفل الشاشة)."
+echo "• (مهم) عطّل توفير البطارية لتطبيقات Termux وTermux:Boot وTermux:API من إعدادات الأندرويد ليبقى يعمل دائمًا."

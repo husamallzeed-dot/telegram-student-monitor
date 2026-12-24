@@ -60,7 +60,18 @@ try:
     print(f"Wake Lock: {wake_label} · آخر تجديد قبل {wake_age} ثانية")
 except Exception:
     print("Wake Lock: لا يوجد سجل تجديد بعد ⚠️")
-print("لقفل الشاشة: بطارية Termux وTermux:Boot «غير مقيدة»، ولا تغلق Termux من التطبيقات الحديثة.")
+revive_path = path.with_name("revive_job.txt")
+try:
+    _rts, revive_status = revive_path.read_text(encoding="utf-8").split(maxsplit=1)
+    revive_label = {
+        "active": "مفعّل ✅ (فحص كل 15 دقيقة)",
+        "failed": "فشل جدولة ⚠️ — افتح Termux:API مرة واحدة ثم botupdate",
+        "unavailable": "غير مفعّل ⚠️ — ثبّت Termux:API من نفس مصدر Termux وافتحه مرة واحدة ثم botupdate",
+    }.get(revive_status.strip(), revive_status.strip())
+    print(f"الإحياء التلقائي بعد قتل Termux: {revive_label}")
+except Exception:
+    print("الإحياء التلقائي بعد قتل Termux: لا يوجد سجل بعد ⚠️ — اكتب botupdate")
+print("لقفل الشاشة: بطارية Termux وTermux:Boot وTermux:API «غير مقيدة»، تشغيل في الخلفية/بدء تلقائي مسموح، وثبّت Termux في التطبيقات الحديثة ولا تغلقه منها.")
 print(f"نسخة الكود الشغالة: {data.get('version') or 'unknown'} · مالك البوت: {data.get('owner_chat_id') or 'غير معروف'}")
 print(f"الحالة: {'متوقف مؤقتًا ⏸' if data.get('paused') else 'يراقب 🟢'}")
 accounts = data.get("accounts") or []

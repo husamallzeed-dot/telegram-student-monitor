@@ -6,7 +6,7 @@ cd "$APP_DIR"
 mkdir -p "$APP_DIR/logs"
 
 WAKE_LOCK_FILE="$APP_DIR/logs/wake_lock.txt"
-WAKE_LOCK_INTERVAL="${WAKE_LOCK_INTERVAL:-60}"
+WAKE_LOCK_INTERVAL="${WAKE_LOCK_INTERVAL:-30}"
 LAST_WAKE_LOCK_TS=0
 
 renew_wake_lock() {
@@ -28,6 +28,48 @@ renew_wake_lock() {
 # Android may drop the lock while the screen is off; renew it periodically
 # from the supervisor instead of trusting the one call made at startup.
 renew_wake_lock
+
+# Ongoing notification: Android is far less likely to kill Termux while
+# it shows a persistent notification, and the user can see the bot is
+# alive with the screen locked. Renewed periodically, alert-once so it
+# never buzzes on renewal.
+NOTIFY_INTERVAL="${NOTIFY_INTERVAL:-300}"
+LAST_NOTIFY_TS=0
+renew_notification() {
+  local now_ts
+  now_ts="$(date +%s)"
+  LAST_NOTIFY_TS="$now_ts"
+  if command -v termux-notification >/dev/null 2>&1; then
+    termux-notification --id student-monitor --ongoing --alert-once \
+      --priority high --title "بوت مراقبة الطلاب يعمل" \
+      --content "يراقب المجموعات الآن — لا تغلق Termux من التطبيقات الحديثة" \
+      >/dev/null 2>&1 || true
+  fi
+}
+renew_notification
+
+# Periodic revive job (Termux:API job scheduler): if Android kills the
+# whole Termux process tree while the screen is locked, nothing inside
+# Termux can restart itself — the scheduled job is what brings it back,
+# and on return the bot sends missed requests in order while live
+# messages go out immediately. Persisted so it survives reboots too.
+REVIVE_JOB_FILE="$APP_DIR/logs/revive_job.txt"
+schedule_revive_job() {
+  local status
+  chmod +x "$APP_DIR/revive_bot.sh" 2>/dev/null || true
+  if command -v termux-job-scheduler >/dev/null 2>&1; then
+    if termux-job-scheduler --job-id 7717 --period-ms 900000 \
+        --persisted true --script "$APP_DIR/revive_bot.sh" >/dev/null 2>&1; then
+      status="active"
+    else
+      status="failed"
+    fi
+  else
+    status="unavailable"
+  fi
+  printf '%s %s\n' "$(date +%s)" "$status" > "$REVIVE_JOB_FILE" 2>/dev/null || true
+}
+schedule_revive_job
 
 # --- Single-instance lock -------------------------------------------------
 LOCK_FILE="$APP_DIR/logs/run_forever.lock"
@@ -64,7 +106,7 @@ export APP_VERSION="$(git -C "$APP_DIR" rev-parse --short HEAD 2>/dev/null || ec
 
 RESTART_DELAY=5
 HEARTBEAT_FILE="$APP_DIR/logs/heartbeat.json"
-HEARTBEAT_STALE_SECONDS="${HEARTBEAT_STALE_SECONDS:-240}"
+HEARTBEAT_STALE_SECONDS="${HEARTBEAT_STALE_SECONDS:-150}"
 STARTUP_GRACE_SECONDS="${STARTUP_GRACE_SECONDS:-240}"
 CHECK_INTERVAL="${CHECK_INTERVAL:-10}"
 CHILD_PID=""
@@ -82,6 +124,7 @@ heartbeat_mtime() {
 
 while true; do
   renew_wake_lock
+  renew_notification
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting student monitor (version=$APP_VERSION)..."
   date '+%Y-%m-%d %H:%M:%S' > "$APP_DIR/logs/watchdog.txt"
   START_TS="$(date +%s)"
@@ -95,6 +138,9 @@ while true; do
     NOW_TS="$(date +%s)"
     if [[ $((NOW_TS - LAST_WAKE_LOCK_TS)) -ge "$WAKE_LOCK_INTERVAL" ]]; then
       renew_wake_lock
+    fi
+    if [[ $((NOW_TS - LAST_NOTIFY_TS)) -ge "$NOTIFY_INTERVAL" ]]; then
+      renew_notification
     fi
     RUNTIME=$((NOW_TS - START_TS))
     HB_TS="$(heartbeat_mtime)"

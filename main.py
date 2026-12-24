@@ -599,9 +599,24 @@ class StudentMonitorApp:
                 lines.append("⚠️ Wake Lock غير مفعّل — قد يتوقف البوت مع قفل الشاشة.")
         except Exception:
             lines.append("⚠️ لا يوجد سجل Wake Lock بعد — قد يتوقف البوت مع قفل الشاشة.")
+        revive_file = ROOT / "logs" / "revive_job.txt"
+        try:
+            _ts, revive_status = revive_file.read_text(encoding="utf-8").split(maxsplit=1)
+            if revive_status.strip() == "active":
+                lines.append("إحياء تلقائي إذا قتل الجوال Termux مع قفل الشاشة: مفعّل ✅ (فحص كل 15 دقيقة)")
+            elif revive_status.strip() == "failed":
+                lines.append("⚠️ الإحياء التلقائي فشل جدولة — افتح تطبيق Termux:API مرة واحدة ثم اكتب botupdate.")
+            else:
+                lines.append(
+                    "⚠️ الإحياء التلقائي غير مفعّل: ثبّت تطبيق Termux:API من نفس مصدر Termux "
+                    "وافتحه مرة واحدة، ثم اكتب botupdate."
+                )
+        except Exception:
+            lines.append("⚠️ لا يوجد سجل إحياء تلقائي بعد — اكتب botupdate.")
         lines.append(
-            "⚠️ البطارية لا أقدر أتحقق منها من داخل Termux: خلّ بطارية Termux وTermux:Boot "
-            "على «غير مقيدة» ولا تغلق Termux من التطبيقات الحديثة."
+            "⚠️ البطارية لا أقدر أتحقق منها من داخل Termux: خلّ بطارية Termux وTermux:Boot وTermux:API "
+            "على «غير مقيدة»، واسمح بالتشغيل في الخلفية/البدء التلقائي، وثبّت Termux في "
+            "التطبيقات الحديثة (قفل) ولا تغلقه منها."
         )
         return "\n".join(lines)
 

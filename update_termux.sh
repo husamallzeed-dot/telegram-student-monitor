@@ -171,15 +171,7 @@ fi
 echo "✅ اكتمل التحديث. في المرة القادمة اكتب فقط: botupdate"
 EOF
   chmod +x "$prefix/bin/botupdate" 2>/dev/null || true
-  cat > "$prefix/bin/botfix" <<EOF2
-#!/usr/bin/env bash
-# One-command repair for telegram-student-monitor (installed automatically).
-APP_DIR=${app_dir_q}
-[[ -d "\$APP_DIR" ]] || APP_DIR="\$HOME/telegram-student-monitor"
-exec bash "\$APP_DIR/botfix.sh" "\$@"
-EOF2
-  chmod +x "$prefix/bin/botfix" 2>/dev/null || true
-  echo "✅ ثُبّت أمرا botupdate و botfix (يعملان من أي مجلد)"
+  echo "✅ ثُبّت أمر التحديث القصير: botupdate (يعمل من أي مجلد)"
 }
 
 install_botupdate_command
@@ -188,36 +180,13 @@ install_botupdate_command
 mkdir -p "$HOME/.termux/boot"
 cat > "$HOME/.termux/boot/start-student-monitor.sh" <<EOF
 #!/data/data/com.termux/files/usr/bin/sh
-export PATH="/data/data/com.termux/files/usr/bin:\$PATH"
-termux-wake-lock 2>/dev/null || true
-cd "$APP_DIR" || exit 1
-mkdir -p "$APP_DIR/logs"
-echo "\$(date '+%Y-%m-%d %H:%M:%S') boot start" >> "$APP_DIR/logs/boot.txt"
-# Do not kill a healthy running session; the supervisor lock also
-# prevents a second copy if Boot fires twice.
+termux-wake-lock
 if tmux has-session -t monitor 2>/dev/null; then
   exit 0
 fi
-# At phone boot tmux/network may need a moment; retry briefly. The bot
-# itself reconnects and catch-up scans missed requests on first start.
-i=0
-while [ \$i -lt 5 ]; do
-  if tmux new-session -d -s monitor "$APP_DIR/run_forever.sh" 2>/dev/null; then
-    exit 0
-  fi
-  i=\$((i + 1))
-  sleep 3
-done
-nohup "$APP_DIR/run_forever.sh" >> "$APP_DIR/logs/boot.txt" 2>&1 &
+tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
 EOF
 chmod +x "$HOME/.termux/boot/start-student-monitor.sh"
-
-# Termux:API only powers the ongoing notification + periodic revive job.
-# Its absence must never block the bot or the update: warn only.
-if ! command -v termux-job-scheduler >/dev/null 2>&1; then
-  echo "⚠️ Termux:API غير مثبت — تحذير فقط، البوت والتحديث يكملان بدونه."
-fi
-chmod +x "$APP_DIR/revive_bot.sh" "$APP_DIR/botfix.sh" 2>/dev/null || true
 
 echo "==> 3/3 إعادة تشغيل البوت في الخلفية 24/7..."
 if command -v termux-wake-lock >/dev/null 2>&1; then
@@ -234,11 +203,12 @@ RESTART_EPOCH="$(date +%s)"
 # from (tmux, Boot, or manually with a relative path). Matching by cwd or
 # by absolute path avoids killing unrelated Python jobs, and killing the
 # supervisor together with main.py prevents it restarting the old code.
-app_pids() {
-  "$PYTHON_BIN" - "$APP_DIR" <<'PY'
-import os, sys
+stop_app_processes() {
+  "$PYTHON_BIN" - "$APP_DIR" "$1" <<'PY'
+import os, signal, sys
 from pathlib import Path
-app_dir = sys.argv[1]
+app_dir, sig_name = sys.argv[1], sys.argv[2]
+sig = signal.SIGKILL if sig_name == "KILL" else signal.SIGTERM
 me = os.getpid()
 for proc in Path("/proc").iterdir():
     if not proc.name.isdigit() or int(proc.name) == me:
@@ -248,62 +218,47 @@ for proc in Path("/proc").iterdir():
         cwd = os.readlink(proc / "cwd")
     except OSError:
         continue
-    if ("main.py" in cmd or "run_forever.sh" in cmd) and (app_dir in cmd or cwd == app_dir):
-        print(proc.name)
+    is_main = "main.py" in cmd and (app_dir in cmd or cwd == app_dir)
+    is_supervisor = "run_forever.sh" in cmd and (app_dir in cmd or cwd == app_dir)
+    if is_main or is_supervisor:
+        try:
+            os.kill(int(proc.name), sig)
+        except OSError:
+            pass
 PY
-}
-
-stop_app_processes() {
-  local sig="$1" pid
-  for pid in $(app_pids); do
-    kill -"$sig" "$pid" 2>/dev/null || true
-  done
-}
-
-wait_app_dead() {
-  local tries="$1" i
-  for i in $(seq 1 "$tries"); do
-    [[ -z "$(app_pids)" ]] && return 0
-    sleep 1
-  done
-  [[ -z "$(app_pids)" ]]
 }
 
 tmux kill-session -t monitor 2>/dev/null || true
 stop_app_processes TERM
 pkill -f "$APP_DIR/main.py" 2>/dev/null || true
-pkill -f "$APP_DIR/run_forever.sh" 2>/dev/null || true
-if ! wait_app_dead 15; then
-  echo "⚠️ العملية القديمة عالقة — إيقاف قسري..."
+# Wait for the old processes (and the flock they may hold) to actually die.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if [[ -z "$OLD_PID" ]] || ! kill -0 "$OLD_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
+  echo "⚠️ العملية القديمة (PID=$OLD_PID) لم تتوقف — إيقاف قسري..."
   stop_app_processes KILL
-  pkill -9 -f "$APP_DIR/main.py" 2>/dev/null || true
-  pkill -9 -f "$APP_DIR/run_forever.sh" 2>/dev/null || true
-  wait_app_dead 10 || true
+  sleep 2
 fi
-if [[ -n "$(app_pids)" ]]; then
-  echo "❌ ما زالت عملية قديمة حية: $(app_pids | tr '\n' ' ')"
-  exit 1
-fi
-# All old processes confirmed dead: clear locks + stale heartbeat so
-# verification can only pass on the NEW process.
-rm -rf "$APP_DIR/logs/run_forever.lockdir"
-rm -f "$APP_DIR/logs/run_forever.lock" "$APP_DIR/logs/heartbeat.json.tmp"
-if [[ -f "$APP_DIR/logs/heartbeat.json" ]]; then
-  mv "$APP_DIR/logs/heartbeat.json" "$APP_DIR/logs/heartbeat.stale.json" 2>/dev/null || rm -f "$APP_DIR/logs/heartbeat.json"
+# Clear a stale fallback lockdir left by a killed supervisor.
+if [[ -d "$APP_DIR/logs/run_forever.lockdir" ]]; then
+  LOCK_PID="$(cat "$APP_DIR/logs/run_forever.lockdir/pid" 2>/dev/null || true)"
+  if [[ -z "$LOCK_PID" ]] || ! kill -0 "$LOCK_PID" 2>/dev/null; then
+    rm -rf "$APP_DIR/logs/run_forever.lockdir"
+  fi
 fi
 
 tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
 
 # Wait until the heartbeat proves the new code is running: written after
 # this restart, by a different PID, with the expected git version.
-# Weak internet + 6 accounts: patient wait, and a fresh heartbeat in
-# starting/connecting phase is success — never kill the new process
-# just because accounts are still connecting.
 echo "⏳ انتظار إثبات أن النسخة الجديدة ($EXPECTED_VERSION) هي الشغالة..."
 NEW_OK=""
-for i in $(seq 1 150); do
+for _ in $(seq 1 150); do
   sleep 2
-  if [[ $((i % 15)) -eq 0 ]]; then echo "⏳ ما زال يبدأ/يتصل... ($((i * 2)) ثانية)"; fi
   if "$PYTHON_BIN" - "$OLD_PID" "$EXPECTED_VERSION" "$RESTART_EPOCH" <<'PY'
 import json, sys
 from datetime import datetime
@@ -318,7 +273,6 @@ ok = (
     ts >= epoch - 5
     and str(data.get("pid") or "") != str(old_pid)
     and (expected == "unknown" or data.get("version") == expected)
-    and data.get("phase") != "failed"
 )
 raise SystemExit(0 if ok else 1)
 PY
@@ -326,36 +280,17 @@ PY
     NEW_OK="yes"
     break
   fi
-  # Do not break just because tmux vanished once: the supervisor may
-  # be restarting a crashed child; keep waiting the full patient window.
+  # Weak internet: keep waiting the full window even if tmux flickers;
+  # the supervisor may be restarting the child.
 done
 
 echo ""
 if [[ -n "$NEW_OK" ]]; then
   echo "🎉 تم التحديث وإعادة التشغيل بنجاح — النسخة الجديدة ($EXPECTED_VERSION) هي الشغالة الآن 24/7!"
-  # Accounts may still connect on weak internet: warn, never fail update.
-  ACCOUNTS_LINE="?/?"
-  for _ in $(seq 1 15); do
-    ACCOUNTS_LINE="$("$PYTHON_BIN" - <<'PY' 2>/dev/null || echo "?/?"
-import json
-from pathlib import Path
-d = json.loads(Path("logs/heartbeat.json").read_text(encoding="utf-8"))
-r = d.get("accounts") or []
-print(f"{sum(1 for x in r if x.get('connected'))}/{len(r)}")
-PY
-)"
-    [[ "$ACCOUNTS_LINE" != 0/* && "$ACCOUNTS_LINE" != "?/?" ]] && break
-    sleep 2
-  done
-  echo "📡 الحسابات المتصلة الآن: $ACCOUNTS_LINE (إن كانت 0 فالنت ضعيف، وسيعيد الربط وحده)"
 else
-  echo "⚠️ لم يثبت البدء بعد — تشغيل الإصلاح التلقائي botfix..."
-  if BOTFIX_FORCE=1 bash "$APP_DIR/botfix.sh"; then
-    NEW_OK="yes"
-  else
-    echo "❌ فشل البدء والإصلاح. آخر خطأ حقيقي أعلاه."
-    echo "   نسخة الكود المتوقعة: $EXPECTED_VERSION"
-  fi
+  echo "❌ لم يثبت أن النسخة الجديدة تعمل (قد تكون القديمة ما زالت شغالة أو الجديدة عالقة عند تسجيل الدخول)."
+  echo "   افحص: tmux attach -t monitor   ثم   bash ./check_status.sh"
+  echo "   نسخة الكود المتوقعة: $EXPECTED_VERSION"
 fi
 "$APP_DIR/check_status.sh" || true
 if [[ -z "$NEW_OK" ]]; then

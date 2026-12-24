@@ -89,16 +89,18 @@ if [[ -f keywords.json ]]; then
 fi
 
 rollback() {
-  echo "↩️ فشل التحديث — الرجوع للإصدار السابق $OLD_SHA"
-  git reset --hard "$OLD_SHA" >/dev/null 2>&1 || true
-  # Restore the user's keywords exactly as they were before the attempt.
+  # Never reset back to the previous commit: the owner explicitly
+  # reverted away from a broken version, and an auto-update failure
+  # must not resurrect it. Stay on the new code, restore keywords,
+  # retry the restart once, and report honestly.
+  echo "⚠️ فشل إثبات التحديث — البقاء على النسخة الجديدة وعدم الرجوع للسابقة $OLD_SHA"
   if [[ -n "$KW_BACKUP" && -f "$KW_BACKUP" ]]; then
     cp "$KW_BACKUP" keywords.json 2>/dev/null || true
   fi
-  if AUTO_UPDATE=1 SKIP_PULL=1 bash ./update_termux.sh; then
-    write_result "rolled_back" "فشل التحديث الجديد، ورجع البوت للإصدار السابق ويعمل."
+  if [[ "$(git rev-parse HEAD 2>/dev/null || echo unknown)" != "$OLD_SHA" ]] && AUTO_UPDATE=1 SKIP_PULL=1 bash ./update_termux.sh; then
+    write_result "success" "اكتمل التحديث التلقائي في المحاولة الثانية ويعمل."
   else
-    write_result "failed" "فشل التحديث والرجوع — يحتاج فحصًا يدويًا في Termux."
+    write_result "failed" "فشل إثبات التحديث — اكتب botupdate في Termux."
   fi
 }
 

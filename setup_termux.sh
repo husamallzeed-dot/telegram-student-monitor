@@ -10,7 +10,7 @@ cd "$APP_DIR"
 
 echo "==> 1/5 تحديث حزم Termux وتثبيت المتطلبات..."
 pkg update -y
-pkg install -y python git tmux termux-api
+pkg install -y python git tmux
 
 PYTHON_BIN="python"
 if ! command -v python >/dev/null 2>&1; then
@@ -83,15 +83,7 @@ fi
 echo "✅ اكتمل التحديث. في المرة القادمة اكتب فقط: botupdate"
 EOF
   chmod +x "$prefix/bin/botupdate" 2>/dev/null || true
-  cat > "$prefix/bin/botfix" <<EOF2
-#!/usr/bin/env bash
-# One-command repair for telegram-student-monitor (installed automatically).
-APP_DIR=${app_dir_q}
-[[ -d "\$APP_DIR" ]] || APP_DIR="\$HOME/telegram-student-monitor"
-exec bash "\$APP_DIR/botfix.sh" "\$@"
-EOF2
-  chmod +x "$prefix/bin/botfix" 2>/dev/null || true
-  echo "✅ ثُبّت أمرا botupdate و botfix (يعملان من أي مجلد)"
+  echo "✅ ثُبّت أمر التحديث القصير: botupdate (يعمل من أي مجلد)"
 }
 
 install_botupdate_command
@@ -163,27 +155,13 @@ fi
 mkdir -p "$HOME/.termux/boot"
 cat > "$HOME/.termux/boot/start-student-monitor.sh" <<EOF
 #!/data/data/com.termux/files/usr/bin/sh
-export PATH="/data/data/com.termux/files/usr/bin:\$PATH"
-termux-wake-lock 2>/dev/null || true
-cd "$APP_DIR" || exit 1
-mkdir -p "$APP_DIR/logs"
-echo "\$(date '+%Y-%m-%d %H:%M:%S') boot start" >> "$APP_DIR/logs/boot.txt"
+termux-wake-lock
 # Do not kill a healthy running session; the supervisor lock also
 # prevents a second copy if Boot fires twice.
 if tmux has-session -t monitor 2>/dev/null; then
   exit 0
 fi
-# At phone boot tmux/network may need a moment; retry briefly. The bot
-# itself reconnects and catch-up scans missed requests on first start.
-i=0
-while [ \$i -lt 5 ]; do
-  if tmux new-session -d -s monitor "$APP_DIR/run_forever.sh" 2>/dev/null; then
-    exit 0
-  fi
-  i=\$((i + 1))
-  sleep 3
-done
-nohup "$APP_DIR/run_forever.sh" >> "$APP_DIR/logs/boot.txt" 2>&1 &
+tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
 EOF
 chmod +x "$HOME/.termux/boot/start-student-monitor.sh"
 
@@ -202,5 +180,4 @@ echo "• لإيقافه يدويًا:         tmux kill-session -t monitor"
 echo "• لفحص النبض والحسابات:  bash ./check_status.sh"
 echo "• لتحديث البوت لاحقًا:    botupdate"
 echo "• (مهم) افتح Termux:Boot مرة واحدة، وثبّته من نفس مصدر Termux (F-Droid أو GitHub)."
-echo "• (مهم) ثبّت تطبيق Termux:API من نفس مصدر Termux وافتحه مرة واحدة (للإشعار الثابت والإحياء التلقائي إذا قتل الجوال Termux مع قفل الشاشة)."
-echo "• (مهم) عطّل توفير البطارية لتطبيقات Termux وTermux:Boot وTermux:API من إعدادات الأندرويد ليبقى يعمل دائمًا."
+echo "• (مهم) عطّل توفير البطارية لتطبيقي Termux وTermux:Boot من إعدادات الأندرويد ليبقى يعمل دائمًا."

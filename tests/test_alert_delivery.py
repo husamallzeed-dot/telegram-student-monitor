@@ -43,7 +43,7 @@ class TestAlertDelivery(unittest.TestCase):
         notifier._send_via_bot = fail_bot  # type: ignore[method-assign]
         ok = asyncio.run(notifier.send_alert("تنبيه", fallback_client=source))  # type: ignore[arg-type]
         self.assertFalse(ok)
-        self.assertEqual(len(calls), 2)  # quick retries; durable outbox takes over
+        self.assertEqual(len(calls), 3)  # retried the bot itself
         self.assertEqual(primary.sent, [])
         self.assertEqual(source.sent, [])  # nothing in Saved Messages
 

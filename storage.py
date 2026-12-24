@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import sqlite3
 import stat
@@ -19,7 +18,7 @@ class AlertStorage:
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=FULL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema()
         self._excluded_cache: dict[int, set[int]] = {}
@@ -153,45 +152,6 @@ class AlertStorage:
             )
             self._conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS message_checkpoints (
-                    account_key TEXT NOT NULL,
-                    chat_id INTEGER NOT NULL,
-                    last_message_id INTEGER NOT NULL,
-                    last_message_at TEXT NOT NULL DEFAULT '',
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (account_key, chat_id)
-                )
-                """
-            )
-            # Durable outbox: alerts that could not be sent on a weak
-            # network survive restarts and are retried in time order, oldest first.
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS pending_alerts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    dedupe_key TEXT NOT NULL UNIQUE,
-                    target_chat_id TEXT NOT NULL,
-                    html_text TEXT NOT NULL,
-                    reply_markup TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    priority INTEGER NOT NULL DEFAULT 1,
-                    next_attempt_at TEXT NOT NULL,
-                    last_error TEXT NOT NULL DEFAULT ''
-                )
-                """
-            )
-            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(pending_alerts)")}
-            if "priority" not in cols:
-                self._conn.execute(
-                    "ALTER TABLE pending_alerts ADD COLUMN priority INTEGER NOT NULL DEFAULT 1"
-                )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_pending_alerts_due "
-                "ON pending_alerts(next_attempt_at, created_at ASC)"
-            )
-            self._conn.execute(
-                """
                 CREATE TABLE IF NOT EXISTS alert_feedback (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     owner_telegram_id INTEGER NOT NULL DEFAULT 0,
@@ -213,20 +173,13 @@ class AlertStorage:
         normalized = normalize_text(text)
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
-    def is_duplicate(self, text: str, dedup_hours: int, owner_telegram_id: int = 0,
-                     sender_id: int | None = None, chat_id: int | None = None) -> bool:
-        """Same text again. With sender+chat given (live lane), only the
-        same person repeating in the same chat counts: a current request
-        from another student is a new client, never suppressed."""
+    def is_duplicate(self, text: str, dedup_hours: int, owner_telegram_id: int = 0) -> bool:
         digest = self.hash_message(text)
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=dedup_hours)).isoformat()
-        sql = ("SELECT 1 FROM alerts WHERE owner_telegram_id = ? AND text_hash = ? "
-               "AND created_at >= ?")
-        params: list = [int(owner_telegram_id), digest, cutoff]
-        if sender_id is not None and chat_id is not None:
-            sql += " AND sender_id = ? AND chat_id = ?"
-            params += [int(sender_id), int(chat_id)]
-        row = self._conn.execute(sql + " LIMIT 1", params).fetchone()
+        row = self._conn.execute(
+            "SELECT 1 FROM alerts WHERE owner_telegram_id = ? AND text_hash = ? AND created_at >= ? LIMIT 1",
+            (int(owner_telegram_id), digest, cutoff),
+        ).fetchone()
         return row is not None
 
     def has_alert_for_message(self, chat_id: int, message_id: int, owner_telegram_id: int = 0) -> bool:
@@ -285,120 +238,6 @@ class AlertStorage:
                 ),
             )
             return int(cur.lastrowid)
-
-    def get_message_checkpoint(self, account_key: str, chat_id: int) -> int:
-        row = self._conn.execute(
-            "SELECT last_message_id FROM message_checkpoints WHERE account_key=? AND chat_id=?",
-            (str(account_key), int(chat_id)),
-        ).fetchone()
-        return int(row[0]) if row else 0
-
-    def set_message_checkpoint(
-        self, account_key: str, chat_id: int, message_id: int, message_at: str = ""
-    ) -> None:
-        """Durably advance one account/chat checkpoint; never move it back."""
-        if not chat_id or not message_id:
-            return
-        now = datetime.now(timezone.utc).isoformat()
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO message_checkpoints(
-                    account_key,chat_id,last_message_id,last_message_at,updated_at
-                ) VALUES (?,?,?,?,?)
-                ON CONFLICT(account_key,chat_id) DO UPDATE SET
-                    last_message_id=MAX(message_checkpoints.last_message_id, excluded.last_message_id),
-                    last_message_at=CASE
-                        WHEN excluded.last_message_id >= message_checkpoints.last_message_id
-                        THEN excluded.last_message_at ELSE message_checkpoints.last_message_at END,
-                    updated_at=excluded.updated_at
-                """,
-                (str(account_key), int(chat_id), int(message_id), str(message_at or ""), now),
-            )
-
-    def has_message_checkpoints(self, account_key: str) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM message_checkpoints WHERE account_key=? LIMIT 1",
-            (str(account_key),),
-        ).fetchone()
-        return row is not None
-
-    # --- Durable pending-alert outbox (weak-network delivery) ---
-    def enqueue_pending_alert(
-        self, *, dedupe_key: str, target_chat_id: str | int,
-        html_text: str, reply_markup: dict[str, Any] | None = None,
-        created_at: datetime | None = None, priority: int = 1,
-    ) -> bool:
-        """Queue once per dedupe_key. True if newly queued."""
-        now = (created_at or datetime.now(timezone.utc)).isoformat()
-        with self._conn:
-            cur = self._conn.execute(
-                "INSERT OR IGNORE INTO pending_alerts"
-                "(dedupe_key,target_chat_id,html_text,reply_markup,created_at,next_attempt_at,priority) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (str(dedupe_key), str(target_chat_id), html_text,
-                 json.dumps(reply_markup, ensure_ascii=False) if reply_markup else "",
-                 now, now, int(priority)),
-            )
-            return cur.rowcount > 0
-
-    def due_pending_alerts(self, limit: int = 20, now: datetime | None = None) -> list[dict[str, Any]]:
-        """Due alerts: live (priority 0) first, then missed in time order."""
-        stamp = (now or datetime.now(timezone.utc)).isoformat()
-        rows = self._conn.execute(
-            "SELECT * FROM pending_alerts WHERE next_attempt_at<=? "
-            "ORDER BY priority ASC, created_at ASC, id ASC LIMIT ?",
-            (stamp, max(1, int(limit))),
-        ).fetchall()
-        out = []
-        for row in rows:
-            item = dict(row)
-            try:
-                item["reply_markup"] = json.loads(item["reply_markup"]) if item["reply_markup"] else None
-            except (TypeError, ValueError):
-                item["reply_markup"] = None
-            out.append(item)
-        return out
-
-    def pending_alert_count(self) -> int:
-        row = self._conn.execute("SELECT COUNT(*) FROM pending_alerts").fetchone()
-        return int(row[0]) if row else 0
-
-    def make_pending_alerts_due(self) -> int:
-        """Make every queued alert due now (startup/reconnect retry)."""
-        now = datetime.now(timezone.utc).isoformat()
-        with self._conn:
-            cur = self._conn.execute(
-                "UPDATE pending_alerts SET next_attempt_at=? WHERE next_attempt_at>?",
-                (now, now),
-            )
-            return int(cur.rowcount or 0)
-
-    def delete_pending_alert(self, pending_id: int) -> bool:
-        with self._conn:
-            cur = self._conn.execute("DELETE FROM pending_alerts WHERE id=?", (int(pending_id),))
-            return cur.rowcount > 0
-
-    def defer_pending_alert(self, pending_id: int, delay_seconds: float, error: str = "") -> int:
-        """Record a failed attempt; short graduated retry. Returns attempts."""
-        row = self._conn.execute(
-            "SELECT attempts FROM pending_alerts WHERE id=?", (int(pending_id),)
-        ).fetchone()
-        if row is None:
-            return 0
-        attempts = int(row[0]) + 1
-        nxt = (datetime.now(timezone.utc) + timedelta(seconds=max(1.0, delay_seconds))).isoformat()
-        with self._conn:
-            self._conn.execute(
-                "UPDATE pending_alerts SET attempts=?, next_attempt_at=?, last_error=? WHERE id=?",
-                (attempts, nxt, str(error)[:200], int(pending_id)),
-            )
-        return attempts
-
-    def delete_alert(self, alert_id: int) -> bool:
-        with self._conn:
-            cur = self._conn.execute("DELETE FROM alerts WHERE id=?", (int(alert_id),))
-            return cur.rowcount > 0
 
     def get_alert(self, alert_id: int) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_id),)).fetchone()

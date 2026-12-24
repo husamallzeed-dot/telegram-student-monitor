@@ -27,7 +27,7 @@ from pathlib import Path
 
 path = Path(sys.argv[1])
 if not path.exists():
-    print("heartbeat: غير موجود بعد — اكتب botfix ⚠️")
+    print("heartbeat: غير موجود بعد — البوت لم يكتب نبضًا ⚠️")
     raise SystemExit(1)
 
 try:
@@ -60,31 +60,8 @@ try:
     print(f"Wake Lock: {wake_label} · آخر تجديد قبل {wake_age} ثانية")
 except Exception:
     print("Wake Lock: لا يوجد سجل تجديد بعد ⚠️")
-revive_path = path.with_name("revive_job.txt")
-try:
-    _rts, revive_status = revive_path.read_text(encoding="utf-8").split(maxsplit=1)
-    revive_label = {
-        "active": "مفعّل ✅ (فحص كل 15 دقيقة)",
-        "failed": "فشل جدولة ⚠️ — افتح Termux:API مرة واحدة ثم botupdate",
-        "unavailable": "غير مفعّل ⚠️ — ثبّت Termux:API من نفس مصدر Termux وافتحه مرة واحدة ثم botupdate",
-    }.get(revive_status.strip(), revive_status.strip())
-    print(f"الإحياء التلقائي بعد قتل Termux: {revive_label}")
-except Exception:
-    print("الإحياء التلقائي بعد قتل Termux: لا يوجد سجل بعد ⚠️ — اكتب botupdate")
-print("لقفل الشاشة: بطارية Termux وTermux:Boot وTermux:API «غير مقيدة»، تشغيل في الخلفية/بدء تلقائي مسموح، وثبّت Termux في التطبيقات الحديثة ولا تغلقه منها.")
+print("لقفل الشاشة: بطارية Termux وTermux:Boot «غير مقيدة»، ولا تغلق Termux من التطبيقات الحديثة.")
 print(f"نسخة الكود الشغالة: {data.get('version') or 'unknown'} · مالك البوت: {data.get('owner_chat_id') or 'غير معروف'}")
-phase = data.get("phase") or "running"
-phase_label = {"starting": "يبدأ", "connecting": "يتصل بالحساب الأساسي", "loading_accounts": "يحمّل الحسابات", "running": "يعمل", "failed": "فشل البدء"}.get(phase, phase)
-print(f"مرحلة البدء: {phase_label}")
-err_path = path.with_name("last_error.txt")
-try:
-    import time as _t
-    if phase == "failed" or (_t.time() - err_path.stat().st_mtime < 3600 and phase != "running"):
-        err_lines = err_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        if len(err_lines) > 1:
-            print(f"آخر خطأ بدء: {err_lines[1][:300]} — اكتب botfix")
-except Exception:
-    pass
 print(f"الحالة: {'متوقف مؤقتًا ⏸' if data.get('paused') else 'يراقب 🟢'}")
 accounts = data.get("accounts") or []
 active = data.get("accounts_active", 0)
@@ -104,11 +81,8 @@ for acc in accounts:
         line += f" · {acc['last_error']}"
     print(line)
 
-if age > 120 or not alive or phase == "failed":
-    print("النتيجة: البوت لا يعمل — اكتب botfix ⚠️")
+if age > 120 or not alive:
+    print("النتيجة: النبض قديم أو العملية ميتة — راجع tmux attach -t monitor ⚠️")
     raise SystemExit(1)
-if phase != "running":
-    print("النتيجة: البوت حي ويبدأ/يتصل الآن (النت الضعيف يبطّئ الحسابات) ✅")
-else:
-    print("النتيجة: البوت حي ويراقب ✅")
+print("النتيجة: البوت حي ويراقب ✅")
 PY

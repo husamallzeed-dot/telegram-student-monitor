@@ -121,9 +121,6 @@ class TestMultiAccountReliability(unittest.TestCase):
             return True, ""
 
         app._connect_secondary_row = fake_connect  # type: ignore[method-assign]
-        # Weak network: first slow probes keep the account; the third
-        # consecutive failure proves a dead socket and reconnects.
-        app.accounts["sec_2"].probe_failures = 2
         asyncio.run(app._supervise_accounts())
         self.assertFalse(dead.connected)
         self.assertEqual(calls, [2])
@@ -259,7 +256,7 @@ class TestWatchdogScripts(unittest.TestCase):
 
     def test_child_does_not_inherit_flock_fd(self) -> None:
         text = (ROOT / "run_forever.sh").read_text(encoding="utf-8")
-        self.assertIn('"$APP_DIR/main.py" >> "$APP_DIR/logs/main.log" 2>&1 9>&-', text)
+        self.assertIn('"$APP_DIR/main.py" 9>&-', text)
         self.assertIn("APP_VERSION", text)
 
     def test_update_proves_new_process_and_version(self) -> None:
@@ -267,7 +264,7 @@ class TestWatchdogScripts(unittest.TestCase):
         self.assertIn("OLD_PID", text)
         self.assertIn("EXPECTED_VERSION", text)
         self.assertIn("stop_app_processes", text)
-        self.assertIn("تشغيل الإصلاح التلقائي botfix", text)
+        self.assertIn("لم يثبت أن النسخة الجديدة تعمل", text)
 
     def test_owner_never_auto_detected_from_latest_message(self) -> None:
         setup = (ROOT / "setup_and_test.py").read_text(encoding="utf-8")

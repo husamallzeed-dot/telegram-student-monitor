@@ -178,9 +178,8 @@ class AlertBotController:
     async def _get_http(self) -> httpx.AsyncClient:
         if self._http is None:
             self._http = httpx.AsyncClient(
-                timeout=httpx.Timeout(35.0, connect=10.0),
-                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
-                headers={"Accept-Encoding": "gzip"},
+                timeout=httpx.Timeout(35.0, connect=8.0),
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
             )
         return self._http
 
@@ -195,12 +194,7 @@ class AlertBotController:
     async def _api(self, method: str, payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
         try:
             http = await self._get_http()
-            # Long-poll needs a long read; other calls fail/queue faster.
-            read = 35.0 if method == "getUpdates" else min(25.0, 15.0 + 5.0 * self.consecutive_failures)
-            resp = await http.post(
-                f"{self.base_url}/{method}", json=payload or {},
-                timeout=httpx.Timeout(read, connect=10.0),
-            )
+            resp = await http.post(f"{self.base_url}/{method}", json=payload or {})
             data = resp.json()
             if resp.status_code == 200 and data.get("ok"):
                 self.consecutive_failures = 0
@@ -379,7 +373,7 @@ class AlertBotController:
                 )
                 self._webhook_cleared = cleared is not None
                 if not self._webhook_cleared:
-                    await asyncio.sleep(min(15, 2 ** min(self.consecutive_failures, 4)))
+                    await asyncio.sleep(min(30, 3 * max(1, self.consecutive_failures)))
                     continue
             for pending_chat, flow in list(self._pending_by_chat.items()):
                 if flow.expired():
@@ -397,7 +391,7 @@ class AlertBotController:
                 },
             )
             if not data:
-                await asyncio.sleep(min(15, 2 ** min(self.consecutive_failures, 4)))
+                await asyncio.sleep(min(30, 3 * max(1, self.consecutive_failures)))
                 continue
 
             for upd in data.get("result", []):
@@ -2378,13 +2372,9 @@ class AlertBotController:
             session_base,
             self.app.settings.api_id,
             self.app.settings.api_hash,
-            connection_retries=10,
-            request_retries=5,
+            connection_retries=5,
             retry_delay=1,
             auto_reconnect=True,
-            timeout=20,
-            flood_sleep_threshold=30,
-            entity_cache_limit=1000,
         )
         try:
             await client.connect()

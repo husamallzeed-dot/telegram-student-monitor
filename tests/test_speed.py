@@ -27,7 +27,7 @@ class SpeedTests(unittest.TestCase):
         main = (ROOT / "main.py").read_text(encoding="utf-8")
         assert "retry_delay=1" in main
         assert "asyncio.sleep(3 if any_down else 10)" in main
-        assert "delay = min(30, 1 *" in main
+        assert "delay = min(30, 2 *" in main
         assert "last_alert_latency_ms" in main
 
 if __name__ == "__main__":

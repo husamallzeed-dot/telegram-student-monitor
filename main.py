@@ -61,9 +61,9 @@ CATCHUP_TIMEOUT_SECONDS = 600
 CATCHUP_PARALLEL_CHATS = 3
 CATCHUP_PARALLEL_ACCOUNTS = 2
 CATCHUP_RECENT_WINDOW = timedelta(hours=2)
-# Brief reorder grace: while chats still scan, wait this long for a
-# fresher request to surface before sending an older one.
-CATCHUP_REORDER_SECONDS = 0.35
+# No reorder delay: the first missed request found goes out at once.
+# The priority queue still puts the freshest arrived request first.
+CATCHUP_REORDER_SECONDS = 0.0
 # Weak-network flapping must not spam "انفصل/رجع الاتصال": only a stop
 # this long is worth a notice. Short drops recover silently + catch up.
 CONNECTION_NOTICE_AFTER = timedelta(minutes=3)
@@ -238,6 +238,8 @@ class StudentMonitorApp:
         self._flushing_pending_alerts = False
         self._connection_check_task: asyncio.Task | None = None
         self._update_check_task: asyncio.Task | None = None
+        self._deferred_notices: list[str] = []
+        self._after_catchup_task: asyncio.Task | None = None
         self._load_connection_monitor()
 
         # Runtime activity metrics
@@ -573,6 +575,32 @@ class StudentMonitorApp:
         """Auto-update is ON by default; owner toggles it from the bot."""
         return self.storage.get_bool_state("auto_update_enabled", True)
 
+    def _catchup_priority_active(self) -> bool:
+        """True while missed requests must go out before any other notice.
+
+        Covers startup (first connection check not done yet), a running
+        connection check (it may be about to schedule/run catch-up), a
+        running catch-up scan, and pending catch-up for a connected
+        account. Pending catch-up for a still-disconnected account does
+        not block forever: its requests cannot be fetched yet anyway.
+        """
+        if getattr(self, "_catchup_running", None):
+            return True
+        task = getattr(self, "_connection_check_task", None)
+        if task is not None and not task.done():
+            return True
+        if not getattr(self, "_connection_monitor_ready", False):
+            return True
+        for key in getattr(self, "_catchup_pending", {}) or {}:
+            acc = self.accounts.get(key)
+            if acc is not None and acc.client.is_connected():
+                return True
+        return False
+
+    async def _wait_catchup_priority_clear(self) -> None:
+        while self._catchup_priority_active():
+            await asyncio.sleep(0.5)
+
     async def maybe_report_auto_update(self) -> None:
         """Notify the owner about a finished auto-update, once."""
         result_file = ROOT / "logs" / "auto_update_result.json"
@@ -608,7 +636,12 @@ class StudentMonitorApp:
 
         Offline (ls-remote fails) means: do nothing, retry next check.
         A version that already failed once is never retried automatically.
+        Missed requests first: while catch-up is pending/running, defer
+        the update check (and its notices/restart) without consuming
+        the 30-minute throttle, so it runs right after catch-up.
         """
+        if self._catchup_priority_active():
+            return
         await self.maybe_report_auto_update()
         now = time.monotonic()
         if now - getattr(self, "_last_update_check_monotonic", 0.0) < 30 * 60:
@@ -885,10 +918,8 @@ class StudentMonitorApp:
                         except asyncio.TimeoutError:
                             continue
                     else:
-                        # Reorder grace only while more may still arrive:
-                        # let a fresher request jump ahead of older ones.
-                        if not producers_done.is_set():
-                            await asyncio.sleep(CATCHUP_REORDER_SECONDS)
+                        # Send immediately: never wait for the full scan.
+                        # Priority order = freshest arrived request first.
                         item = queue.get_nowait()
                     _bucket, _key, _seq, chat_id, event = item
                     if await self._process_incoming(acc, event, missed=True):
@@ -1351,7 +1382,7 @@ class StudentMonitorApp:
                     timestamp=getattr(event, "date", None),
                 )
                 if missed:
-                    alert_html = "⏰ <b>وصلت أثناء التوقف</b>\n" + alert_html
+                    alert_html = "⏰ <b>وصلت أثناء الانقطاع</b>\n" + alert_html
                 markup = build_alert_markup(
                     alert_id=alert_id,
                     chat_id=chat_id,
@@ -1971,79 +2002,117 @@ class StudentMonitorApp:
         finally:
             self._supervising_accounts = False
 
+    async def _startup_notices_after_catchup(self, long_stop: bool) -> None:
+        """Startup banner/warnings only after missed requests go out."""
+        if self.bot_controller is None:
+            return
+        await self._wait_catchup_priority_clear()
+        if long_stop:
+            banner_ok, bot_username = await self.bot_controller.send_startup_banner()
+        else:
+            banner_ok, bot_username = True, ""
+        if banner_ok and self.account_warnings:
+            warn_lines = "\n".join(f"• {html.escape(w)}" for w in self.account_warnings)
+            await self.bot_controller.send(
+                f"<b>تنبيه بخصوص الحسابات الإضافية:</b>\n\n{warn_lines}"
+            )
+        elif not banner_ok:
+            bot_hint = f"@{bot_username}" if bot_username else "بوت التنبيهات"
+            logger.warning(
+                "تعذر إرسال لوحة التحكم عبر %s — افتح البوت واضغط Start مرة واحدة لتفعيل الأزرار.",
+                bot_hint,
+            )
+
+    async def _after_catchup_notices(self) -> None:
+        """Status/update/other notices, only after missed requests.
+
+        Waits for the connection check (which runs catch-up and sends
+        missed requests first), then flushes deferred notices, sends
+        subscription/daily notices, and only then checks for updates.
+        """
+        await self._wait_catchup_priority_clear()
+        if self.bot_controller is not None:
+            deferred = getattr(self, "_deferred_notices", [])
+            while deferred:
+                text = deferred[0]
+                if await self.bot_controller.send(text):
+                    deferred.pop(0)
+                else:
+                    break
+            # Subscription reminders / expiry (once per expiry date)
+            now_utc = datetime.now(timezone.utc)
+            for client in self.storage.list_clients():
+                cid = int(client["telegram_user_id"])
+                expires = self.storage.subscription_expires_at(cid)
+                if expires is None:
+                    continue
+                key = expires.isoformat()
+                remaining = expires - now_utc
+                if client.get("suspended"):
+                    continue
+                if remaining <= timedelta(0):
+                    if client.get("notified_expired_for") != key:
+                        self.storage.mark_client_notified(cid, "notified_expired_for", key)
+                        await self.bot_controller.send_to(
+                            cid,
+                            f"{brand_header('انتهى اشتراكك')}\nتوقفت مراقبة حساباتك تلقائيًا. "
+                            "جلستك محفوظة معطّلة للتجديد السريع، أو احذف الربط من القائمة. "
+                            "تواصل مع المشغّل للتجديد.",
+                        )
+                elif remaining <= timedelta(days=1):
+                    if client.get("notified_1d_for") != key:
+                        self.storage.mark_client_notified(cid, "notified_1d_for", key)
+                        await self.bot_controller.send_to(
+                            cid, f"{brand_header('تذكير بالتجديد')}\nاشتراكك ينتهي خلال <b>يوم واحد</b>. تواصل مع المشغّل للتجديد."
+                        )
+                elif remaining <= timedelta(days=3):
+                    if client.get("notified_3d_for") != key:
+                        self.storage.mark_client_notified(cid, "notified_3d_for", key)
+                        await self.bot_controller.send_to(
+                            cid, f"{brand_header('تذكير بالتجديد')}\nاشتراكك ينتهي خلال <b>3 أيام</b>. تواصل مع المشغّل للتجديد."
+                        )
+            # Optional daily summary at 21:00 Yemen time (UTC+3)
+            if self.storage.get_bool_state("daily_summary", True):
+                now_ye = datetime.now(YEMEN_TZ)
+                today_key = now_ye.strftime("%Y-%m-%d")
+                if now_ye.hour == 21 and self.storage.get_state("last_summary_day") != today_key:
+                    self.storage.set_state("last_summary_day", today_key)
+                    summary_text = self.bot_controller._build_summary_text()
+                    await self.bot_controller.send(
+                        f"🌙 <b>التقرير اليومي التلقائي</b>\n\n{summary_text}"
+                    )
+        # Update check/notice/restart last of all.
+        await self.maybe_check_for_update()
+
     async def _activity_watchdog(self) -> None:
         while True:
             try:
                 self.write_heartbeat()
                 await asyncio.wait_for(self._supervise_accounts(), timeout=120)
-                # Queued alerts first; catch-up scan and update check run
-                # in the background so a weak network cannot stall the
-                # supervisor, heartbeat, or reconnects for minutes.
+                # Queued (missed) alerts first. Catch-up runs in the
+                # background; status/update/other notices wait for it
+                # in _after_catchup_notices, so they never jump ahead
+                # of missed requests and never stall supervision.
                 await self.flush_pending_alerts()
                 if self._connection_check_task is None or self._connection_check_task.done():
                     self._connection_check_task = asyncio.create_task(
                         self.check_connection_changes()
                     )
-                if self._update_check_task is None or self._update_check_task.done():
-                    self._update_check_task = asyncio.create_task(
-                        self.maybe_check_for_update()
+                if getattr(self, "_after_catchup_task", None) is None or self._after_catchup_task.done():
+                    self._after_catchup_task = asyncio.create_task(
+                        self._after_catchup_notices()
                     )
                 self.write_heartbeat()
-                # 1. Auto-resume timed pause if expired
+                # Auto-resume timed pause if expired (silently now;
+                # its notice waits until after catch-up).
                 until = self.storage.get_pause_until()
                 if until is not None and datetime.now(timezone.utc) >= until:
                     self.storage.set_pause_until(None)
                     if self.bot_controller is not None:
-                        await self.bot_controller.send(
-                            f"{brand_header('المراقبة عادت')}\nتم استئناف المراقبة على جميع الحسابات تلقائياً.",
-                            reply_markup=main_menu_markup(False),
-                        )
-
-                # Subscription reminders / expiry (once per expiry date)
-                if self.bot_controller is not None:
-                    now_utc = datetime.now(timezone.utc)
-                    for client in self.storage.list_clients():
-                        cid = int(client["telegram_user_id"])
-                        expires = self.storage.subscription_expires_at(cid)
-                        if expires is None:
-                            continue
-                        key = expires.isoformat()
-                        remaining = expires - now_utc
-                        if client.get("suspended"):
-                            continue
-                        if remaining <= timedelta(0):
-                            if client.get("notified_expired_for") != key:
-                                self.storage.mark_client_notified(cid, "notified_expired_for", key)
-                                await self.bot_controller.send_to(
-                                    cid,
-                                    f"{brand_header('انتهى اشتراكك')}\nتوقفت مراقبة حساباتك تلقائيًا. "
-                                    "جلستك محفوظة معطّلة للتجديد السريع، أو احذف الربط من القائمة. "
-                                    "تواصل مع المشغّل للتجديد.",
-                                )
-                        elif remaining <= timedelta(days=1):
-                            if client.get("notified_1d_for") != key:
-                                self.storage.mark_client_notified(cid, "notified_1d_for", key)
-                                await self.bot_controller.send_to(
-                                    cid, f"{brand_header('تذكير بالتجديد')}\nاشتراكك ينتهي خلال <b>يوم واحد</b>. تواصل مع المشغّل للتجديد."
-                                )
-                        elif remaining <= timedelta(days=3):
-                            if client.get("notified_3d_for") != key:
-                                self.storage.mark_client_notified(cid, "notified_3d_for", key)
-                                await self.bot_controller.send_to(
-                                    cid, f"{brand_header('تذكير بالتجديد')}\nاشتراكك ينتهي خلال <b>3 أيام</b>. تواصل مع المشغّل للتجديد."
-                                )
-
-                # 2. Optional daily summary at 21:00 Yemen time (UTC+3)
-                if self.bot_controller is not None and self.storage.get_bool_state(
-                    "daily_summary", True
-                ):
-                    now_ye = datetime.now(YEMEN_TZ)
-                    today_key = now_ye.strftime("%Y-%m-%d")
-                    if now_ye.hour == 21 and self.storage.get_state("last_summary_day") != today_key:
-                        self.storage.set_state("last_summary_day", today_key)
-                        summary_text = self.bot_controller._build_summary_text()
-                        await self.bot_controller.send(
-                            f"🌙 <b>التقرير اليومي التلقائي</b>\n\n{summary_text}"
+                        if not hasattr(self, "_deferred_notices"):
+                            self._deferred_notices = []
+                        self._deferred_notices.append(
+                            f"{brand_header('المراقبة عادت')}\nتم استئناف المراقبة على جميع الحسابات تلقائياً."
                         )
             except asyncio.CancelledError:
                 raise
@@ -2135,24 +2204,13 @@ class StudentMonitorApp:
                 previous_alive is None
                 or datetime.now(timezone.utc) - previous_alive >= timedelta(minutes=10)
             )
-            if long_stop:
-                banner_ok, bot_username = await self.bot_controller.send_startup_banner()
-            else:
-                # Quick restart (update/crash loop): no repeated
-                # "يعمل الآن" banner; monitoring simply continues.
-                await self.bot_controller.register_commands()
-                banner_ok, bot_username = True, ""
-            if banner_ok and self.account_warnings:
-                warn_lines = "\n".join(f"• {html.escape(w)}" for w in self.account_warnings)
-                await self.bot_controller.send(
-                    f"<b>تنبيه بخصوص الحسابات الإضافية:</b>\n\n{warn_lines}"
-                )
-            elif not banner_ok:
-                bot_hint = f"@{bot_username}" if bot_username else "بوت التنبيهات"
-                logger.warning(
-                    "تعذر إرسال لوحة التحكم عبر %s — افتح البوت واضغط Start مرة واحدة لتفعيل الأزرار.",
-                    bot_hint,
-                )
+            # Missed requests first: register commands now (no message),
+            # banner/warnings only after catch-up sends what was missed.
+            # Quick restart (update/crash loop): no repeated banner.
+            await self.bot_controller.register_commands()
+            bg_tasks.append(
+                asyncio.create_task(self._startup_notices_after_catchup(long_stop))
+            )
             bg_tasks.append(asyncio.create_task(self.bot_controller.run()))
         else:
             logger.error("ALERT_BOT_TOKEN غير مضبوط — لن تصل التنبيهات حتى يُهيأ بوت التنبيهات.")

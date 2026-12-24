@@ -292,5 +292,70 @@ class TestCatchupSpeedOrder(unittest.TestCase):
         self.assertEqual([p[0] for p in app.processed], [9, 1])
         self.assertLess(elapsed, 1.6)
 
+
+class TestMissedFirstPriority(unittest.TestCase):
+    def test_missed_alert_before_status_summary(self):
+        t0 = datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc)
+        msgs = [FakeMsg(3, "احد يسوي مشاريع", t0 + timedelta(minutes=4))]
+        app = bare_app(msgs)
+        orig = app._process_incoming
+
+        async def marking(acc, event, missed=False):
+            ok = await orig(acc, event, missed=missed)
+            if ok:
+                app.bot_controller.sent.append("MISSED-ALERT")
+            return ok
+
+        app._process_incoming = marking
+        asyncio.run(app.check_connection_changes(t0))
+        app.accounts["primary"].client.connected = False
+        asyncio.run(app.check_connection_changes(t0 + timedelta(minutes=1)))
+        app.accounts["primary"].client.connected = True
+        asyncio.run(app.check_connection_changes(t0 + timedelta(minutes=5)))
+        sent = app.bot_controller.sent
+        self.assertIn("MISSED-ALERT", sent)
+        status_idx = next(i for i, x in enumerate(sent) if "رجع الاتصال" in x)
+        self.assertLess(sent.index("MISSED-ALERT"), status_idx)
+
+    def test_update_check_deferred_while_catchup_pending(self):
+        app = bare_app([])
+        app._connection_monitor_ready = True
+        app._connection_check_task = None
+        app._catchup_pending = {"primary": {"since": "2026-12-24T00:00:00+00:00", "reason": "offline"}}
+        self.assertTrue(app._catchup_priority_active())
+        asyncio.run(app.maybe_check_for_update())
+        # Deferred without consuming the 30-minute throttle or notifying.
+        self.assertEqual(getattr(app, "_last_update_check_monotonic", 0.0), 0.0)
+        self.assertEqual(app.bot_controller.sent, [])
+        # Pending for a disconnected account does not block forever.
+        app.accounts["primary"].client.connected = False
+        self.assertFalse(app._catchup_priority_active())
+
+    def test_first_missed_sent_without_waiting_full_scan(self):
+        import time as _time
+
+        now = datetime.now(timezone.utc)
+        slow = [FakeMsg(1, "احد يسوي مشاريع", now - timedelta(hours=6))]
+        fast = [FakeMsg(9, "احد يسوي مشاريع", now - timedelta(minutes=2))]
+        slow[0].chat_id = -1001
+        fast[0].chat_id = -1002
+        app = bare_app([])
+        app.accounts["primary"].client = SlowChatClient(slow, fast, delay=0.8)
+        stamps = []
+        orig = app._process_incoming
+
+        async def timed(acc, event, missed=False):
+            stamps.append(_time.monotonic())
+            return await orig(acc, event, missed=missed)
+
+        app._process_incoming = timed
+        started = _time.monotonic()
+        sent, done = asyncio.run(
+            app.catch_up_account(app.accounts["primary"], now - timedelta(days=1))
+        )
+        self.assertTrue(done)
+        self.assertEqual(sent, 2)
+        self.assertLess(stamps[0] - started, 0.5)  # streamed, not batched
+
 if __name__ == "__main__":
     unittest.main()

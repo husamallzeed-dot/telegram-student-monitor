@@ -79,15 +79,19 @@ def write_status(connected: int, total: int, paused: bool) -> None:
 
 
 def menu_markup(paused: bool) -> dict:
-    toggle = "▶️ تشغيل" if paused else "⏸️ إيقاف"
-    return {"inline_keyboard": [[
-        {"text": "📊 الحالة", "callback_data": "status"},
-        {"text": toggle, "callback_data": "toggle"}]]}
+    toggle = "تشغيل المراقبة" if paused else "إيقاف المراقبة"
+    return {"inline_keyboard": [
+        [{"text": "الحالة", "callback_data": "status"},
+         {"text": toggle, "callback_data": "toggle"}],
+        [{"text": "تجربة تنبيه", "callback_data": "test"}]]}
 
 
 def status_text(connected: int, total: int, paused: bool) -> str:
-    state = "متوقف ⏸️" if paused else "يعمل ✅"
-    return f"الحالة: {state}\nالحسابات المتصلة: {connected}/{total}"
+    state = "متوقفة" if paused else "تعمل"
+    return (f"<b>مراقبة المجموعات</b>\n"
+            f"الحالة: {state}\n"
+            f"الحسابات المتصلة: {connected} من {total}\n"
+            f"التنبيه: عند وصول طلب كامل فقط")
 
 
 class SimpleBot:
@@ -132,19 +136,21 @@ class SimpleBot:
             pass
 
     async def poll_bot(self) -> None:
-        offset = 0
+        offset, delay = 0, 2
         while True:
             try:
                 r = await self._http.get(
                     f"https://api.telegram.org/bot{self.bot_token}/getUpdates",
                     params={"offset": offset, "timeout": 25}, timeout=35)
+                delay = 2
                 for upd in r.json().get("result", []):
                     offset = upd["update_id"] + 1
                     await self.handle_update(upd)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                await asyncio.sleep(5)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
 
     async def handle_update(self, upd: dict) -> None:
         msg = upd.get("message") or {}
@@ -158,6 +164,10 @@ class SimpleBot:
                 self.paused = not self.paused
                 save_paused(self.paused)
                 write_status(self.connected, len(self.clients), self.paused)
+            if cb.get("data") == "test":
+                await self.send("<b>تنبيه تجريبي</b>\nالبوت يرسل التنبيهات بشكل صحيح.",
+                                menu_markup(self.paused))
+                return
             await self.send(status_text(self.connected, len(self.clients), self.paused),
                             menu_markup(self.paused))
         elif (msg.get("text") or "").strip() in ("/start", "/menu", "القائمة"):
@@ -179,30 +189,36 @@ class SimpleBot:
                 out.append(p)
         return out
 
-    async def connect_accounts(self) -> None:
+    async def _connect_one(self, path: Path):
         from telethon import TelegramClient, events
-        for path in self.session_paths():
-            client = TelegramClient(str(path.with_suffix("")), self.api_id, self.api_hash,
-                                    auto_reconnect=True, connection_retries=3,
-                                    retry_delay=5, timeout=30)
+        client = TelegramClient(str(path.with_suffix("")), self.api_id, self.api_hash,
+                                auto_reconnect=True, connection_retries=5,
+                                retry_delay=3, timeout=20)
+        try:
+            await asyncio.wait_for(client.connect(), timeout=45)
+            if not await client.is_user_authorized():
+                log.warning("جلسة غير مفعّلة، تخطيتها: %s", path.name)
+                await client.disconnect()
+                return None
+            me = await client.get_me()
+            if not self.owner_id:
+                self.owner_id = str(me.id)
+            client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
+            log.info("حساب متصل: %s", path.name)
+            return client
+        except Exception as exc:
+            log.warning("تعذّر اتصال %s: %s", path.name, type(exc).__name__)
             try:
-                await asyncio.wait_for(client.connect(), timeout=60)
-                if not await client.is_user_authorized():
-                    log.warning("جلسة غير مفعّلة، تخطيتها: %s", path.name)
-                    await client.disconnect()
-                    continue
-                me = await client.get_me()
-                if not self.owner_id:
-                    self.owner_id = str(me.id)
-                client.add_event_handler(self.on_message, events.NewMessage(incoming=True))
-                self.clients.append(client)
-                log.info("حساب متصل: %s", path.name)
-            except Exception as exc:
-                log.warning("تعذّر اتصال %s: %s", path.name, type(exc).__name__)
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
+                await client.disconnect()
+            except Exception:
+                pass
+            return None
+
+    async def connect_accounts(self) -> None:
+        # اتصال الحسابات بالتوازي: بدء أسرع، وحساب بطيء لا يعطّل الباقي
+        results = await asyncio.gather(
+            *(self._connect_one(p) for p in self.session_paths()))
+        self.clients = [c for c in results if c is not None]
         self.connected = len(self.clients)
         write_status(self.connected, len(self.clients), self.paused)
 
@@ -229,20 +245,25 @@ class SimpleBot:
         link = ""
         cid = str(event.chat_id)
         if cid.startswith("-100"):
-            link = f"\n🔗 https://t.me/c/{cid[4:]}/{event.id}"
-        await self.send(f"🔔 <b>طلب جديد</b>\n👥 {group}\n👤 {who}\n\n{html.escape(text[:800])}{link}")
+            link = f'\n\n<a href="https://t.me/c/{cid[4:]}/{event.id}">فتح الرسالة</a>'
+        alert = (f"<b>طلب جديد</b>\n"
+                 f"المجموعة: {group}\n"
+                 f"المرسل: {who}\n\n"
+                 f"{html.escape(text[:800])}{link}")
+        # لا نعطّل استقبال الرسائل التالية بانتظار الإرسال
+        asyncio.create_task(self.send(alert))
 
     async def watchdog(self) -> None:
         while True:
-            await asyncio.sleep(60)
-            alive = 0
-            for client in self.clients:
+            await asyncio.sleep(30)
+            async def revive(client) -> int:
                 try:
                     if not client.is_connected():
-                        await asyncio.wait_for(client.connect(), timeout=60)
-                    alive += 1 if client.is_connected() else 0
+                        await asyncio.wait_for(client.connect(), timeout=30)
+                    return 1 if client.is_connected() else 0
                 except Exception:
-                    pass
+                    return 0
+            alive = sum(await asyncio.gather(*(revive(c) for c in self.clients)))
             self.connected = alive
             write_status(alive, len(self.clients), self.paused)
 
@@ -272,7 +293,8 @@ def selftest() -> int:
     assert not is_request("خصم كبير على حل الواجبات تواصل واتساب")
     assert not is_request("https://t.me/example")
     assert "الحالة" in status_text(2, 2, False)
-    assert menu_markup(False)["inline_keyboard"][0][1]["text"].startswith("⏸️")
+    assert menu_markup(False)["inline_keyboard"][0][1]["text"] == "إيقاف المراقبة"
+    assert menu_markup(True)["inline_keyboard"][1][0]["callback_data"] == "test"
     print("selftest ok")
     return 0
 

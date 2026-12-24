@@ -12,9 +12,11 @@ def test_rejects():
     assert not main.is_request("https://t.me/example")
     assert not main.is_request("واجبات")
 
-def test_menu_only_two_buttons():
-    buttons = main.menu_markup(False)["inline_keyboard"][0]
-    assert [b["callback_data"] for b in buttons] == ["status", "toggle"]
+def test_menu_simple_buttons():
+    rows = main.menu_markup(False)["inline_keyboard"]
+    assert [b["callback_data"] for b in rows[0]] == ["status", "toggle"]
+    assert rows[1][0]["callback_data"] == "test"
+    assert "تعمل" in main.status_text(2, 2, False)
 
 def test_abgha_and_rejects():
     assert main.is_request("ابغى مشروع جاهز")

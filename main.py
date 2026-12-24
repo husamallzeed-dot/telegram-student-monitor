@@ -25,16 +25,22 @@ _SERVICES = (
     "واجب|واجبات|تكليف|تكاليف|مشروع|مشاريع|بحث|ابحاث|تقرير|تقارير|"
     "برزنتيشن|عرض تقديمي|عروض|رساله ماجستير|ماجستير|دبلوم|دبلومات|"
     "عذر طبي|سكاليف|مرافق مريض|حضور محاضره|حضور محاضرات|محاضرات|"
-    "بلاك بورد|بلاكبورد|شرح|تلخيص|ملخص|كويز|اختبار قصير"
+    "بلاك بورد|بلاكبورد|شرح|تلخيص|ملخص|كويز|اختبار قصير|بوستر|"
+    "ترجمه|سيره ذاتيه|فاينل"
 )
+# الأنماط بصيغة normalize(): ى→ي، ة→ه، إ/أ/آ→ا
 _REQUEST = (
-    "ابي|ابغى|ابغا|احتاج|محتاج|مين|من يعرف|احد يعرف|تعرفون|تعرفوا|"
+    "ابي|ابغي|ابغا|احتاج|محتاج|مين|من يعرف|احد يعرف|حد يعرف|تعرفون|تعرفوا|"
     "وين القي|دلوني|تكفون|ضروري|يسوي|يسوون|يحل|يحلون|يكتب|"
-    "يشرح|يلخص|ينجز|يطلع|يحضر|يساعدني|مساعدة"
+    "يشرح|يلخص|ينجز|يطلع|يحضر|يساعدني|مساعده"
 )
 _SERVICE_RE = re.compile(_SERVICES)
 _REQUEST_RE = re.compile(_REQUEST)
-_AD_RE = re.compile(r"(خصم|عرض خاص|ارخص|الافضل|سعر|ريال|تواصل واتساب|wa\.me|chat\.whatsapp)")
+_AD_RE = re.compile(r"(خصم|عرض خاص|ارخص الاسعار|للتواصل|تواصل واتساب|wa\.me|chat\.whatsapp)")
+# ليست طلب خدمة: قناة، سؤال نصيحة/تسجيل، قصة سابقة، أو عرض تقديم خدمة
+_REJECT_RE = re.compile(
+    r"(قناه|قناة|تنصحوني|تنصحون|انصحوني|رايكم|انزل ماده|انزل مواد|"
+    r"كانو طالبين|اول موضوع|انا اسوي|نسوي لكم|نحل لكم|متاح حل|اقدم خدمه)")
 _LINK_ONLY_RE = re.compile(r"^\s*(https?://|t\.me/|@)\S+\s*$")
 
 
@@ -46,7 +52,7 @@ def normalize(text: str) -> str:
 
 def is_request(text: str) -> bool:
     t = normalize(text).strip()
-    if len(t.split()) < 3 or _LINK_ONLY_RE.match(t) or _AD_RE.search(t):
+    if len(t.split()) < 3 or _LINK_ONLY_RE.match(t) or _AD_RE.search(t) or _REJECT_RE.search(t):
         return False
     return bool(_SERVICE_RE.search(t) and _REQUEST_RE.search(t))
 
@@ -212,16 +218,14 @@ class SimpleBot:
         self._seen.add(key)
         if len(self._seen) > 5000:
             self._seen.clear()
-        try:
-            chat = await event.get_chat()
-            sender = await event.get_sender()
-            group = html.escape(getattr(chat, "title", "") or "مجموعة")
-            name = html.escape(" ".join(filter(None, [
-                getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])) or "طالب")
-            username = getattr(sender, "username", None)
-            who = f"{name} (@{username})" if username else name
-        except Exception:
-            group, who = "مجموعة", "طالب"
+        # من الذاكرة المؤقتة فقط: لا ننتظر الشبكة قبل التنبيه
+        chat = getattr(event, "chat", None)
+        sender = getattr(event, "sender", None)
+        group = html.escape(getattr(chat, "title", "") or "مجموعة")
+        name = html.escape(" ".join(filter(None, [
+            getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])) or "طالب")
+        username = getattr(sender, "username", None)
+        who = f"{name} (@{username})" if username else name
         link = ""
         cid = str(event.chat_id)
         if cid.startswith("-100"):
@@ -259,6 +263,11 @@ def selftest() -> int:
     assert is_request("احد يسوي مشاريع")
     assert is_request("بنات أحد تعرف أحد يحل واجب محاسبة؟")
     assert is_request("وين ألقى سكاليف باركود؟")
+    assert is_request("ابغى مشروع جاهز")
+    assert is_request("ابغى عذر طبي صحتي كم سعره")
+    assert is_request("تكفون مين يحل واجبات؟")
+    assert not is_request("ابغى قناة ملخصات قون")
+    assert not is_request("تنصحوني انزل المواد ولا لا مين يكتب اسئلة الفاينل")
     assert not is_request("سلام عليكم كيف الحال")
     assert not is_request("خصم كبير على حل الواجبات تواصل واتساب")
     assert not is_request("https://t.me/example")

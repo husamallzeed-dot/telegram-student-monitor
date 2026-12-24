@@ -15,3 +15,11 @@ def test_rejects():
 def test_menu_only_two_buttons():
     buttons = main.menu_markup(False)["inline_keyboard"][0]
     assert [b["callback_data"] for b in buttons] == ["status", "toggle"]
+
+def test_abgha_and_rejects():
+    assert main.is_request("ابغى مشروع جاهز")
+    assert main.is_request("ابغى عذر طبي صحتي كم سعره")
+    assert main.is_request("احتاج احد يسوي مشاريع")
+    assert not main.is_request("ابغى قناة ملخصات قون")
+    assert not main.is_request("تنصحوني انزل المواد ولا لا مين يكتب اسئلة الفاينل")
+    assert not main.is_request("اذكر اول موضوع كانو طالبين تسوي بوستر")

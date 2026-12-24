@@ -107,7 +107,7 @@ export APP_VERSION="$(git -C "$APP_DIR" rev-parse --short HEAD 2>/dev/null || ec
 RESTART_DELAY=5
 HEARTBEAT_FILE="$APP_DIR/logs/heartbeat.json"
 HEARTBEAT_STALE_SECONDS="${HEARTBEAT_STALE_SECONDS:-90}"
-STARTUP_GRACE_SECONDS="${STARTUP_GRACE_SECONDS:-90}"
+STARTUP_GRACE_SECONDS="${STARTUP_GRACE_SECONDS:-660}"
 CHECK_INTERVAL="${CHECK_INTERVAL:-5}"
 CHILD_PID=""
 
@@ -131,8 +131,28 @@ while true; do
   # 9>&- : the child must not inherit the flock fd, otherwise an orphaned
   # main.py keeps the lock after this supervisor is killed and the updated
   # supervisor exits immediately, leaving the old process in charge.
-  "$PYTHON_BIN" "$APP_DIR/main.py" 9>&- &
+  # Capture output so a startup crash leaves a real traceback on disk
+  # (tmux scrollback alone proved useless). Rotate once when large.
+  if [[ -f "$APP_DIR/logs/main.log" ]] && [[ "$(stat -c %s "$APP_DIR/logs/main.log" 2>/dev/null || echo 0)" -gt 5242880 ]]; then
+    mv "$APP_DIR/logs/main.log" "$APP_DIR/logs/main.log.old" 2>/dev/null || true
+  fi
+  "$PYTHON_BIN" -u "$APP_DIR/main.py" >> "$APP_DIR/logs/main.log" 2>&1 9>&- &
   CHILD_PID=$!
+  # Proof of life from the first second, before Python imports finish:
+  # main.py's heartbeat thread takes over within seconds. Written once
+  # here only, so a wedged child still goes stale and gets restarted.
+  "$PYTHON_BIN" - "$CHILD_PID" "$APP_VERSION" "$HEARTBEAT_FILE" <<'PY' 2>/dev/null || true
+import json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+pid, version, path = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+payload = {"timestamp": datetime.now(timezone.utc).isoformat(), "pid": pid,
+           "version": version, "phase": "starting", "phase_age_seconds": 0,
+           "owner_chat_id": "", "paused": False, "accounts_active": 0, "accounts": []}
+tmp = path.with_name(f"heartbeat.json.{pid}.tmp")
+tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+tmp.replace(path)
+PY
   while kill -0 "$CHILD_PID" 2>/dev/null; do
     sleep "$CHECK_INTERVAL"
     NOW_TS="$(date +%s)"

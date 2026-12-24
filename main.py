@@ -8,7 +8,9 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import traceback
 from dataclasses import dataclass
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
@@ -74,6 +76,109 @@ CONNECTION_NOTICE_AFTER = timedelta(minutes=3)
 # A probe failure alone does not prove a dead socket on a weak network.
 PROBE_FAILURES_BEFORE_DISCONNECT = 3
 PROBE_INTERVAL_SECONDS = 60
+
+# --- Startup heartbeat ---------------------------------------------------
+# Written the instant the process starts and refreshed by a daemon thread
+# every few seconds, INDEPENDENT of account connection. On weak internet
+# client.start()/loading 6 accounts can take minutes; without this the
+# supervisor saw a stale heartbeat and killed the new process mid-start,
+# so botupdate verification never passed.
+_HEARTBEAT_LOCK = threading.Lock()
+_HEARTBEAT_PHASE = "starting"
+_HEARTBEAT_LAST_PAYLOAD: dict[str, object] = {}
+_HEARTBEAT_THREAD_STARTED = False
+_HEARTBEAT_PHASE_SINCE = time.monotonic()
+_LAST_FULL_HEARTBEAT = 0.0
+
+
+def _heartbeat_payload(phase: str) -> dict[str, object]:
+    payload = dict(_HEARTBEAT_LAST_PAYLOAD)
+    payload.update({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "pid": os.getpid(),
+        "version": os.getenv("APP_VERSION", "").strip() or payload.get("version") or "unknown",
+        "phase": phase,
+    })
+    payload.setdefault("owner_chat_id", "")
+    payload.setdefault("paused", False)
+    payload.setdefault("accounts_active", 0)
+    payload.setdefault("accounts", [])
+    payload["phase_age_seconds"] = round(time.monotonic() - _HEARTBEAT_PHASE_SINCE, 1)
+    return payload
+
+
+def write_startup_heartbeat(phase: str | None = None) -> None:
+    global _HEARTBEAT_PHASE, _HEARTBEAT_PHASE_SINCE
+    try:
+        with _HEARTBEAT_LOCK:
+            if phase and phase != _HEARTBEAT_PHASE:
+                _HEARTBEAT_PHASE = phase
+                _HEARTBEAT_PHASE_SINCE = time.monotonic()
+            payload = _heartbeat_payload(_HEARTBEAT_PHASE)
+            logs_dir = ROOT / "logs"
+            logs_dir.mkdir(exist_ok=True)
+            tmp = logs_dir / f"heartbeat.json.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(logs_dir / "heartbeat.json")
+    except Exception:
+        pass  # heartbeat must never kill startup
+
+
+def set_heartbeat_phase(phase: str) -> None:
+    write_startup_heartbeat(phase)
+
+
+def start_heartbeat_thread() -> None:
+    global _HEARTBEAT_THREAD_STARTED
+    if _HEARTBEAT_THREAD_STARTED:
+        return
+    _HEARTBEAT_THREAD_STARTED = True
+    write_startup_heartbeat("starting")
+
+    def _loop() -> None:
+        while True:
+            time.sleep(5)
+            # Refresh freely while starting/connecting (weak internet,
+            # many accounts) but not forever, and never mask a wedged
+            # running process: if the app watchdog stops writing full
+            # heartbeats, let this go stale so the supervisor restarts it.
+            phase_age = time.monotonic() - _HEARTBEAT_PHASE_SINCE
+            if _HEARTBEAT_PHASE == "running" and _LAST_FULL_HEARTBEAT and time.monotonic() - _LAST_FULL_HEARTBEAT > 120:
+                continue
+            if _HEARTBEAT_PHASE in ("starting", "connecting", "loading_accounts") and phase_age > 600:
+                continue
+            if _HEARTBEAT_PHASE == "failed":
+                continue
+            write_startup_heartbeat()
+
+    threading.Thread(target=_loop, name="heartbeat", daemon=True).start()
+
+
+def save_last_error(exc: BaseException) -> str:
+    """Persist the real startup traceback; return its one-line summary."""
+    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    summary = f"{type(exc).__name__}: {exc}"[:300]
+    try:
+        logs_dir = ROOT / "logs"
+        logs_dir.mkdir(exist_ok=True)
+        (logs_dir / "last_error.txt").write_text(
+            f"{datetime.now(timezone.utc).isoformat()}\n{summary}\n\n{text}",
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    return summary
+
+
+def last_error_summary(max_age_seconds: float = 3600) -> str:
+    try:
+        path = ROOT / "logs" / "last_error.txt"
+        if time.time() - path.stat().st_mtime > max_age_seconds:
+            return ""
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        return lines[1][:300] if len(lines) > 1 else ""
+    except Exception:
+        return ""
 
 
 def setup_logging(level_name: str) -> None:
@@ -249,6 +354,7 @@ class StudentMonitorApp:
         self._connection_check_task: asyncio.Task | None = None
         self._update_check_task: asyncio.Task | None = None
         self._deferred_notices: list[str] = []
+        self.phase = "starting"
         self._after_catchup_task: asyncio.Task | None = None
         self._load_connection_monitor()
 
@@ -568,6 +674,9 @@ class StudentMonitorApp:
         except Exception:
             pending_alerts = 0
         waiting = len(getattr(self, "_catchup_pending", {}) or {}) + pending_alerts
+        err = last_error_summary()
+        if err and getattr(self, "phase", "") != "running":
+            lines.append(f"آخر خطأ بدء: {err} — اكتب botfix في Termux")
         if last_at or waiting:
             lines.append(f"المنتظر للمسح/الإرسال: {waiting}")
         return "\n".join(lines)
@@ -1253,6 +1362,7 @@ class StudentMonitorApp:
                 # instead of trusting a heartbeat left by the old process.
                 "version": os.getenv("APP_VERSION", "").strip() or "unknown",
                 "owner_chat_id": str(self.me_id or ""),
+                "phase": getattr(self, "phase", "running"),
                 "paused": self.storage.is_paused(),
                 "accounts_active": self.active_accounts_count(),
                 "last_disconnect_at": self._last_disconnect_at,
@@ -1279,7 +1389,12 @@ class StudentMonitorApp:
                     else None
                 ),
             }
-            tmp_path = logs_dir / "heartbeat.json.tmp"
+            global _LAST_FULL_HEARTBEAT
+            _LAST_FULL_HEARTBEAT = time.monotonic()
+            with _HEARTBEAT_LOCK:
+                _HEARTBEAT_LAST_PAYLOAD.clear()
+                _HEARTBEAT_LAST_PAYLOAD.update(payload)
+            tmp_path = logs_dir / f"heartbeat.json.{os.getpid()}.tmp"
             tmp_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
@@ -2248,6 +2363,8 @@ class StudentMonitorApp:
             await asyncio.sleep(3 if any_down else 10)
 
     async def run(self) -> None:
+        self.phase = "connecting"
+        set_heartbeat_phase("connecting")
         self.write_heartbeat()
         await self.client.start()
         me = await self.client.get_me()
@@ -2273,6 +2390,9 @@ class StudentMonitorApp:
         self._register_account_handlers(primary)
         self._register_primary_commands()
 
+        self.phase = "loading_accounts"
+        set_heartbeat_phase("loading_accounts")
+        self.write_heartbeat()
         await self._load_saved_secondary_accounts()
 
         stats = self.storage.get_stats()
@@ -2338,6 +2458,12 @@ class StudentMonitorApp:
         else:
             logger.error("ALERT_BOT_TOKEN غير مضبوط — لن تصل التنبيهات حتى يُهيأ بوت التنبيهات.")
 
+        self.phase = "running"
+        set_heartbeat_phase("running")
+        try:
+            (ROOT / "logs" / "last_error.txt").unlink(missing_ok=True)
+        except Exception:
+            pass
         self.write_heartbeat()
         try:
             # Do not tie the whole process to the primary account: if it
@@ -2398,6 +2524,9 @@ async def main() -> None:
     if "--status" in sys.argv[1:]:
         print_status_snapshot()
         return
+    # Heartbeat FIRST, before settings/accounts: proof of life while
+    # weak internet makes connection take minutes.
+    start_heartbeat_thread()
     settings = load_settings()
     setup_logging(settings.log_level)
     app = StudentMonitorApp(settings)
@@ -2409,3 +2538,9 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         logger.info("تم إيقاف البوت يدويًا.")
+    except BaseException as exc:  # save the real reason for botfix/status
+        summary = save_last_error(exc)
+        write_startup_heartbeat("failed")
+        print(f"❌ فشل بدء البوت: {summary}", file=sys.stderr, flush=True)
+        print("اكتب في Termux: botfix", file=sys.stderr, flush=True)
+        raise SystemExit(1)

@@ -83,7 +83,15 @@ fi
 echo "✅ اكتمل التحديث. في المرة القادمة اكتب فقط: botupdate"
 EOF
   chmod +x "$prefix/bin/botupdate" 2>/dev/null || true
-  echo "✅ ثُبّت أمر التحديث القصير: botupdate (يعمل من أي مجلد)"
+  cat > "$prefix/bin/botfix" <<EOF2
+#!/usr/bin/env bash
+# One-command repair for telegram-student-monitor (installed automatically).
+APP_DIR=${app_dir_q}
+[[ -d "\$APP_DIR" ]] || APP_DIR="\$HOME/telegram-student-monitor"
+exec bash "\$APP_DIR/botfix.sh" "\$@"
+EOF2
+  chmod +x "$prefix/bin/botfix" 2>/dev/null || true
+  echo "✅ ثُبّت أمرا botupdate و botfix (يعملان من أي مجلد)"
 }
 
 install_botupdate_command

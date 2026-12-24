@@ -171,7 +171,15 @@ fi
 echo "✅ اكتمل التحديث. في المرة القادمة اكتب فقط: botupdate"
 EOF
   chmod +x "$prefix/bin/botupdate" 2>/dev/null || true
-  echo "✅ ثُبّت أمر التحديث القصير: botupdate (يعمل من أي مجلد)"
+  cat > "$prefix/bin/botfix" <<EOF2
+#!/usr/bin/env bash
+# One-command repair for telegram-student-monitor (installed automatically).
+APP_DIR=${app_dir_q}
+[[ -d "\$APP_DIR" ]] || APP_DIR="\$HOME/telegram-student-monitor"
+exec bash "\$APP_DIR/botfix.sh" "\$@"
+EOF2
+  chmod +x "$prefix/bin/botfix" 2>/dev/null || true
+  echo "✅ ثُبّت أمرا botupdate و botfix (يعملان من أي مجلد)"
 }
 
 install_botupdate_command
@@ -209,7 +217,7 @@ chmod +x "$HOME/.termux/boot/start-student-monitor.sh"
 if ! command -v termux-job-scheduler >/dev/null 2>&1; then
   echo "⚠️ Termux:API غير مثبت — تحذير فقط، البوت والتحديث يكملان بدونه."
 fi
-chmod +x "$APP_DIR/revive_bot.sh" 2>/dev/null || true
+chmod +x "$APP_DIR/revive_bot.sh" "$APP_DIR/botfix.sh" 2>/dev/null || true
 
 echo "==> 3/3 إعادة تشغيل البوت في الخلفية 24/7..."
 if command -v termux-wake-lock >/dev/null 2>&1; then
@@ -288,10 +296,14 @@ tmux new-session -d -s monitor "$APP_DIR/run_forever.sh"
 
 # Wait until the heartbeat proves the new code is running: written after
 # this restart, by a different PID, with the expected git version.
+# Weak internet + 6 accounts: patient wait, and a fresh heartbeat in
+# starting/connecting phase is success — never kill the new process
+# just because accounts are still connecting.
 echo "⏳ انتظار إثبات أن النسخة الجديدة ($EXPECTED_VERSION) هي الشغالة..."
 NEW_OK=""
-for _ in $(seq 1 60); do
+for i in $(seq 1 150); do
   sleep 2
+  if [[ $((i % 15)) -eq 0 ]]; then echo "⏳ ما زال يبدأ/يتصل... ($((i * 2)) ثانية)"; fi
   if "$PYTHON_BIN" - "$OLD_PID" "$EXPECTED_VERSION" "$RESTART_EPOCH" <<'PY'
 import json, sys
 from datetime import datetime
@@ -303,9 +315,10 @@ try:
 except Exception:
     raise SystemExit(1)
 ok = (
-    ts >= epoch
+    ts >= epoch - 5
     and str(data.get("pid") or "") != str(old_pid)
     and (expected == "unknown" or data.get("version") == expected)
+    and data.get("phase") != "failed"
 )
 raise SystemExit(0 if ok else 1)
 PY
@@ -313,9 +326,8 @@ PY
     NEW_OK="yes"
     break
   fi
-  if ! tmux has-session -t monitor 2>/dev/null; then
-    break
-  fi
+  # Do not break just because tmux vanished once: the supervisor may
+  # be restarting a crashed child; keep waiting the full patient window.
 done
 
 echo ""
@@ -337,9 +349,13 @@ PY
   done
   echo "📡 الحسابات المتصلة الآن: $ACCOUNTS_LINE (إن كانت 0 فالنت ضعيف، وسيعيد الربط وحده)"
 else
-  echo "❌ لم يثبت أن النسخة الجديدة تعمل (قد تكون القديمة ما زالت شغالة أو الجديدة عالقة عند تسجيل الدخول)."
-  echo "   افحص: tmux attach -t monitor   ثم   bash ./check_status.sh"
-  echo "   نسخة الكود المتوقعة: $EXPECTED_VERSION"
+  echo "⚠️ لم يثبت البدء بعد — تشغيل الإصلاح التلقائي botfix..."
+  if BOTFIX_FORCE=1 bash "$APP_DIR/botfix.sh"; then
+    NEW_OK="yes"
+  else
+    echo "❌ فشل البدء والإصلاح. آخر خطأ حقيقي أعلاه."
+    echo "   نسخة الكود المتوقعة: $EXPECTED_VERSION"
+  fi
 fi
 "$APP_DIR/check_status.sh" || true
 if [[ -z "$NEW_OK" ]]; then

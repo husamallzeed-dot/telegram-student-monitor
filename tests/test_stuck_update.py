@@ -30,7 +30,7 @@ class TestStuckUpdate(unittest.TestCase):
         self.assertIn("REVIVE_STUCK_SECONDS:-90", revive)
         run = (ROOT / "run_forever.sh").read_text(encoding="utf-8")
         self.assertIn("HEARTBEAT_STALE_SECONDS:-90", run)
-        self.assertIn("STARTUP_GRACE_SECONDS:-90", run)
+        self.assertIn("STARTUP_GRACE_SECONDS:-660", run)
 
     def test_revive_replaces_stuck_session_quickly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

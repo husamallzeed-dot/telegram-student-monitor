@@ -9,15 +9,22 @@ import os
 import re
 import sys
 import time
+import hashlib
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 STATE_FILE = ROOT / "simple_state.json"
 CLIENTS_FILE = ROOT / "clients.json"
+OUTBOX_FILE = ROOT / "outbox.json"
+FEEDBACK_FILE = ROOT / "feedback.jsonl"
+CANDIDATES_FILE = ROOT / "candidates.jsonl"
+PENDING_FB_FILE = ROOT / "pending_feedback.json"
 STATUS_FILE = ROOT / "logs" / "status.json"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("simple-bot")
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("telethon").setLevel(logging.WARNING)  # منع تضخم السجل
 
 # تصنيف الخدمات بصيغة normalize(): ى→ي، ة→ه، إ/أ/آ→ا
 _SERVICE_CATS = {
@@ -32,7 +39,7 @@ _SERVICE_CATS = {
  "شرح وتلخيص": r"شرح|يشرح|تشرح|تلخيص|يلخص|تلخص|ملخص|ملخصات|تبسيط|مراجعه الماده|مذاكره|دروس الماده",
  "ماجستير ودراسات عليا": r"رساله ماجستير|الرساله|رسالتي|ماجستير|دكتوراه|دراسات عليا|خطه بحث|اطروحه|تحليل احصائي|spss|مناقشه رساله|بحث ماجستير|اسئله المناقشه|عرض المناقشه|تدقيق لغوي|تنسيق الرساله|دراسات اجنبيه|الدراسات الاجنبيه|ترجمه الدراسات|يترجم الدراسات|تترجم الدراسات",
  "اختبارات وكويزات": r"كويز|كويزات|اختبار قصير|اختبارات|فاينل|ميد|ميدتيرم|يختبر عني|يدخل الاختبار|حل اختبار",
- "حضور محاضرات": r"حضور محاضره|حضور محاضرات|يحضر عني|تحضر عني|غياب محاضره|يثبت حضوري|تحضير محاضره|يحضر بدالي",
+ "حضور محاضرات": r"محاضراتي|حضور محاضره|حضور محاضرات|يحضر عني|تحضر عني|غياب محاضره|يثبت حضوري|تحضير محاضره|يحضر بدالي",
  "مسك ترم ودبلوم": r"يمسك الترم|تمسك الترم|مسك الترم|يمسك لي الترم|تمسك لي الترم|ترم كامل|فصل كامل|مواد الترم|يمسك المواد|تمسك المواد|يمسك لي المواد|تمسك لي المواد|يمسك الماده|يدخل عني المنصه|تدخل عني المنصه|يدخل المنصه عني|يتابع المنصه|تتابع المنصه|منصه التدريب|محاضرات مسجله|يسجل حضوري|يثبت حضوري|تثبت حضوري|يخلص مواد الترم|متابعه الحضور|يدخل عني الاختبار الالكتروني|اختبار الكتروني|كلاس|كلاسات|محاضره مباشره|واجبات اسبوعيه|انشطه اسبوعيه|مهام اسبوعيه|يتابع لي المواد|تتابع لي المواد|يخلص لي المواد|تخلص لي المواد",
  "بحث تخرج وتدريب": r"بحث تخرج|مشروع تخرج|تقرير ميداني|تدريب ميداني|تقرير تدريب|ملف انجاز|ملف الانجاز|خطه بحث تخرج|مناقشه مشروع|عرض مشروع التخرج",
  "رسالة ودراسات عليا متقدمة": r"اطار نظري|الاطار النظري|دراسات سابقه|الدراسات السابقه|منهجيه|ادوات الدراسه|استبانه|الاستبانه|تحكيم|تحليل النتائج|فصل النتائج|مناقشه النتائج|نشر بحث|مجله علميه|ملخص رساله|ترجمه دراسات|فصول الرساله|كتابه الفصل|تعديلات المشرف|ملاحظات المشرف",
@@ -584,6 +591,54 @@ _STAGE_PHRASES = [
  "تكفون ابي احد يعدل على ملاحظات المشرف",
  "ابي احد يفرغ المقابلات",
 ]
+
+# عبارات إضافية: غير مباشرة، مختصرة، بأخطاء إملائية شائعة، وصيغ طالبات/طلاب
+_EXTRA_PHRASES = [
+ "ابي احد يخلص لي هالشغل","احد يخلص لي التكليف","مين يخلص لي الواجب","تكليفي قرب تسليمه احد يساعد",
+ "عندي تسليم بكره ومتوهق","عندي تسليم اليوم احد يلحقني","الدكتور طالب بحث احد يسويه لي",
+ "طلب منا الدكتور مشروع مين يسويه","مادتي فيها تكليف ابي احد ينجزه","احد جرب شخص يحل واجبات",
+ "من جرب احد يسوي مشاريع","اللي تعرف وحده تحل واجبات تدلني","اللي يعرف احد يمسك ترم يدلني",
+ "بنات وحده تعرف تحل منتديات","بنات ابي وحده تخلص لي المنصه","شباب ابي واحد يخلص لي المنصه",
+ "ابي حد يحل لي الواجب","ابغا حد يسوي لي مشروع","احتاج حد يشرح لي الماده","محتاجه حد يكتب لي بحث",
+ "وين القى احد يحل واجبات","وين القى سكاليف","دلوني على سكاليف باركود","ابي سكاليف اليوم",
+ "سكاليف صحتي بكم","عذر طبي بكم","مين يطلع اعذار طبيه","احد يطلع عذر مرافق",
+ "ابي برزنتيشن جاهز","ابي عرض جاهز للماده","مين يسوي سلايدات","ابي ملخص الماده كامل",
+ "احد يلخص لي المنهج","مين يشرح لي قبل الفاينل","ابي شرح مبسط للماده","احد يفهمني الاحصاء",
+ "ابي احد يراجع معي الماده","مين يحل اسئله مراجعه","ابي بنك اسئله محلول","احد يحل مسائل الرياضيات",
+ "ابي احد يبرمج لي مشروع","مشروعي برمجه احد يسويه","ابي تصميم بوستر للمشروع","مين يصمم لي بوستر",
+ "ابي ترجمه بحث كامل","احد يترجم لي الدراسات","ابي تنسيق رساله كامل","مين ينسق لي البحث",
+ "ابي تدقيق لغوي للرساله","احد يدقق لي البحث","ابي تقليل اقتباس","نسبه الاقتباس عاليه احد يقللها",
+ "ابي اعاده صياغه للبحث","مين يعيد صياغه فصل","ابي كتابه فصل كامل","احد يكتب لي فصل النتائج",
+ "ابي تحليل استبانه جاهز","مين يحلل لي البيانات","احد يسوي لي spss","ابي تفسير نتائج الدراسه",
+ "المشرف طلب تعديلات احد يعدلها","ملاحظات المشرف كثيره احد يراجعها","ابي تجهيز عرض مناقشه",
+ "مناقشتي قربت احد يجهزني","ابي اسئله مناقشه متوقعه","مين يجهز لي ملف انجاز",
+ "تقرير التدريب قرب احد يكتبه","ابي تقرير ميداني جاهز","بحث التخرج متاخر احد يلحقني",
+ "مشروع التخرج قرب تسليمه احد يساعد","ابي احد يكمل مشروعي","مشروعي ناقص احد يكمله",
+ "تكليفي ناقص احد يكمله لي","واجبي ما خلصته احد يحله","ما لحقت اخلص الواجب احد يساعد",
+ "المنصه بتقفل احد يرفع لي الواجب","قبل يقفل التسليم احد يرفع لي","ابي احد يرفع لي قبل الاغلاق",
+ "الكويز بكره احد يحله لي","عندي كويز اليوم ابي احد يدخل عني","الاختبار الالكتروني اليوم احد يدخل عني",
+ "محاضرتي بكره ابي احد يحضر عني","غيابي كثير ابي احد يثبت حضوري","ابي عذر غياب اليوم",
+ "ابي احد يتابع لي بلاك بورد","بلاك بورد ما افتحه ابي احد يتابعه","مناقشات بلاك بورد احد يرد عني",
+ "منتديات الاسبوع احد يخلصها","مشاركات المنتدى احد يكتبها لي","ابي احد يشارك عني بالمناقشه",
+ "موادي كثيره ابي احد يمسكها","الترم ثقيل ابي احد يمسكه لي","ابي احد يمسك لي مواد الترم",
+ "ابي وحده تمسك لي الترم","ابي واحد يمسك لي الترم","دلوني على احد يمسك ترم دبلوم",
+ "بنات ابي وحده تحضر عني","شباب ابي واحد يحضر عني","محتاجه وحده تحل واجباتي",
+ "محتاج واحد يحل واجباتي","ابي شخص ينجز لي التكاليف","فيه شخص يسوي ابحاث",
+ "عندكم احد يسوي مشاريع تخرج","تعرفون احد يكتب رسائل ماجستير","تعرفين وحده تكتب ابحاث",
+ "بنات تعرفون وحده تسوي سكاليف","شباب تعرفون احد يطلع سكاليف","فزعتكم ابي احد يحل الواجب",
+ "تكفين دليني على وحده تحل واجبات","تكفون دلوني على احد يسوي مشروع","يا بنات ابي احد يسوي لي تكليف",
+ "يا شباب ابي احد يسوي لي تكليف","لو سمحتوا احد يحل لي هالواجب","ممكن احد يساعدني بالتكليف",
+ "احد يقدر يخلص لي البحث اليوم","مين يقدر يسوي لي برزنتيشن","احد يقدر يشرح لي درس اليوم",
+ "ابي حل واجب محاسبه","ابي حل واجب احصاء","ابي حل اسايمنت الماده","هومورك الماده احد يحله",
+ "ابي احد يحل هومورك","اسايمنت قرب احد يسويه","ابي مشروع جاهز ضروري","مشروع جاهز بكم",
+ "بحث جاهز بكم","تكليف جاهز ابيه اليوم","ابي بحث جاهز للتسليم","ابي تقرير جاهز",
+ "عندي ماده صعبه ابي احد يشرحها","الماده صعبه مين يبسطها لي","ابي تبسيط للماده قبل الاختبار",
+ "مراجعه ليله الاختبار احد يسويها","ابي مراجعه شامله للماده","مين يسوي لي مراجعه قبل الميد",
+ "ابي احد يجهز لي اسئله فاينل","اسئله الفاينل احد يجمعها لي","ابي ملخصات الماده جاهزه",
+ "ملخص جاهز للماده وين القاه","ابي احد يجمع لي ملخصات","دلوني على ملخصات الماده",
+]
+_STAGE_PHRASES = list(dict.fromkeys(_STAGE_PHRASES + _EXTRA_PHRASES))
+
 _PHRASE_RE = re.compile("|".join(re.escape(p.replace("ى", "ي").replace("ة", "ه")) for p in _STAGE_PHRASES))
 # نية الطلب باللهجة السعودية، طلابًا وطالبات، مباشرة وغير مباشرة
 _REQUEST = (
@@ -619,10 +674,26 @@ _REJECT_RE = re.compile(
 _LINK_ONLY_RE = re.compile(r"^\s*(https?://|t\.me/|@)\S+\s*$")
 _OFFER_RE = re.compile(r"^(انا|احنا|نحن) (اسوي|نحل|نكتب|نقدم|نساعد)")
 
+_MISSPELL = {
+ "ابغا":"ابي","ابغاء":"ابي","ابغي":"ابي","ابغاه":"ابي","ابغاها":"ابي","ابغى":"ابي",
+ "سكليف":"سكاليف","اسكاليف":"سكاليف","سقليف":"سكاليف","برزنتشن":"برزنتيشن",
+ "برسنتيشن":"برزنتيشن","برزنتشين":"برزنتيشن","بلاكبورد":"بلاك بورد",
+ "اساينمنت":"اسايمنت","اسينمنت":"اسايمنت","منتدييات":"منتديات","منتدياتي":"منتديات",
+ "واجباتي":"واجبات","تكليفات":"تكاليف","كويزز":"كويز","فاينال":"فاينل",
+ "ميدتيرم":"ميد","هومورك":"واجب","hw":"واجب","ppt":"برزنتيشن","bb":"بلاك بورد",
+ "محتاجة":"محتاجه","متوهقة":"متوهقه","مضغوطة":"مضغوطه","دليني":"دلوني",
+ "تكفين":"تكفون","فزعتك":"فزعتكم","القى":"القي","ألقى":"القي",
+}
 def normalize(text: str) -> str:
-    text = re.sub(r"[\u064b-\u0652\u0640]", "", text or "")
-    return (text.replace("إ", "ا").replace("أ", "ا").replace("آ", "ا")
-            .replace("ة", "ه").replace("ى", "ي").lower())
+    """تطبيع عربي: تشكيل، همزات، ة/ه، ى/ي، تكرار حروف، أخطاء شائعة، اختصارات."""
+    text = re.sub(r"[\u064b-\u0652\u0640\u200b-\u200f\ufeff]", "", text or "")
+    text = (text.replace("إ","ا").replace("أ","ا").replace("آ","ا").replace("ٱ","ا")
+            .replace("ة","ه").replace("ى","ي").replace("ؤ","و").replace("ئ","ي")
+            .replace("گ","ك").replace("چ","ج").replace("ڤ","ف").lower())
+    text = re.sub(r"(.)\1{2,}", r"\1", text)  # تكفووون -> تكفون
+    text = re.sub(r"[^\w@./+\s-]", " ", text, flags=re.UNICODE)
+    words = [_MISSPELL.get(w, w) for w in text.split()]
+    return " ".join(words).strip()
 
 def classify(text: str) -> str:
     t = normalize(text)
@@ -631,33 +702,123 @@ def classify(text: str) -> str:
             return name
     return "طلب جامعي"
 
+# --- تصنيف متعدد المراحل: قواعد سريعة أولًا، بلا نموذج مكلف لكل رسالة ---
+_NEED_RE = re.compile(r"\b(ابي|احتاج|محتاج|محتاجه|يلزمني|ودي|ابي احد|ابي حد|ابي وحده|ابي واحد|ابي شخص)\b")
+_ASK_RE = re.compile(r"(مين|من يعرف|احد يعرف|حد يعرف|تعرفون|تعرفوا|تعرفين|دلوني|وين القي|فيه احد|في احد|عندكم احد|اللي يعرف|اللي تعرف|احد جرب|من جرب|احد يقدر|مين يقدر|من يسوي|من يحل|من تحل|بنات احد|شباب احد|يا بنات|يا شباب|(احد|حد|وحده|شخص) (يسوي|تسوي|يحل|تحل|يكتب|تكتب|يشرح|يلخص|يجهز|يخلص|يمسك|يدخل|يحضر|يطلع|يساعد|يبرمج|يصمم|يترجم|يدقق|ينسق|يحلل))")
+_URGENCY_RE = re.compile(r"(ضروري|مستعجل|مستعجله|تكفون|فزعتكم|متوهق|متوهقه|مضغوط|مضغوطه|ورطان|ورطانه|ما لحقت|تسليمي|قبل التسليم|قبل الاغلاق|يقفل التسليم|اليوم|بكره|قرب تسليمه|قربت مناقشتي|مناقشتي قربت)")
+_PRICE_ASK_RE = re.compile(r"(بكم|كم سعره|كم سعرها|كم ياخذ|كم تاخذ|سعره كم|سعرها كم)")
+_CONTEXT_RE = re.compile(r"(عندي تسليم|عندي واجب|عندي مشروع|عندي تكليف|عندي بحث|عندي كويز|عندي ماده|مادتي|الدكتور طالب|طلب منا الدكتور|المشرف طلب|ملاحظات المشرف|مشروعي|تكليفي|واجبي|بحثي|رسالتي|مناقشتي|محاضرتي|غيابي|موادي|نسبه الاقتباس عاليه|المنصه بتقفل|الماده صعبه)")
+_ACTION_RE = re.compile(r"(يحل|تحل|يسوي|تسوي|يكتب|تكتب|يشرح|تشرح|يلخص|تلخص|ينجز|يجهز|تجهز|يخلص|تخلص|يمسك|تمسك|يدخل|تدخل|يختبر|يرفع|يسلم|يعدل|يراجع|يدقق|ينسق|يترجم|يصمم|يبرمج|يطلع|تطلع|يحضر|تحضر|يساعد|يحلل|تحلل|يشارك|تشارك|يرد|تكمل|يكمل|يجمع|تجمع|يفسر|يصيغ|يقلل|يعيد|تعيد|يفرغ|يحكم|ينشر|يراجع)")
+_CONTACT_RE = re.compile(r"(واتساب|wa\.me|chat\.whatsapp|للتواصل|تواصل خاص|راسلني|كلمني خاص|يدخل خاص|يدخل علي الخاص|على الخاص|لطلب الخدمه|للطلب)")
+_MARKETING_RE = re.compile(r"(خصم|عرض خاص|عروض|ارخص|اسعار منافسه|باسعار|خدماتنا|نوفر|نقدم لكم|نقدم|متوفر|متاح|يوجد لدينا|اعرف احد|اعرف شخص|اعرف وحده|عندي احد|عندي رقم|عندي شخص|جوده عاليه|تسليم سريع|ضمان|خبره|فريق|مكتب|مركز|مؤسسه|احترافي|عمل ممتاز|شغل ممتاز|مشروع حلو|شغل حلو|عمل حلو|من يبي)")
+_OFFER_FIRST_RE = re.compile(r"(انا اسوي|انا احل|انا اكتب|انا اقدم|احنا نسوي|احنا نحل|نحن نقدم|نسوي لكم|نحل لكم|نكتب لكم|نجهز لكم|اسوي لكم|احضر عنكم|امسك ترم|اقدم خدمه|متاح حل|خدمه حل|خدمه كتابه)")
+_OFFICIAL_RE = re.compile(r"(تنبيه مهم|الدعم الفني|رفع تذكره|مشكله الكاميرا|الكاميرا الثانيه|اعلان الجامعه|تنبيه الجامعه|عماده|شؤون الطلاب|المراقبه الالكترونيه|تعليمات الاختبار|ضوابط الاختبار|لجنه الاختبارات|اداره الجامعه|بوابه الطالب|النظام الاكاديمي)")
+_DISCUSS_RE = re.compile(r"(تنصحوني|تنصحون|انصحوني|رايكم|وش رايكم|انزل ماده|انزل مواد|كيف اسجل|طريقه التسجيل|متى الاختبار|وين القاعه|جدول المحاضرات|مواعيد|رابط القروب|قروب الماده|كيف اذاكر|حذف واضافه|تحويل تخصص|معدلي|كانو طالبين|اول موضوع|قصتي)")
+_CHANNEL_RE = re.compile(r"(قناه|قناة)")
+
+def _ad_score(t: str, cats: int, actions: int) -> int:
+    score = 0
+    if _CONTACT_RE.search(t): score += 4
+    if _MARKETING_RE.search(t): score += 3
+    if _OFFER_FIRST_RE.search(t): score += 4
+    if cats >= 3: score += 3
+    elif cats >= 2 and actions >= 3: score += 2
+    if "@" in t and cats >= 1: score += 2
+    if re.search(r"\d+\s*(ريال|ر\.س)", t): score += 2
+    return score
+
 def is_advertisement(t: str) -> bool:
-    """إعلان منافس: خدمات متعددة بصيغة عرض، أو علامات تواصل/تسويق."""
+    """إعلان منافس: علامات عرض/تواصل/تسويق أو سرد خدمات متعددة."""
+    t = normalize(t)
     cats = sum(1 for pat in _SERVICE_CATS.values() if re.search(pat, t))
     actions = len(_AD_ACTIONS.findall(t))
-    if _AD_RE.search(t):
-        return True
-    need = bool(re.search(r"ابي|ابغى|ابغا|احتاج|محتاج|محتاجه|بنات مين|شباب مين|تكفون|دلوني", t))
-    if cats >= 3 and not need:  # سرد ثلاث خدمات فأكثر = إعلان، لا طلب طالب
-        return True
-    if cats >= 2 and actions >= 3 and not need:
-        return True
-    if "@" in t and cats >= 2:
-        return True
-    return False
+    need = bool(_NEED_RE.search(t) or _ASK_RE.search(t))
+    if _AD_RE.search(t) and not (need and cats <= 1 and not _CONTACT_RE.search(t)):
+        # طلب طالب صريح لخدمة واحدة لا يُحظر لمجرد كلمة مثل «سعره»
+        if _CONTACT_RE.search(t) or _MARKETING_RE.search(t) or _OFFER_FIRST_RE.search(t):
+            return True
+    return _ad_score(t, cats, actions) >= 4 and not (need and cats <= 1)
+
+@lru_cache(maxsize=4096)
+def classify_message(text: str) -> dict:
+    """مرحلة 0: رفض سريع. 1: بنك عبارات. 2: نقاط نية/سياق مقابل نقاط إعلان."""
+    t = normalize(text)
+    words = t.split()
+    if len(words) < 3 or _LINK_ONLY_RE.match(t):
+        return {"label": "irrelevant", "score": 0, "service": "طلب جامعي", "reasons": ["قصيرة/رابط"]}
+    service = classify(t)
+    has_service = bool(_SERVICE_RE.search(t))
+    cats = sum(1 for pat in _SERVICE_CATS.values() if re.search(pat, t))
+    actions = len(_ACTION_RE.findall(t))
+    ad = _ad_score(t, cats, actions)
+    if _OFFICIAL_RE.search(t):
+        return {"label": "irrelevant", "score": 0, "service": service, "reasons": ["تنبيه رسمي"]}
+    if ad >= 4:
+        return {"label": "ad", "score": ad, "service": service, "reasons": ["علامات إعلان"]}
+    phrase = bool(_PHRASE_RE.search(t))
+    req = 0; reasons = []
+    if phrase: req += 6; reasons.append("عبارة معروفة")
+    if has_service: req += 2; reasons.append("خدمة")
+    if _NEED_RE.search(t): req += 3; reasons.append("نية طلب")
+    if _ASK_RE.search(t): req += 2; reasons.append("سؤال للمجموعة")
+    if _ACTION_RE.search(t) and has_service: req += 1; reasons.append("فعل خدمة")
+    if _URGENCY_RE.search(t): req += 1; reasons.append("استعجال")
+    if _PRICE_ASK_RE.search(t): req += 1; reasons.append("سؤال سعر")
+    if _CONTEXT_RE.search(t): req += 1; reasons.append("سياق طالب")
+    if re.search(r"(صعب علي|متراكمه|متراكم|مو عارف|مو عارفه|واقفه|واقف|كثيره ما لحقت|ما قدرت|مو فاهم|مو فاهمه|ضايع|ضايعه)", t) and has_service:
+        req += 2; reasons.append("صعوبة/تراكم")
+    if "جاهز" in t and has_service: req += 1; reasons.append("جاهز")
+    if _CHANNEL_RE.search(t) and not re.search(r"(يسوي|يحل|يكتب|يشرح|يلخص) لي", t):
+        return {"label": "irrelevant", "score": req, "service": service, "reasons": ["طلب قناة"]}
+    if _DISCUSS_RE.search(t) and not _NEED_RE.search(t):
+        return {"label": "irrelevant", "score": req, "service": service, "reasons": ["نقاش/نصيحة"]}
+    if not has_service and not phrase:
+        return {"label": "ad" if ad >= 3 else "irrelevant", "score": req, "service": service, "reasons": reasons}
+    if req >= 6:
+        label = "confirmed"
+    elif req >= 4:
+        label = "probable"
+    else:
+        label = "ad" if ad >= 3 else "irrelevant"
+    return {"label": label, "score": req, "service": service, "reasons": reasons}
 
 def is_request(text: str) -> bool:
-    t = normalize(text).strip()
-    if len(t.split()) < 3 or _LINK_ONLY_RE.match(t) or is_advertisement(t) or _REJECT_RE.search(t) or _OFFER_RE.search(t):
-        return False
-    return bool(_PHRASE_RE.search(t) or (_SERVICE_RE.search(t) and _REQUEST_RE.search(t)))
+    return classify_message(text)["label"] in ("confirmed", "probable")
+
+def _append_jsonl(path: Path, obj: dict) -> None:
+    try:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+def record_candidate(text: str, result: dict) -> None:
+    """اكتشاف عبارات جديدة للمراجعة فقط، دون تعلّم تلقائي."""
+    if result.get("label") != "probable":
+        return
+    t = normalize(text)[:200]
+    h = hashlib.sha1(t.encode()).hexdigest()[:12]
+    try:
+        if CANDIDATES_FILE.exists() and h in CANDIDATES_FILE.read_text(encoding="utf-8"):
+            return
+    except Exception:
+        pass
+    _append_jsonl(CANDIDATES_FILE, {"ts": int(time.time()), "hash": h, "text": t,
+                                    "service": result.get("service"), "score": result.get("score")})
 
 def load_clients() -> dict:
     try: return json.loads(CLIENTS_FILE.read_text(encoding="utf-8"))
     except Exception: return {}
 
+
+def atomic_write(path: Path, text: str) -> None:
+    """كتابة ذرية: انقطاع أثناء الحفظ لا يفسد الملف الأصلي."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
 def save_clients(data: dict) -> None:
-    CLIENTS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    atomic_write(CLIENTS_FILE, json.dumps(data, ensure_ascii=False, indent=1))
 
 def phrase_match(text: str, phrases: list) -> bool:
     t = normalize(text); tt = set(t.split())
@@ -679,7 +840,7 @@ def load_paused() -> bool:
 
 
 def save_paused(paused: bool) -> None:
-    STATE_FILE.write_text(json.dumps({"paused": paused}), encoding="utf-8")
+    atomic_write(STATE_FILE, json.dumps({"paused": paused}))
 
 
 def write_status(connected: int, total: int, paused: bool) -> None:
@@ -701,7 +862,8 @@ def menu_markup(paused: bool) -> dict:
          {"text": "جملي", "callback_data": "myphrases"}],
         [{"text": "العملاء", "callback_data": "clients"},
          {"text": "ربط حسابي", "callback_data": "link"}],
-        [{"text": "تجربة تنبيه", "callback_data": "test"}]]}
+        [{"text": "تجربة تنبيه", "callback_data": "test"},
+         {"text": "مراجعة التعلم", "callback_data": "review"}]]}
 
 def client_menu(rec: dict) -> dict:
     if not is_active(rec):
@@ -740,8 +902,24 @@ class SimpleBot:
         self.connected = 0
         self._seen: set[tuple[int, int]] = set()
         self._http = None
+        try: self.pending_fb: dict = json.loads(PENDING_FB_FILE.read_text(encoding="utf-8"))
+        except Exception: self.pending_fb = {}
+        try: self.outbox: list = json.loads(OUTBOX_FILE.read_text(encoding="utf-8"))
+        except Exception: self.outbox = []
 
-    async def send(self, text: str, markup: dict | None = None, chat_id=None) -> bool:
+    def _save_outbox(self) -> None:
+        try: atomic_write(OUTBOX_FILE, json.dumps(self.outbox, ensure_ascii=False))
+        except Exception: log.warning("تعذّر حفظ صندوق الصادر")
+
+    async def flush_outbox(self) -> None:
+        while True:
+            await asyncio.sleep(30)
+            for item in list(self.outbox):
+                if await self.send(item["text"], item.get("markup"), chat_id=item["chat_id"]):
+                    self.outbox.remove(item); self._save_outbox()
+                    log.info("أُرسل تنبيه محفوظ من صندوق الصادر")
+
+    async def send(self, text: str, markup: dict | None = None, chat_id=None, queue: bool = False) -> bool:
         target = chat_id or self.owner_id
         if not self.bot_token or not target:
             log.warning("لا يوجد بوت تنبيهات/مالك بعد")
@@ -760,6 +938,10 @@ class SimpleBot:
             except Exception as exc:
                 log.warning("فشل إرسال (محاولة %s): %s", attempt + 1, type(exc).__name__)
             await asyncio.sleep(2 * (attempt + 1))
+        if queue:  # لا يضيع التنبيه: يُحفظ ويُعاد إرساله حتى ينجح
+            self.outbox.append({"chat_id": target, "text": text, "markup": markup, "ts": time.time()})
+            self._save_outbox()
+            log.warning("حُفظ تنبيه في صندوق الصادر لإعادة الإرسال")
         return False
 
     async def answer_callback(self, callback_id: str) -> None:
@@ -828,6 +1010,33 @@ class SimpleBot:
                     await self.send(f"تم تفعيل العميل {cid} لمدة 30 يومًا.", menu_markup(self.paused))
                 else:
                     await self.send("تم رفض طلب التفعيل.", client_menu(self.rec(cid)), chat_id=cid)
+                return
+            if data.startswith("fb:"):
+                _, verdict, h = data.split(":", 2)
+                item = self.pending_fb.pop(h, {})
+                try: atomic_write(PENDING_FB_FILE, json.dumps(self.pending_fb, ensure_ascii=False))
+                except Exception: pass
+                _append_jsonl(FEEDBACK_FILE, {"ts": int(time.time()), "uid": uid,
+                    "verdict": verdict, "label": item.get("label"),
+                    "service": item.get("service"), "text": item.get("text", "")[:300]})
+                await self.send("سُجّل تقييمك، شكرًا. يُراجع قبل أي تعلّم." ,
+                                menu_markup(self.paused) if is_owner else client_menu(rec), chat_id=uid)
+                return
+            if data == "review" and is_owner:
+                ok = no = cand = 0; wrong = []
+                try:
+                    for line in FEEDBACK_FILE.read_text(encoding="utf-8").splitlines():
+                        d = json.loads(line)
+                        if d.get("verdict") == "ok": ok += 1
+                        else:
+                            no += 1; wrong.append(d.get("text", "")[:80])
+                except Exception: pass
+                try: cand = len(CANDIDATES_FILE.read_text(encoding="utf-8").splitlines())
+                except Exception: pass
+                txt = (f"<b>مراجعة التعلم</b>\nمناسبة: {ok}\nليست طلبًا: {no}\n"
+                       f"عبارات محتملة للمراجعة: {cand}")
+                if wrong: txt += "\n\nأحدث الخاطئة:\n" + "\n".join("• " + html.escape(x) for x in wrong[-5:])
+                await self.send(txt, menu_markup(self.paused))
                 return
             if data == "reqact" and not is_owner:
                 name = html.escape(rec.get("name", "عميل"))
@@ -1045,8 +1254,13 @@ class SimpleBot:
         if (uid == str(self.owner_id) and self.paused) or not (event.is_group or event.is_channel):
             return
         text = event.raw_text or ""
-        if not (is_request(text) or phrase_match(text, self.phrases_for(uid))):
+        result = classify_message(text)
+        custom = phrase_match(text, self.phrases_for(uid))
+        if result["label"] not in ("confirmed", "probable") and not custom:
             return
+        if custom and result["label"] not in ("confirmed", "probable"):
+            result = {"label": "confirmed", "score": 9, "service": classify(text), "reasons": ["جملة مخصصة"]}
+        record_candidate(text, result)
         key = (uid, event.chat_id, event.id)
         if key in self._seen:
             return
@@ -1065,7 +1279,8 @@ class SimpleBot:
         cid = str(event.chat_id)
         if cid.startswith("-100"):
             link = f'\n\n<a href="https://t.me/c/{cid[4:]}/{event.id}">فتح الرسالة</a>'
-        alert = (f"<b>🔔 طلب جديد — {classify(text)}</b>\n"
+        kind = "طلب مؤكد" if result["label"] == "confirmed" else "طلب محتمل — يحتاج تحقق"
+        alert = (f"<b>🔔 {kind} — {result['service']}</b>\n"
                  f"👥 المجموعة: {group}\n"
                  f"👤 المرسل: {who}\n\n"
                  f"{html.escape(text[:800])}{link}")
@@ -1074,10 +1289,18 @@ class SimpleBot:
             rec["day"], rec["alerts"] = day, 0
         rec["alerts"] = rec.get("alerts", 0) + 1
         save_clients(self.store)
-        markup = {"inline_keyboard": [[
-            {"text": "نسخ الطلب", "copy_text": {"text": text[:256]}}]]}
+        h = hashlib.sha1((uid + str(event.chat_id) + str(event.id)).encode()).hexdigest()[:12]
+        self.pending_fb[h] = {"text": text[:300], "label": result["label"], "service": result["service"]}
+        if len(self.pending_fb) > 300:
+            self.pending_fb = dict(list(self.pending_fb.items())[-300:])
+        try: atomic_write(PENDING_FB_FILE, json.dumps(self.pending_fb, ensure_ascii=False))
+        except Exception: pass
+        markup = {"inline_keyboard": [
+            [{"text": "نسخ الطلب", "copy_text": {"text": text[:256]}}],
+            [{"text": "✅ مناسب", "callback_data": f"fb:ok:{h}"},
+             {"text": "🚫 ليس طلبًا", "callback_data": f"fb:no:{h}"}]]}
         # لا نعطّل استقبال الرسائل التالية بانتظار الإرسال
-        asyncio.create_task(self.send(alert, markup, chat_id=uid))
+        asyncio.create_task(self.send(alert, markup, chat_id=uid, queue=True))
 
     async def retry_accounts(self) -> None:
         while True:
@@ -1138,7 +1361,7 @@ class SimpleBot:
             pass
         await self.connect_accounts()
         log.info("البوت يعمل: %s حساب", self.connected)
-        await asyncio.gather(self.poll_bot(), self.watchdog(), self.retry_accounts())
+        await asyncio.gather(self.poll_bot(), self.watchdog(), self.retry_accounts(), self.flush_outbox())
 
 
 def selftest() -> int:
@@ -1171,6 +1394,13 @@ def selftest() -> int:
     assert not is_active({"expires": time.time() - 100})
     assert client_menu({"expires": 0})["inline_keyboard"][0][0]["callback_data"] == "reqact"
     assert client_menu({"expires": time.time()+9999})["inline_keyboard"][0][1]["callback_data"] == "link"
+    assert classify_message("عندي مشروع حلو وعمل ممتاز من يبي يدخل خاص @o_5s10")["label"] == "ad"
+    assert classify_message("تنبيه مهم مشكلة الكاميرا الثانية تواصل مع الدعم الفني ورفع تذكرة")["label"] == "irrelevant"
+    assert classify_message("تكفووون ابي احد يحل واجباااتي ضروري")["label"] == "confirmed"
+    assert classify_message("عندي تكليف تسليمه بكره ومتوهق")["label"] in ("confirmed", "probable")
+    assert classify_message("نوفر حل واجبات ومشاريع وتكاليف باسعار منافسة للتواصل واتساب")["label"] == "ad"
+    assert classify_message("سلام عليكم يا شباب كيف الحال اليوم")["label"] == "irrelevant"
+    assert len(_STAGE_PHRASES) >= 640
     print("selftest ok")
     return 0
 

@@ -20,6 +20,10 @@ OUTBOX_FILE = ROOT / "outbox.json"
 FEEDBACK_FILE = ROOT / "feedback.jsonl"
 CANDIDATES_FILE = ROOT / "candidates.jsonl"
 PENDING_FB_FILE = ROOT / "pending_feedback.json"
+SETTINGS_FILE = ROOT / "settings.json"
+STATS_FILE = ROOT / "stats.json"
+DEDUP_FILE = ROOT / "dedup.json"
+RECENT_FILE = ROOT / "recent.jsonl"
 STATUS_FILE = ROOT / "logs" / "status.json"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("simple-bot")
@@ -46,6 +50,75 @@ _SERVICE_CATS = {
  "خدمات جامعية": r"سيره ذاتيه|cv|ترجمه|بوستر|تصميم|برمجه|تنسيق|تدقيق|اعاده صياغه|نسبه اقتباس|تيرنتين|كشف اقتباس|رفع واجب|تسليم واجب|يرفع التكليف|يسلم التكليف|حل مسائل|اسئله مراجعه|بنك اسئله|مناقشات بلاك بورد|يدخل عني|تدخل عني|يخلص لي|تخلص لي|يتابع لي|تحليل بيانات|تفريغ مقابلات",
 }
 _SERVICES = "|".join(_SERVICE_CATS.values())
+
+# --- المرحلة الثانية: تصنيفات الخدمات المشروعة (صيغة normalize) ---
+_LEGIT_CATS = {
+ "تصميم عروض تقديمية": r"بوربوينت|باوربوينت|برزنتيشن|برزنتشن|بريزنتيشن|عرض تقديمي|عروض تقديمي|سلايدات|ppt|كانفا|canva|عرض الماده|يرتب لي العرض|يرتب العرض|يضبط العرض|يضبط سلايدات|تصميم عرض|عروض بوربوينت|عرض بوربوينت|يراجع العرض|مراجعه العرض|يسوي لي عرض|يسوي عرض|عرضي|العرض",
+ "واجهات تطبيقات ومواقع": r"واجهات|واجهه تطبيق|ui|ux|فيجما|figma|تصميم موقع|واجهات تطبيق|تصميم تطبيق",
+ "نماذج أولية": r"نموذج اولي|نماذج اوليه|بروتوتايب|prototype",
+ "إنفوجرافيك": r"انفوجرافيك|انفوغرافيك|انفوجرافك|انفو جرافيك",
+ "هويات وشعارات": r"هويه بصريه|هويه مشروع|هويه|شعار|شعارات|هويات|لوجو|logo",
+ "بوسترات أكاديمية": r"بوستر|بوسترات|ملصق اكاديمي|بوستر اكاديمي",
+ "موشن جرافيك": r"موشن جرافيك|موشن|انيميشن تعليمي",
+ "مونتاج وفيديو تعليمي": r"مونتاج|فيديو تعليمي|تحرير فيديو|يمنتج|منتاج",
+ "تنسيق Word": r"تنسيق وورد|ينسق وورد|ملف وورد|وورد|word|تنسيق ملف",
+ "تنسيق أبحاث ورسائل": r"تنسيق بحث|ينسق بحث|تنسق بحث|تنسيق الرساله|ينسق الرساله|تنسق الرساله|تنسيق تقرير|ينسق تقرير|تنسيق مشروع|فهرس|هوامش|ترقيم الصفحات|تنسيق الابحاث|تنسيق التقارير|تنسيق|ينسق|تنسق",
+ "تدقيق لغوي": r"تدقيق|يدقق|تدقق|مدقق|مدققه|مراجعه لغويه|تصحيح لغوي|اخطاء لغويه|يدقق لي|تدقيق لغوي",
+ "تحليل بيانات": r"تحليل بيانات|تحليل استبانه|يحلل الاستبانه|تحلل الاستبانه|spss|تحليل احصائي|تفسير النتائج|اكسل|excel|يحلل بيانات|تحليل النتائج",
+ "توثيق ومراجع": r"توثيق|مراجع|apa|شيكاغو|قائمه المراجع|استشهاد|توثيق المراجع",
+ "استبيانات": r"استبانه|استبيان|يصمم استبانه|اعداد استبانه|تصميم استبانه",
+ "مراجعة مشاريع": r"مراجعه مشروع|يراجع مشروع|تراجع مشروع|ملاحظات علي مشروع|تقييم مشروع|يراجع مشروعي|مراجعه مشروعي|مراجعه بحث|يراجع بحثي",
+ "شرح وتعليم": r"شرح|يشرح|تشرح|تلخيص|يلخص|تلخص|ملخص|ملخصات|مراجعه الماده|مذاكره|يفهمني|تفهمني|دروس تقويه|تدريس|مدرس خصوصي|مدرسه خصوصي",
+ "دعم تقني وبرمجي تعليمي": r"شرح برمجه|يشرح برمجه|بايثون|python|جافا|java|دعم تقني|مساعده برمجيه|تعليم برمجه|برمجه تعليميه",
+ "سيرة ذاتية": r"سيره ذاتيه|cv|لينكد ان|linkedin",
+ "ملفات إنجاز": r"ملف انجاز|ملف الانجاز|بورتفوليو|portfolio",
+ "مخططات ونماذج": r"مخططات|مخطط|رسوم بيانيه|جداول ورسوم|رسم بياني",
+ "ترجمة ومراجعة لغوية": r"ترجمه|يترجم|تترجم|ترجمه بحث|مراجعه ترجمه|مترجم|مترجمه",
+ "مطبوعات": r"مطبوعات|طباعه|بروشور|فلاير|كتيب",
+ "استشارات أكاديمية مشروعة": r"استشاره اكاديميه|استشاره بحثيه|اختيار موضوع البحث|ارشاد اكاديمي|توجيه بحثي|استشاره للمشروع",
+ "تصميم عام": r"تصميم|مصمم|مصممه|ديزاين|design|يصمم|تصمم",
+}
+_LEGIT_SERVICES = "|".join(_LEGIT_CATS.values())
+
+# طلبات تُستبعد من التنبيه وتُحفظ للمراجعة: انتحال/غش/أعذار/حضور نيابة
+_BLOCKED = [
+ ("عذر طبي", r"عذر طبي|سكاليف|عذر صحتي|مرافق مريض|اجازه مرضيه|عذر غياب|عذر ورقي|عذر بباركود|باركود صحتي"),
+ ("حضور/انتحال نيابة", r"يحضر عني|تحضر عني|حضور عني|يدخل عني|تدخل عني|يثبت حضوري|تثبت حضوري|يسجل حضوري|يمسك الترم|تمسك الترم|يمسك لي المواد|تمسك لي المواد|يدخل الكلاس عني|يشارك عني|تشارك عني|يرد على مناقشات|ترد على مناقشات|يحل منتديات|تحل منتديات|حل المنتديات|يخلص مهام المنصه|تخلص مهام المنصه|يتابع المنصه عني|يدخل المنصه عني"),
+ ("اختبار نيابة", r"يختبر عني|يدخل الاختبار عني|يحل الكويز|تحل الكويز|حل كويز|حل اختبار|يحل اختبار|يحله لي|تحله لي|يدخل عني الاختبار"),
+ ("واجب/تكليف نيابة", r"يحل واجب|تحل واجب|حل الواجب|حل واجبات|يسوي الواجب|يكتب الواجب|يحل تكليف|يسوي تكليف|حل التكاليف|يحل التكليف|يرفع لي الواجب|يسلم عني|يحل اسايمنت|يحل هومورك|حل اسايمنت"),
+ ("كتابة عمل أكاديمي نيابة", r"يكتب رساله ماجستير|تكتب رساله ماجستير|يكتب بحث|تكتب بحث|يسوي بحث تخرج|مشروع جاهز|بحث جاهز|رساله جاهزه|يسوي مشروع لي|يسوي لي مشروع|تسوي لي مشروع|يسوي مشاريع|يكتب تقرير التدريب|يكتب الاطار النظري|يكتب خطه البحث|يقلل نسبه الاقتباس|اعاده صياغه البحث|يسوي تكاليف|يسوي واجبات"),
+]
+_BLOCKED_RES = [(name, re.compile(pat)) for name, pat in _BLOCKED]
+
+# عبارات مشروعة متداولة (تُضاف لبنك الجمل، لا تحل محل فهم النية)
+_LEGIT_PHRASES = [
+ "احد يعرف شخص يسوي عروض بوربوينت","احتاج احد يرتب لي العرض قبل التسليم",
+ "مين يساعدني في تنسيق بحث التخرج","ابي مصمم لهويه مشروع الجامعه",
+ "عندي تقرير واحتاج احد ينسقه","احتاج مساعده في تصميم انفوجرافيك",
+ "ابي مدقق لغوي للبحث","احتاج احد يشرح لي برنامج spss",
+ "مين يساعدني في تصميم بوستر اكاديمي","احتاج مصمم واجهات لمشروع",
+ "بنات مين تنسق لي الرساله على وورد","تكفون ابي احد يدقق بحثي لغويا",
+ "احد يعرف مصمم شعارات","ابي احد يسوي لي انفوجرافيك للماده",
+ "محتاجه شرح احصاء قبل الاختبار","دلوني على احد يشرح spss",
+ "ابي احد يراجع مشروعي ويعطيني ملاحظات","احد يساعدني بتوثيق المراجع",
+ "ابي سيره ذاتيه احترافيه","محتاج احد يجهز ملف الانجاز",
+ "مين يسوي موشن جرافيك تعليمي","ابي مونتاج فيديو تعليمي",
+ "احد يصمم لي واجهات تطبيق","ابي نموذج اولي لتطبيق",
+ "احتاج تحليل بيانات استبانه","بنات وحده تشرح لي المحاضرات وتلخصها",
+ "ابي ترجمه بحث ومراجعه لغويه","احد ينسق لي ملف وورد",
+ "تكفين ابي مصممه بوستر اكاديمي","فزعتكم احد يضبط سلايدات العرض",
+ "ابي احد يرسم مخططات للمشروع","محتاج استشاره اكاديميه لاختيار موضوع البحث",
+ "احد يعرف مدقق لغوي","ابي احد يجهز عرض برزنتيشن مرتب",
+ "كم اسعار تصميم البوربوينت","احد يشرح لي برمجه بايثون",
+ "محتاجه احد يراجع العرض قبل المناقشه","دلوني على مصمم هويات",
+ "شباب مين ينسق تقارير وورد","احد يساعدني اصمم استبانه بحث",
+ "ابي احد ينسق لي البحث حسب دليل الجامعه","مين تدقق لي الرساله لغويا",
+ "ابي تصميم هويه بصريه لمشروعي","احد يسوي لي بوستر للمؤتمر",
+ "محتاج شرح ماده الاحصاء","ابي احد يلخص لي المحاضرات",
+ "دلوني على مدرس يشرح الماده","ابي احد يحلل بيانات الاستبانه ويفسر النتائج",
+ "مين يصمم انفوجرافيك سريع","احد يعرف مصمم واجهات فيجما",
+]
+
 
 # بنك جمل طلب مباشرة متداولة، مكتوبة كما يقولها الطلاب والطالبات (صيغة normalize)
 _STAGE_PHRASES = [
@@ -658,7 +731,7 @@ _REQUEST = (
 _SERVICE_RE = re.compile(_SERVICES)
 _REQUEST_RE = re.compile(_REQUEST)
 _AD_RE = re.compile(
- r"(خصم|عرض خاص|عروض|ارخص الاسعار|اسعار منافسه|باسعار|للتواصل|تواصل واتساب|تواصلوا|واتساب|wa\.me|"
+ r"(خصم|عرض خاص|عروض خاصه|عروضنا|ارخص الاسعار|اسعار منافسه|باسعار|للتواصل|تواصل واتساب|تواصلوا|واتساب|wa\.me|"
  r"chat\.whatsapp|خدماتنا|نقدم لكم|نوفر|نقدم|نسوي لكم|نحل لكم|نكتب لكم|نجهز لكم|لطلب الخدمه|"
  r"متوفر|متاح|يوجد لدينا|اعرف احد|اعرف شخص|اعرف وحده|عندي احد|عندي رقم|عندي شخص|"
  r"جوده عاليه|تسليم سريع|ضمان|خبره|فريق|مكتب|مركز|مؤسسه|احترافي|للطلب|راسلني|كلمني خاص|"
@@ -683,6 +756,9 @@ _MISSPELL = {
  "ميدتيرم":"ميد","هومورك":"واجب","hw":"واجب","ppt":"برزنتيشن","bb":"بلاك بورد",
  "محتاجة":"محتاجه","متوهقة":"متوهقه","مضغوطة":"مضغوطه","دليني":"دلوني",
  "تكفين":"تكفون","فزعتك":"فزعتكم","القى":"القي","ألقى":"القي",
+ "بريزنتيشن":"برزنتيشن","باوربوينت":"بوربوينت","باوربوينت":"بوربوينت","انفوغرافيك":"انفوجرافيك",
+ "انفوجرافك":"انفوجرافيك","اسايمنت":"اسايمنت","ريبورت":"تقرير","سلايد":"سلايدات",
+ "كانفا":"كانفا","ديزاين":"تصميم","يضبط":"يجهز","يضبطها":"يجهزها","يرتب":"ينسق",
 }
 def normalize(text: str) -> str:
     """تطبيع عربي: تشكيل، همزات، ة/ه، ى/ي، تكرار حروف، أخطاء شائعة، اختصارات."""
@@ -697,10 +773,23 @@ def normalize(text: str) -> str:
 
 def classify(text: str) -> str:
     t = normalize(text)
+    for name, pat in _LEGIT_CATS.items():
+        if re.search(pat, t):
+            return name
     for name, pat in _SERVICE_CATS.items():
         if re.search(pat, t):
             return name
     return "طلب جامعي"
+
+def blocked_reason(t: str) -> str:
+    """سبب الاستبعاد/المراجعة إن كانت الرسالة غشًا أو انتحالًا أو عذرًا أو حضورًا نيابة."""
+    for name, rx in _BLOCKED_RES:
+        if rx.search(t):
+            # شرح/تدريس مشروع لا يُحظر لمجرد ذكر واجب أو اختبار
+            if name in ("واجب/تكليف نيابة", "اختبار نيابة") and re.search(r"يشرح|تشرح|شرح|يفهمني|تفهمني|يدرسني|مذاكره", t) and not re.search(r"يحل|تحل|حل ", t):
+                continue
+            return name
+    return ""
 
 # --- تصنيف متعدد المراحل: قواعد سريعة أولًا، بلا نموذج مكلف لكل رسالة ---
 _NEED_RE = re.compile(r"\b(ابي|احتاج|محتاج|محتاجه|يلزمني|ودي|ابي احد|ابي حد|ابي وحده|ابي واحد|ابي شخص)\b")
@@ -710,7 +799,7 @@ _PRICE_ASK_RE = re.compile(r"(بكم|كم سعره|كم سعرها|كم ياخذ
 _CONTEXT_RE = re.compile(r"(عندي تسليم|عندي واجب|عندي مشروع|عندي تكليف|عندي بحث|عندي كويز|عندي ماده|مادتي|الدكتور طالب|طلب منا الدكتور|المشرف طلب|ملاحظات المشرف|مشروعي|تكليفي|واجبي|بحثي|رسالتي|مناقشتي|محاضرتي|غيابي|موادي|نسبه الاقتباس عاليه|المنصه بتقفل|الماده صعبه)")
 _ACTION_RE = re.compile(r"(يحل|تحل|يسوي|تسوي|يكتب|تكتب|يشرح|تشرح|يلخص|تلخص|ينجز|يجهز|تجهز|يخلص|تخلص|يمسك|تمسك|يدخل|تدخل|يختبر|يرفع|يسلم|يعدل|يراجع|يدقق|ينسق|يترجم|يصمم|يبرمج|يطلع|تطلع|يحضر|تحضر|يساعد|يحلل|تحلل|يشارك|تشارك|يرد|تكمل|يكمل|يجمع|تجمع|يفسر|يصيغ|يقلل|يعيد|تعيد|يفرغ|يحكم|ينشر|يراجع)")
 _CONTACT_RE = re.compile(r"(واتساب|wa\.me|chat\.whatsapp|للتواصل|تواصل خاص|راسلني|كلمني خاص|يدخل خاص|يدخل علي الخاص|على الخاص|لطلب الخدمه|للطلب)")
-_MARKETING_RE = re.compile(r"(خصم|عرض خاص|عروض|ارخص|اسعار منافسه|باسعار|خدماتنا|نوفر|نقدم لكم|نقدم|متوفر|متاح|يوجد لدينا|اعرف احد|اعرف شخص|اعرف وحده|عندي احد|عندي رقم|عندي شخص|جوده عاليه|تسليم سريع|ضمان|خبره|فريق|مكتب|مركز|مؤسسه|احترافي|عمل ممتاز|شغل ممتاز|مشروع حلو|شغل حلو|عمل حلو|من يبي)")
+_MARKETING_RE = re.compile(r"(خصم|عرض خاص|عروض خاصه|عروضنا|ارخص|اسعار منافسه|باسعار|خدماتنا|نوفر|نقدم لكم|نقدم|متوفر|متاح|يوجد لدينا|اعرف احد|اعرف شخص|اعرف وحده|عندي احد|عندي رقم|عندي شخص|جوده عاليه|تسليم سريع|ضمان|خبره|فريق|مكتب|مركز|مؤسسه|احترافي|عمل ممتاز|شغل ممتاز|مشروع حلو|شغل حلو|عمل حلو|من يبي)")
 _OFFER_FIRST_RE = re.compile(r"(انا اسوي|انا احل|انا اكتب|انا اقدم|احنا نسوي|احنا نحل|نحن نقدم|نسوي لكم|نحل لكم|نكتب لكم|نجهز لكم|اسوي لكم|احضر عنكم|امسك ترم|اقدم خدمه|متاح حل|خدمه حل|خدمه كتابه)")
 _OFFICIAL_RE = re.compile(r"(تنبيه مهم|الدعم الفني|رفع تذكره|مشكله الكاميرا|الكاميرا الثانيه|اعلان الجامعه|تنبيه الجامعه|عماده|شؤون الطلاب|المراقبه الالكترونيه|تعليمات الاختبار|ضوابط الاختبار|لجنه الاختبارات|اداره الجامعه|بوابه الطالب|النظام الاكاديمي)")
 _DISCUSS_RE = re.compile(r"(تنصحوني|تنصحون|انصحوني|رايكم|وش رايكم|انزل ماده|انزل مواد|كيف اسجل|طريقه التسجيل|متى الاختبار|وين القاعه|جدول المحاضرات|مواعيد|رابط القروب|قروب الماده|كيف اذاكر|حذف واضافه|تحويل تخصص|معدلي|كانو طالبين|اول موضوع|قصتي)")
@@ -739,48 +828,109 @@ def is_advertisement(t: str) -> bool:
             return True
     return _ad_score(t, cats, actions) >= 4 and not (need and cats <= 1)
 
+_LEGIT_RE = re.compile(_LEGIT_SERVICES)
+_LEGIT_PHRASE_NORM = [normalize(x) for x in _LEGIT_PHRASES]
+_PROVIDER_RE = re.compile(r"(مصمم|مصممه|مدقق|مدققه|مترجم|مترجمه|مدرس|مدرسه|شخص|وحده|واحد|احد|حد)")
+_DETAILS_RE = re.compile(r"(تسليم|تسليمي|قبل|ماده|مشروعي|بحثي|رسالتي|تقريري|عرضي|موضوع|دكتور|مشرف|مناقشه|جامعه|دليل|محاضرات|المحاضرات|المنصه|بكره|اليوم|قريب)")
+
+def _score100(t, words, legit, has_service, phrase, ad):
+    """نظام نقاط 100: طلب مباشر 25 + خدمة 20 + بحث عن مقدم 20 + استعجال 10
+    + تفاصيل 10 + ارتباط 10 + وضوح 5، ناقص عقوبات الإعلان."""
+    need = bool(_NEED_RE.search(t)); ask = bool(_ASK_RE.search(t))
+    direct = 25 if need else (20 if ask else 0)
+    if legit and re.search(r"(متوهق|متوهقه|مضغوط|مضغوطه|ما لحقت|صعب علي|متراكم|مو عارف|مو عارفه)", t):
+        direct = max(direct, 15)  # حاجة غير مباشرة بسياق طالب
+    service_pts = 20 if legit else (12 if has_service else 0)
+    seek = 20 if (ask or _PROVIDER_RE.search(t)) else (12 if _ACTION_RE.search(t) else 0)
+    urgency = 10 if _URGENCY_RE.search(t) else (5 if _PRICE_ASK_RE.search(t) else 0)
+    details = 10 if _DETAILS_RE.search(t) or _CONTEXT_RE.search(t) else (5 if len(words) >= 6 else 0)
+    relevance = 10 if legit else (5 if has_service else 0)
+    clarity = 5 if 3 <= len(words) <= 25 else 2
+    if phrase:
+        direct = max(direct, 25); seek = max(seek, 20)
+    penalty = min(40, ad * 4)
+    total = max(0, min(100, direct + service_pts + seek + urgency + details + relevance + clarity - penalty))
+    parts = {"direct": direct, "service": service_pts, "seek": seek, "urgency": urgency,
+             "details": details, "relevance": relevance, "clarity": clarity, "penalty": penalty}
+    return total, parts
+
 @lru_cache(maxsize=4096)
 def classify_message(text: str) -> dict:
-    """مرحلة 0: رفض سريع. 1: بنك عبارات. 2: نقاط نية/سياق مقابل نقاط إعلان."""
+    """مراحل: رفض سريع -> استبعاد غش/انتحال -> إعلان -> بنك عبارات -> نقاط 100.
+    كلها قواعد محلية سريعة، بلا نموذج مكلف لكل رسالة ولا إرسال خارجي."""
     t = normalize(text)
     words = t.split()
-    if len(words) < 3 or _LINK_ONLY_RE.match(t):
-        return {"label": "irrelevant", "score": 0, "service": "طلب جامعي", "reasons": ["قصيرة/رابط"]}
+    base = {"score": 0, "req_score": 0, "confidence": 0, "ad_probability": 0,
+            "priority": "منخفضة", "decision": "ignore", "service": "طلب جامعي", "reasons": []}
+    if len(words) < 2 or _LINK_ONLY_RE.match(t):
+        return {**base, "label": "irrelevant", "reasons": ["قصيرة/رابط"]}
     service = classify(t)
-    has_service = bool(_SERVICE_RE.search(t))
-    cats = sum(1 for pat in _SERVICE_CATS.values() if re.search(pat, t))
+    legit = bool(_LEGIT_RE.search(t))
+    has_service = legit or bool(_SERVICE_RE.search(t))
+    cats = sum(1 for pat in _LEGIT_CATS.values() if re.search(pat, t))
     actions = len(_ACTION_RE.findall(t))
-    ad = _ad_score(t, cats, actions)
+    ad = _ad_score(t, max(cats, sum(1 for pat in _SERVICE_CATS.values() if re.search(pat, t))), actions)
+    ad_prob = min(95, ad * 18 + (15 if _MARKETING_RE.search(t) else 0) + (10 if _OFFER_FIRST_RE.search(t) else 0))
     if _OFFICIAL_RE.search(t):
-        return {"label": "irrelevant", "score": 0, "service": service, "reasons": ["تنبيه رسمي"]}
-    if ad >= 4:
-        return {"label": "ad", "score": ad, "service": service, "reasons": ["علامات إعلان"]}
-    phrase = bool(_PHRASE_RE.search(t))
-    req = 0; reasons = []
-    if phrase: req += 6; reasons.append("عبارة معروفة")
-    if has_service: req += 2; reasons.append("خدمة")
-    if _NEED_RE.search(t): req += 3; reasons.append("نية طلب")
-    if _ASK_RE.search(t): req += 2; reasons.append("سؤال للمجموعة")
-    if _ACTION_RE.search(t) and has_service: req += 1; reasons.append("فعل خدمة")
-    if _URGENCY_RE.search(t): req += 1; reasons.append("استعجال")
-    if _PRICE_ASK_RE.search(t): req += 1; reasons.append("سؤال سعر")
-    if _CONTEXT_RE.search(t): req += 1; reasons.append("سياق طالب")
-    if re.search(r"(صعب علي|متراكمه|متراكم|مو عارف|مو عارفه|واقفه|واقف|كثيره ما لحقت|ما قدرت|مو فاهم|مو فاهمه|ضايع|ضايعه)", t) and has_service:
-        req += 2; reasons.append("صعوبة/تراكم")
-    if "جاهز" in t and has_service: req += 1; reasons.append("جاهز")
-    if _CHANNEL_RE.search(t) and not re.search(r"(يسوي|يحل|يكتب|يشرح|يلخص) لي", t):
-        return {"label": "irrelevant", "score": req, "service": service, "reasons": ["طلب قناة"]}
-    if _DISCUSS_RE.search(t) and not _NEED_RE.search(t):
-        return {"label": "irrelevant", "score": req, "service": service, "reasons": ["نقاش/نصيحة"]}
+        return {**base, "label": "irrelevant", "service": service, "ad_probability": ad_prob, "reasons": ["تنبيه رسمي"]}
+    # طلب طالب صريح لخدمة مشروعة واحدة لا يُحظر لمجرد رقم/تواصل/سؤال سعر
+    need = bool(_NEED_RE.search(t)); ask = bool(_ASK_RE.search(t))
+    genuine = (need or ask) and legit and cats <= 2 and not _OFFER_FIRST_RE.search(t) \
+        and not re.search(r"(خصم|عروض خاصه|خدماتنا|نوفر|نقدم|متوفر|متاح|فريق|مكتب)", t)
+    if genuine and _CONTACT_RE.search(t):
+        ad = max(0, ad - 4); ad_prob = min(ad_prob, 25)
+    if _PRICE_ASK_RE.search(t) and (need or ask or legit):
+        ad_prob = min(ad_prob, 20)
+    phrase = bool(_PHRASE_RE.search(t)) or any(ph in t for ph in _LEGIT_PHRASE_NORM)
+    score, parts = _score100(t, words, legit, has_service, phrase, ad)
+    reasons = []
+    if phrase: reasons.append("عبارة معروفة")
+    if need: reasons.append("طلب مباشر")
+    if ask: reasons.append("بحث عن مقدم خدمة")
+    if legit: reasons.append("خدمة مشروعة")
+    if _URGENCY_RE.search(t): reasons.append("استعجال")
+    if _PRICE_ASK_RE.search(t): reasons.append("سؤال سعر")
+    if _DETAILS_RE.search(t) or _CONTEXT_RE.search(t): reasons.append("تفاصيل/سياق طالب")
+    if re.search(r"(صعب علي|متراكمه|متراكم|مو عارف|مو عارفه|واقفه|واقف|ما لحقت|ما قدرت|مو فاهم|مو فاهمه|ضايع|ضايعه|متوهق|متوهقه)", t) and has_service:
+        reasons.append("صعوبة/تراكم"); score = min(100, score + 5)
+    blocked = blocked_reason(t)
+    if blocked and ad >= 4 and not genuine:
+        blocked = ""  # إعلان صريح يسبق الاستبعاد
+    if blocked and not (legit and blocked == "كتابة عمل أكاديمي نيابة" and cats >= 1
+                        and re.search(r"تصميم|تنسيق|تدقيق|مراجعه|شرح|واجهات|بوستر|عرض", t)
+                        and not re.search(r"جاهز|يكتب|تكتب", t)):
+        return {**base, "label": "review", "score": score, "req_score": score // 10,
+                "confidence": 90, "ad_probability": ad_prob, "decision": "review",
+                "service": service, "reasons": [f"مستبعد للمراجعة: {blocked}"], "parts": parts}
+    if ad >= 4 and not genuine:
+        return {**base, "label": "ad", "score": min(score, 29), "req_score": ad,
+                "confidence": max(60, ad_prob), "ad_probability": max(ad_prob, 70),
+                "decision": "ad", "service": service, "reasons": ["علامات إعلان"], "parts": parts}
+    if _CHANNEL_RE.search(t) and not re.search(r"(يسوي|يحل|يكتب|يشرح|يلخص|يصمم|ينسق) لي", t):
+        return {**base, "label": "irrelevant", "score": score, "service": service,
+                "ad_probability": ad_prob, "reasons": ["طلب قناة"], "parts": parts}
+    if _DISCUSS_RE.search(t) and not need:
+        return {**base, "label": "irrelevant", "score": score, "service": service,
+                "ad_probability": ad_prob, "reasons": ["نقاش/نصيحة"], "parts": parts}
     if not has_service and not phrase:
-        return {"label": "ad" if ad >= 3 else "irrelevant", "score": req, "service": service, "reasons": reasons}
-    if req >= 6:
-        label = "confirmed"
-    elif req >= 4:
-        label = "probable"
-    else:
         label = "ad" if ad >= 3 else "irrelevant"
-    return {"label": label, "score": req, "service": service, "reasons": reasons}
+        return {**base, "label": label, "score": min(score, 29), "service": service,
+                "ad_probability": ad_prob, "decision": label, "reasons": reasons or ["لا خدمة مستهدفة"], "parts": parts}
+    if score >= 85:
+        label, priority = "confirmed", "عالية جدًا"
+    elif score >= 70:
+        label, priority = "confirmed", "عالية"
+    elif score >= 50:
+        label, priority = "probable", "متوسطة"
+    elif score >= 30:
+        label, priority = "weak", "منخفضة"
+    else:
+        label, priority = ("ad" if ad >= 3 else "irrelevant"), "منخفضة"
+    confidence = int(max(35, min(97, 45 + score * 0.55 - ad_prob * 0.25)))
+    decision = "send" if label in ("confirmed", "probable") else ("review" if label == "weak" else label)
+    return {"label": label, "score": score, "req_score": score // 10, "confidence": confidence,
+            "ad_probability": ad_prob, "priority": priority, "decision": decision,
+            "service": service, "reasons": reasons, "parts": parts}
 
 def is_request(text: str) -> bool:
     return classify_message(text)["label"] in ("confirmed", "probable")
@@ -794,7 +944,7 @@ def _append_jsonl(path: Path, obj: dict) -> None:
 
 def record_candidate(text: str, result: dict) -> None:
     """اكتشاف عبارات جديدة للمراجعة فقط، دون تعلّم تلقائي."""
-    if result.get("label") != "probable":
+    if result.get("label") not in ("probable", "weak", "review"):
         return
     t = normalize(text)[:200]
     h = hashlib.sha1(t.encode()).hexdigest()[:12]
@@ -853,6 +1003,168 @@ def write_status(connected: int, total: int, paused: bool) -> None:
         pass
 
 
+
+# --- المرحلة الثانية: إعدادات وإحصائيات ومنع تكرار وتقارير (ملفات محلية، بلا أسرار) ---
+_DEFAULT_SETTINGS = {"min_score": 50, "probable_alerts": True, "dedup_hours": 48,
+                     "daily_report": True, "report_hour": 21}
+
+def load_settings() -> dict:
+    out = dict(_DEFAULT_SETTINGS)
+    try:
+        env_score = int(os.getenv("ALERT_MIN_SCORE", "") or 0)
+        if env_score: out["min_score"] = max(30, min(95, env_score))
+        env_dedup = int(os.getenv("DEDUP_HOURS", "") or 0)
+        if env_dedup: out["dedup_hours"] = max(1, min(168, env_dedup))
+    except Exception:
+        pass
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            out.update({k: data[k] for k in _DEFAULT_SETTINGS if k in data})
+    except Exception:
+        pass
+    out["min_score"] = max(30, min(95, int(out["min_score"])))
+    out["dedup_hours"] = max(1, min(168, int(out["dedup_hours"])))
+    return out
+
+def save_settings(data: dict) -> None:
+    atomic_write(SETTINGS_FILE, json.dumps(data, ensure_ascii=False, indent=1))
+
+def load_stats() -> dict:
+    try:
+        data = json.loads(STATS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _day_stats(stats: dict, day: str) -> dict:
+    return stats.setdefault(day, {"processed": 0, "confirmed": 0, "probable": 0, "weak": 0,
+        "review": 0, "ad": 0, "irrelevant": 0, "duplicate": 0, "alerts": 0,
+        "score_sum": 0, "ms_sum": 0.0, "by_service": {}, "by_hour": {}})
+
+def record_stat(stats: dict, result: dict, ms: float, alerted: bool = False, duplicate: bool = False) -> None:
+    day = time.strftime("%F"); d = _day_stats(stats, day)
+    d["processed"] += 1
+    label = "duplicate" if duplicate else result.get("label", "irrelevant")
+    if label in d: d[label] += 1
+    if alerted:
+        d["alerts"] += 1
+        svc = result.get("service", "طلب جامعي")
+        d["by_service"][svc] = d["by_service"].get(svc, 0) + 1
+        d["score_sum"] += int(result.get("score", 0))
+    hour = time.strftime("%H")
+    d["by_hour"][hour] = d["by_hour"].get(hour, 0) + 1
+    d["ms_sum"] += ms
+    # احتفاظ بآخر 30 يومًا فقط
+    for old in sorted(stats)[:-30]:
+        stats.pop(old, None)
+
+def save_stats(stats: dict) -> None:
+    try: atomic_write(STATS_FILE, json.dumps(stats, ensure_ascii=False))
+    except Exception: pass
+
+def report_text(stats: dict, days: int = 1) -> str:
+    keys = sorted(stats)[-days:] if stats else []
+    agg = {"processed": 0, "confirmed": 0, "probable": 0, "weak": 0, "review": 0,
+           "ad": 0, "irrelevant": 0, "duplicate": 0, "alerts": 0, "score_sum": 0, "ms_sum": 0.0}
+    services: dict = {}
+    for k in keys:
+        d = stats.get(k, {})
+        for f in agg: agg[f] += d.get(f, 0)
+        for svc, n in (d.get("by_service") or {}).items():
+            services[svc] = services.get(svc, 0) + n
+    avg_score = round(agg["score_sum"] / agg["alerts"]) if agg["alerts"] else 0
+    avg_ms = round(agg["ms_sum"] / agg["processed"], 2) if agg["processed"] else 0
+    top = "، ".join(f"{k} ({v})" for k, v in sorted(services.items(), key=lambda x: -x[1])[:5]) or "لا تنبيهات بعد"
+    title = "تقرير اليوم" if days == 1 else f"تقرير آخر {days} أيام"
+    return (f"<b>📊 {title}</b>\n"
+            f"رسائل معالجة: {agg['processed']}\n"
+            f"تنبيهات مرسلة: {agg['alerts']} (مؤكد {agg['confirmed']}، محتمل {agg['probable']})\n"
+            f"إعلانات مستبعدة: {agg['ad']} | مراجعة/مستبعد: {agg['review']} | ضعيفة: {agg['weak']}\n"
+            f"مكررة: {agg['duplicate']} | غير ذات صلة: {agg['irrelevant']}\n"
+            f"متوسط درجة الفرصة: {avg_score}/100 | متوسط المعالجة: {avg_ms}ms\n"
+            f"أكثر التصنيفات: {html.escape(top)}")
+
+def _tokens(t: str) -> set:
+    return {w for w in t.split() if len(w) > 2}
+
+def dedup_check(store: list, uid: str, text: str, hours: int) -> str:
+    """سبب التكرار أو سلسلة فارغة: تطابق بعد التطبيع أو تشابه كلمات >= 0.85 داخل النافذة."""
+    now = time.time(); cutoff = now - hours * 3600
+    t = normalize(text); toks = _tokens(t)
+    for item in store:
+        if item.get("uid") != uid or item.get("ts", 0) < cutoff:
+            continue
+        if item.get("norm") == t:
+            return "تطابق كامل بعد التطبيع"
+        other = set(item.get("tokens", []))
+        if toks and other and len(toks & other) / max(len(toks | other), 1) >= 0.85:
+            return "تشابه عالٍ مع تنبيه سابق"
+    return ""
+
+def dedup_record(store: list, uid: str, text: str, hours: int) -> list:
+    now = time.time(); cutoff = now - max(hours, 72) * 3600
+    t = normalize(text)
+    store = [x for x in store if x.get("ts", 0) >= cutoff][-2000:]
+    store.append({"uid": uid, "ts": int(now), "norm": t[:300], "tokens": sorted(_tokens(t))[:60]})
+    return store
+
+def load_dedup() -> list:
+    try:
+        data = json.loads(DEDUP_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def save_dedup(store: list) -> None:
+    try: atomic_write(DEDUP_FILE, json.dumps(store, ensure_ascii=False))
+    except Exception: pass
+
+def format_alert(result: dict, text: str, group: str, who: str, link: str = "") -> str:
+    kind = "فرصة طلابية جديدة" if result.get("label") == "confirmed" else "فرصة محتملة — تحتاج تحقق"
+    reasons = "، ".join(result.get("reasons", [])[:4]) or "طلب خدمة"
+    when = time.strftime("%Y-%m-%d %H:%M")
+    return ("━━━━━━━━━━━━━━━━━━\n"
+            f"<b>🎯 {kind}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📌 التصنيف: {html.escape(str(result.get('service','طلب جامعي')) )}\n"
+            f"🔥 الأولوية: {result.get('priority','متوسطة')}\n"
+            f"📊 درجة الفرصة: {result.get('score',0)}/100\n"
+            f"🧠 ثقة التصنيف: {result.get('confidence',0)}% | احتمال إعلان: {result.get('ad_probability',0)}%\n"
+            f"🔎 التحليل: {html.escape(reasons)}\n"
+            f"👥 المجموعة: {group}\n"
+            f"👤 المرسل: {who}\n"
+            f"🕒 {when}\n\n"
+            f"💬 {html.escape(text[:800])}{link}")
+
+def format_test(result: dict) -> str:
+    labels = {"confirmed": "طلب مؤكد", "probable": "طلب محتمل", "weak": "طلب ضعيف",
+              "review": "مستبعد للمراجعة", "ad": "إعلان", "irrelevant": "غير ذات صلة"}
+    decisions = {"send": "إرسال تنبيه", "review": "مراجعة دون تنبيه", "ad": "استبعاد إعلان", "ignore": "تجاهل"}
+    return (f"<b>🧪 نتيجة الاختبار</b>\n"
+            f"التصنيف: {labels.get(result.get('label'), result.get('label'))} — {html.escape(str(result.get('service','')) )}\n"
+            f"درجة الفرصة: {result.get('score',0)}/100 | الأولوية: {result.get('priority','-')}\n"
+            f"الثقة: {result.get('confidence',0)}% | احتمال إعلان: {result.get('ad_probability',0)}%\n"
+            f"القرار: {decisions.get(result.get('decision'), result.get('decision'))}\n"
+            f"السبب: {html.escape('، '.join(result.get('reasons', [])) or '-') }")
+
+def settings_text(st: dict) -> str:
+    return ("<b>⚙️ الإعدادات</b>\n"
+            f"حد الإرسال: {st['min_score']}/100\n"
+            f"تنبيهات المحتمل: {'مفعلة' if st['probable_alerts'] else 'موقفة'}\n"
+            f"منع التكرار: {st['dedup_hours']} ساعة\n"
+            f"التقرير اليومي: {'مفعل' if st['daily_report'] else 'موقف'} الساعة {st['report_hour']}:00")
+
+def settings_markup(st: dict) -> dict:
+    return {"inline_keyboard": [
+        [{"text": "الحد -5", "callback_data": "set:min:-5"},
+         {"text": "الحد +5", "callback_data": "set:min:5"}],
+        [{"text": "المحتمل: " + ("مفعل" if st["probable_alerts"] else "موقف"), "callback_data": "set:probable"},
+         {"text": f"التكرار: {st['dedup_hours']}س", "callback_data": "set:dedup"}],
+        [{"text": "التقرير اليومي: " + ("مفعل" if st["daily_report"] else "موقف"), "callback_data": "set:report"},
+         {"text": "رجوع", "callback_data": "status"}]]}
+
+
 def menu_markup(paused: bool) -> dict:
     toggle = "تشغيل المراقبة" if paused else "إيقاف المراقبة"
     return {"inline_keyboard": [
@@ -863,7 +1175,11 @@ def menu_markup(paused: bool) -> dict:
         [{"text": "العملاء", "callback_data": "clients"},
          {"text": "ربط حسابي", "callback_data": "link"}],
         [{"text": "تجربة تنبيه", "callback_data": "test"},
-         {"text": "مراجعة التعلم", "callback_data": "review"}]]}
+         {"text": "مراجعة التعلم", "callback_data": "review"}],
+        [{"text": "📊 تقرير اليوم", "callback_data": "report"},
+         {"text": "⚙️ الإعدادات", "callback_data": "settings"}],
+        [{"text": "🧪 اختبر رسالة", "callback_data": "testmsg"},
+         {"text": "التصنيفات", "callback_data": "categories"}]]}
 
 def client_menu(rec: dict) -> dict:
     if not is_active(rec):
@@ -906,6 +1222,12 @@ class SimpleBot:
         except Exception: self.pending_fb = {}
         try: self.outbox: list = json.loads(OUTBOX_FILE.read_text(encoding="utf-8"))
         except Exception: self.outbox = []
+        self.settings = load_settings()
+        self.stats = load_stats()
+        self.dedup = load_dedup()
+        self._stats_dirty = 0
+        self._last_report_day = ""
+        self.started_at = time.time()
 
     def _save_outbox(self) -> None:
         try: atomic_write(OUTBOX_FILE, json.dumps(self.outbox, ensure_ascii=False))
@@ -1038,6 +1360,35 @@ class SimpleBot:
                 if wrong: txt += "\n\nأحدث الخاطئة:\n" + "\n".join("• " + html.escape(x) for x in wrong[-5:])
                 await self.send(txt, menu_markup(self.paused))
                 return
+            if is_owner and data.startswith("set:"):
+                st = self.settings
+                if data.startswith("set:min:"):
+                    st["min_score"] = max(30, min(95, int(st["min_score"]) + int(data.rsplit(":",1)[1])))
+                elif data == "set:probable":
+                    st["probable_alerts"] = not st["probable_alerts"]
+                elif data == "set:dedup":
+                    st["dedup_hours"] = {24: 48, 48: 72, 72: 24}.get(int(st["dedup_hours"]), 48)
+                elif data == "set:report":
+                    st["daily_report"] = not st["daily_report"]
+                save_settings(st)
+                await self.send(settings_text(st), settings_markup(st))
+                return
+            if data == "settings" and is_owner:
+                await self.send(settings_text(self.settings), settings_markup(self.settings))
+                return
+            if data == "report" and is_owner:
+                await self.send(report_text(self.stats, 1) + "\n\n" + report_text(self.stats, 7),
+                                menu_markup(self.paused))
+                return
+            if data == "categories":
+                cats = "\n".join("• " + c for c in _LEGIT_CATS)
+                await self.send("<b>تصنيفات الخدمات المشروعة</b>\n" + cats,
+                                menu_markup(self.paused) if is_owner else client_menu(rec), chat_id=uid)
+                return
+            if data == "testmsg" and (is_owner or is_active(rec)):
+                self.flow[uid] = {"step": "testmsg"}
+                await self.send("اكتب الرسالة لاختبار تصنيفها، مثال: أبي أحد يسوي لي عرض بوربوينت", chat_id=uid)
+                return
             if data == "reqact" and not is_owner:
                 name = html.escape(rec.get("name", "عميل"))
                 await self.send("وصل طلبك، بانتظار تفعيل المالك.", client_menu(rec), chat_id=uid)
@@ -1090,12 +1441,68 @@ class SimpleBot:
                                 menu_markup(self.paused))
             else:
                 await self.send(self.client_status(uid), client_menu(rec), chat_id=uid)
-        elif text in ("/start", "/menu", "القائمة"):
-            if is_owner:
-                await self.send(status_text(self.connected, len(self.clients), self.paused),
-                                menu_markup(self.paused))
+        elif text.startswith("/") or text in ("القائمة",):
+            cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else "/start"
+            arg = text[len(text.split()[0]):].strip() if text.startswith("/") else ""
+            menu = menu_markup(self.paused) if is_owner else client_menu(rec)
+            if cmd in ("/start", "/menu"):
+                await self.send(status_text(self.connected, len(self.clients), self.paused) if is_owner
+                                else self.client_status(uid), menu, chat_id=uid)
+            elif cmd == "/help":
+                await self.send("<b>الأوامر</b>\n/status الحالة\n/test نص — اختبار تصنيف\n"
+                                "/stats و/report التقارير\n/settings الإعدادات\n/categories التصنيفات\n"
+                                "/threshold 60 حد الإرسال\n/pause و/resume المراقبة\n/recent آخر التنبيهات\n/health صحة النظام",
+                                menu, chat_id=uid)
+            elif cmd == "/status":
+                await self.send(status_text(self.connected, len(self.clients), self.paused) if is_owner
+                                else self.client_status(uid), menu, chat_id=uid)
+            elif cmd == "/test" and (is_owner or is_active(rec)):
+                if arg:
+                    await self.send(format_test(classify_message(arg)), menu, chat_id=uid)
+                else:
+                    self.flow[uid] = {"step": "testmsg"}
+                    await self.send("اكتب الرسالة بعد الأمر، مثال:\n/test أبي أحد يسوي لي عرض بوربوينت", chat_id=uid)
+            elif cmd in ("/stats", "/report") and is_owner:
+                await self.send(report_text(self.stats, 1) + "\n\n" + report_text(self.stats, 7), menu)
+            elif cmd == "/settings" and is_owner:
+                await self.send(settings_text(self.settings), settings_markup(self.settings))
+            elif cmd == "/categories":
+                await self.send("<b>تصنيفات الخدمات المشروعة</b>\n" + "\n".join("• " + c for c in _LEGIT_CATS), menu, chat_id=uid)
+            elif cmd in ("/threshold", "/sensitivity") and is_owner:
+                try:
+                    self.settings["min_score"] = max(30, min(95, int(arg)))
+                    save_settings(self.settings)
+                    await self.send(settings_text(self.settings), settings_markup(self.settings))
+                except Exception:
+                    await self.send("اكتب رقمًا، مثال: /threshold 60", menu)
+            elif cmd == "/pause" and is_owner:
+                self.paused = True; save_paused(True)
+                write_status(self.connected, len(self.clients), self.paused)
+                await self.send("تم إيقاف المراقبة.", menu_markup(self.paused))
+            elif cmd == "/resume" and is_owner:
+                self.paused = False; save_paused(False)
+                write_status(self.connected, len(self.clients), self.paused)
+                await self.send("تم تشغيل المراقبة.", menu_markup(self.paused))
+            elif cmd == "/recent" and is_owner:
+                lines = []
+                try:
+                    for line in RECENT_FILE.read_text(encoding="utf-8").splitlines()[-10:]:
+                        d = json.loads(line)
+                        lines.append(f"• {d.get('service','')} ({d.get('score',0)}/100) — {html.escape(str(d.get('text',''))[:80])}")
+                except Exception:
+                    pass
+                await self.send("<b>آخر التنبيهات</b>\n" + ("\n".join(reversed(lines)) or "لا تنبيهات بعد."), menu)
+            elif cmd == "/health" and is_owner:
+                up = int((time.time() - self.started_at) // 60)
+                await self.send(f"<b>صحة النظام</b>\nالحسابات: {self.connected}/{max(len(self.by_user),1)}\n"
+                                f"المراقبة: {'متوقفة' if self.paused else 'تعمل'}\nمدة التشغيل: {up} دقيقة\n"
+                                f"صندوق الصادر: {len(self.outbox)} | حد الإرسال: {self.settings['min_score']}/100", menu)
+            elif cmd == "/feedback" and is_owner:
+                await self.send("قيّم كل تنبيه بأزراره: مناسب / ليس طلبًا / إعلان / تصنيف خاطئ / مهم جدًا. تُراجع قبل أي تعلّم.", menu)
+            elif cmd == "/groups" and is_owner:
+                await self.send("المراقبة تشمل مجموعات الحسابات المرتبطة المتاحة. التفاصيل في «الحالة».", menu)
             else:
-                await self.send(self.client_status(uid), client_menu(rec), chat_id=uid)
+                await self.send("أمر غير معروف أو غير متاح لك. اكتب /help", menu, chat_id=uid)
 
     def client_status(self, uid: str) -> str:
         rec = self.rec(uid)
@@ -1111,6 +1518,9 @@ class SimpleBot:
         flow = self.flow[uid]
         rec = self.rec(uid)
         menu = menu_markup(self.paused) if is_owner else client_menu(rec)
+        if flow["step"] == "testmsg":
+            self.flow.pop(uid, None)
+            await self.send(format_test(classify_message(text)), menu, chat_id=uid); return
         if flow["step"] == "phrase":
             if len(text.split()) < 3:
                 await self.send("اكتب جملة كاملة من 3 كلمات على الأقل.", chat_id=uid); return
@@ -1204,6 +1614,14 @@ class SimpleBot:
         client.add_event_handler(
             lambda e, u=uid: self.on_message(e, u), events.NewMessage(incoming=True))
         asyncio.create_task(client.run_until_disconnected())
+        # التقاط ما فات أثناء الانقطاع (الجهاز يُستبدل دوريًا) بدل ضياعه
+        async def _catch_up():
+            try:
+                await client.get_dialogs(limit=300)  # تعبئة ذاكرة القنوات قبل الالتقاط
+                await client.catch_up()
+            except Exception as exc:
+                log.warning("catch_up فشل: %s", type(exc).__name__)
+        asyncio.create_task(_catch_up())
         self.connected = len(self.by_user)
         write_status(self.connected, max(len(self.by_user),1), self.paused)
 
@@ -1253,13 +1671,40 @@ class SimpleBot:
             return
         if (uid == str(self.owner_id) and self.paused) or not (event.is_group or event.is_channel):
             return
+        # لا ننبّه عن طلبات قديمة جدًا التقطها catch_up بعد انقطاع طويل
+        try:
+            age = time.time() - event.date.timestamp()
+            if age > 3600:
+                return
+        except Exception:
+            pass
         text = event.raw_text or ""
+        t0 = time.perf_counter()
         result = classify_message(text)
+        ms = (time.perf_counter() - t0) * 1000
         custom = phrase_match(text, self.phrases_for(uid))
-        if result["label"] not in ("confirmed", "probable") and not custom:
+        # جملة مخصصة لا تتجاوز استبعاد الغش/الانتحال ولا الإعلانات
+        if custom and result["label"] in ("weak", "irrelevant"):
+            result = {**result, "label": "confirmed", "score": max(int(result.get("score", 0)), 80),
+                      "confidence": max(int(result.get("confidence", 0)), 80),
+                      "priority": "عالية", "decision": "send", "reasons": ["جملة مخصصة"]}
+        if result["label"] not in ("confirmed", "probable"):
+            record_candidate(text, result)
+            record_stat(self.stats, result, ms); self._stats_dirty += 1
             return
-        if custom and result["label"] not in ("confirmed", "probable"):
-            result = {"label": "confirmed", "score": 9, "service": classify(text), "reasons": ["جملة مخصصة"]}
+        if int(result.get("score", 0)) < int(self.settings.get("min_score", 50)):
+            record_candidate(text, result)
+            record_stat(self.stats, result, ms); self._stats_dirty += 1
+            return
+        if result["label"] == "probable" and not self.settings.get("probable_alerts", True):
+            record_candidate(text, result)
+            record_stat(self.stats, result, ms); self._stats_dirty += 1
+            return
+        dup_reason = dedup_check(self.dedup, uid, text, int(self.settings.get("dedup_hours", 48)))
+        if dup_reason:
+            record_stat(self.stats, result, ms, duplicate=True); self._stats_dirty += 1
+            log.info("تنبيه مكرر مُنع: %s", dup_reason)
+            return
         record_candidate(text, result)
         key = (uid, event.chat_id, event.id)
         if key in self._seen:
@@ -1279,11 +1724,7 @@ class SimpleBot:
         cid = str(event.chat_id)
         if cid.startswith("-100"):
             link = f'\n\n<a href="https://t.me/c/{cid[4:]}/{event.id}">فتح الرسالة</a>'
-        kind = "طلب مؤكد" if result["label"] == "confirmed" else "طلب محتمل — يحتاج تحقق"
-        alert = (f"<b>🔔 {kind} — {result['service']}</b>\n"
-                 f"👥 المجموعة: {group}\n"
-                 f"👤 المرسل: {who}\n\n"
-                 f"{html.escape(text[:800])}{link}")
+        alert = format_alert(result, text, group, who, link)
         day = time.strftime("%F")
         if rec.get("day") != day:
             rec["day"], rec["alerts"] = day, 0
@@ -1297,8 +1738,16 @@ class SimpleBot:
         except Exception: pass
         markup = {"inline_keyboard": [
             [{"text": "نسخ الطلب", "copy_text": {"text": text[:256]}}],
-            [{"text": "✅ مناسب", "callback_data": f"fb:ok:{h}"},
-             {"text": "🚫 ليس طلبًا", "callback_data": f"fb:no:{h}"}]]}
+            [{"text": "✅ فرصة حقيقية", "callback_data": f"fb:ok:{h}"},
+             {"text": "🚫 ليست فرصة", "callback_data": f"fb:no:{h}"}],
+            [{"text": "📢 إعلان", "callback_data": f"fb:ad:{h}"},
+             {"text": "🏷 تصنيف خاطئ", "callback_data": f"fb:wrong:{h}"},
+             {"text": "⭐ مهم جدًا", "callback_data": f"fb:important:{h}"}]]}
+        self.dedup = dedup_record(self.dedup, uid, text, int(self.settings.get("dedup_hours", 48)))
+        save_dedup(self.dedup)
+        record_stat(self.stats, result, ms, alerted=True); save_stats(self.stats)
+        _append_jsonl(RECENT_FILE, {"ts": int(time.time()), "service": result.get("service"),
+                                    "score": result.get("score"), "text": text[:200]})
         # لا نعطّل استقبال الرسائل التالية بانتظار الإرسال
         asyncio.create_task(self.send(alert, markup, chat_id=uid, queue=True))
 
@@ -1321,6 +1770,13 @@ class SimpleBot:
             alive = sum(await asyncio.gather(*(revive(c) for c in self.clients)))
             self.connected = alive
             write_status(alive, max(len(self.by_user),1), self.paused)
+            if self._stats_dirty:
+                save_stats(self.stats); self._stats_dirty = 0
+            today = time.strftime("%F")
+            if (self.settings.get("daily_report") and self._last_report_day != today
+                    and int(time.strftime("%H")) >= int(self.settings.get("report_hour", 21))):
+                self._last_report_day = today
+                await self.send(report_text(self.stats, 1), menu_markup(self.paused))
             await self.check_subscriptions()
 
     async def check_subscriptions(self) -> None:
@@ -1355,7 +1811,13 @@ class SimpleBot:
         try:
             await self._http.post(
                 f"https://api.telegram.org/bot{self.bot_token}/setMyCommands",
-                json={"commands": [{"command": "start", "description": "القائمة الرئيسية"}]},
+                json={"commands": [
+                    {"command": "start", "description": "القائمة الرئيسية"},
+                    {"command": "status", "description": "الحالة"},
+                    {"command": "test", "description": "اختبار تصنيف رسالة"},
+                    {"command": "report", "description": "تقرير اليوم والأسبوع"},
+                    {"command": "settings", "description": "الإعدادات"},
+                    {"command": "help", "description": "المساعدة"}]},
                 timeout=15)
         except Exception:
             pass
@@ -1365,26 +1827,34 @@ class SimpleBot:
 
 
 def selftest() -> int:
-    assert is_request("احد يسوي مشاريع")
-    assert is_request("بنات أحد تعرف أحد يحل واجب محاسبة؟")
-    assert is_request("وين ألقى سكاليف باركود؟")
-    assert is_request("ابغى مشروع جاهز")
-    assert is_request("ابغى عذر طبي صحتي كم سعره")
-    assert is_request("تكفون مين يحل واجبات؟")
-    assert not is_request("ابغى قناة ملخصات قون")
-    assert not is_request("تنصحوني انزل المواد ولا لا مين يكتب اسئلة الفاينل")
-    for ok in ["بنات تكفون مين تحل لي واجب الاحصاء ضروري","شباب احد يعرف شخص يسوي تكاليف بلاك بورد؟",
-               "ابغا احد يشرح لي الماده ويلخصها قبل الفاينل","محتاجه عذر طبي بباركود من صحتي",
-               "فيه احد يكتب رساله ماجستير؟","دلوني على احد يسوي برزنتيشن جاهز",
-               "ودي احد يحضر عني محاضره بكره","تعرفون احد ينجز بحث تخرج مستعجل"]:
+    # خدمات مشروعة تُنبّه
+    for ok in ["أحد يعرف شخص يسوي عروض بوربوينت؟", "احتاج أحد يرتب لي العرض قبل التسليم",
+               "مين يساعدني في تنسيق بحث التخرج؟", "أبي مصمم لهوية مشروع الجامعة",
+               "أبي مدقق لغوي للبحث", "احتاج أحد يشرح لي برنامج SPSS",
+               "مين يساعدني في تصميم بوستر أكاديمي؟", "احتاج مصمم واجهات لمشروع",
+               "ابغا احد يشرح لي الماده ويلخصها قبل الفاينل", "دلوني على احد يسوي برزنتيشن جاهز",
+               "كم اسعار تصميم البوربوينت؟", "ابي احد يسوي لي عرض وهذا رقمي للتواصل",
+               "عندي عرض تسليمه بكره ومتوهق بالتنسيق", "بنات وحده تشرح لي المحاضرات وتلخصها"]:
         assert is_request(ok), ok
-    for no in ["سلام عليكم كيف الحال","وين قاعه محاضره بكره يا شباب","متى الاختبار النهائي للماده؟",
-               "انا اسوي مشاريع للطلاب باسعار حلوه","رايكم انزل ماده الذكاء الاصطناعي ولا لا",
-               "مشروع","ابغى قناه ملخصات الماده"]:
+    # غش/انتحال/أعذار/حضور نيابة: مراجعة دون تنبيه
+    for blocked in ["ابي احد يحل واجبات", "ابي احد يحضر عني محاضره بكره",
+                    "ابي عذر طبي صحتي بباركود", "ابي احد يمسك الترم كامل",
+                    "تكفون مين يحل منتديات المنصه", "ابغى مشروع جاهز",
+                    "دلوني على احد يكتب رساله ماجستير", "ابي احد يختبر عني"]:
+        r = classify_message(blocked)
+        assert r["label"] == "review" and r["decision"] == "review", (blocked, r)
+    for no in ["سلام عليكم كيف الحال", "وين قاعه محاضره بكره يا شباب", "متى الاختبار النهائي للماده؟",
+               "انا اسوي مشاريع للطلاب باسعار حلوه", "رايكم انزل ماده الذكاء الاصطناعي ولا لا",
+               "مشروع", "ابغى قناه ملخصات الماده", "ابغى قناة ملخصات قون",
+               "تنصحوني انزل المواد ولا لا مين يكتب اسئلة الفاينل",
+               "خصم كبير على حل الواجبات تواصل واتساب", "https://t.me/example",
+               "نقدم جميع الخدمات الطلابية", "متوفر لدينا تصميم عروض وبحوث للتواصل واتساب"]:
         assert not is_request(no), no
-    assert classify("ابغى عذر طبي صحتي") == "أعذار طبية"
-    assert not is_request("خصم كبير على حل الواجبات تواصل واتساب")
-    assert not is_request("https://t.me/example")
+    r = classify_message("أحد يعرف شخص يسوي عروض بوربوينت؟ عندي تسليم قريب")
+    assert r["label"] == "confirmed" and r["score"] >= 70 and r["service"] == "تصميم عروض تقديمية", r
+    assert classify_message("عندي مشروع حلو وعمل ممتاز من يبي يدخل خاص @o_5s10")["label"] == "ad"
+    assert classify_message("تنبيه مهم مشكلة الكاميرا الثانية تواصل مع الدعم الفني ورفع تذكرة")["label"] == "irrelevant"
+    assert classify_message("نوفر حل واجبات ومشاريع وتكاليف باسعار منافسة للتواصل واتساب")["label"] == "ad"
     assert "الحالة" in status_text(2, 2, False)
     assert menu_markup(False)["inline_keyboard"][0][1]["text"] == "إيقاف المراقبة"
     assert menu_markup(True)["inline_keyboard"][3][0]["callback_data"] == "test"
@@ -1394,13 +1864,18 @@ def selftest() -> int:
     assert not is_active({"expires": time.time() - 100})
     assert client_menu({"expires": 0})["inline_keyboard"][0][0]["callback_data"] == "reqact"
     assert client_menu({"expires": time.time()+9999})["inline_keyboard"][0][1]["callback_data"] == "link"
-    assert classify_message("عندي مشروع حلو وعمل ممتاز من يبي يدخل خاص @o_5s10")["label"] == "ad"
-    assert classify_message("تنبيه مهم مشكلة الكاميرا الثانية تواصل مع الدعم الفني ورفع تذكرة")["label"] == "irrelevant"
-    assert classify_message("تكفووون ابي احد يحل واجباااتي ضروري")["label"] == "confirmed"
-    assert classify_message("عندي تكليف تسليمه بكره ومتوهق")["label"] in ("confirmed", "probable")
-    assert classify_message("نوفر حل واجبات ومشاريع وتكاليف باسعار منافسة للتواصل واتساب")["label"] == "ad"
-    assert classify_message("سلام عليكم يا شباب كيف الحال اليوم")["label"] == "irrelevant"
-    assert len(_STAGE_PHRASES) >= 640
+    assert len(_STAGE_PHRASES) >= 640 and len(_LEGIT_CATS) >= 24 and len(_LEGIT_PHRASES) >= 50
+    # منع التكرار والإعدادات والتقارير والتنبيه
+    store = dedup_record([], "u1", "ابي احد يصمم لي عرض بوربوينت", 48)
+    assert dedup_check(store, "u1", "ابي احد يصمم لي عرض بوربوينت", 48)
+    assert not dedup_check(store, "u2", "ابي احد يصمم لي عرض بوربوينت", 48)
+    assert not dedup_check(store, "u1", "ابي مدقق لغوي للبحث ضروري", 48)
+    st = load_settings(); assert 30 <= st["min_score"] <= 95
+    stats = {}; record_stat(stats, r, 0.4, alerted=True)
+    assert "تقرير اليوم" in report_text(stats, 1)
+    alert = format_alert(r, "نص <b>خطر</b>", "مجموعة", "طالب")
+    assert "/100" in alert and "&lt;b&gt;" in alert
+    assert "درجة الفرصة" in format_test(r)
     print("selftest ok")
     return 0
 

@@ -20,3 +20,12 @@ venv/
 logs/
 *.log
 simple_state.json
+clients.json
+outbox.json
+feedback.jsonl
+candidates.jsonl
+pending_feedback.json
+settings.json
+stats.json
+dedup.json
+recent.jsonl

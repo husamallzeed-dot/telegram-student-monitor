@@ -1370,13 +1370,14 @@ def save_dedup(store: list) -> None:
     except Exception: pass
 
 def format_alert(result: dict, text: str, group: str, who: str, link: str = "",
-                 when: str = "") -> str:
+                 when: str = "", username: str = "", sender_id: str = "") -> str:
     """بطاقة موحدة عبر ui_format؛ link قد يكون URL أو HTML قديمًا فيُستخرج منه الرابط فقط."""
     if _ui is not None:
         m = re.search(r'https://t\.me/[^"\'\s<>]+', link or "")
         return _ui.safe(lambda: _ui.format_opportunity(
             result, text, group=html.unescape(group or ""), who=html.unescape(who or ""),
-            link_url=m.group(0) if m else "", when=when))
+            link_url=m.group(0) if m else "", when=when,
+            username=username, sender_id=sender_id))
     kind = "فرصة طلابية جديدة" if result.get("label") == "confirmed" else "فرصة محتملة — تحتاج تحقق"
     reasons = "، ".join(result.get("reasons", [])[:4]) or "طلب خدمة"
     return (f"<b>🎯 {kind}</b>\n"
@@ -2485,11 +2486,27 @@ class SimpleBot:
         # من الذاكرة المؤقتة فقط: لا ننتظر الشبكة قبل التنبيه
         chat = getattr(event, "chat", None)
         sender = getattr(event, "sender", None)
+        if sender is None or not getattr(sender, "username", None):
+            # المرسل غير موجود في الذاكرة المؤقتة غالبًا: اجلبه فعليًا
+            # بمهلة قصيرة حتى يظهر @username، دون تعطيل طويل للتنبيه.
+            try:
+                fetched = await asyncio.wait_for(event.get_sender(), timeout=4)
+                if fetched is not None:
+                    sender = fetched
+            except Exception:
+                pass
         group = getattr(chat, "title", "") or "مجموعة"
         name = " ".join(filter(None, [
             getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])) or "طالب"
-        username = getattr(sender, "username", None)
-        who = f"{name} (@{username})" if username else name
+        username = getattr(sender, "username", None) or ""
+        if not username:  # أسماء مستخدم إضافية (قابلة للجمع)
+            for extra in getattr(sender, "usernames", None) or []:
+                username = getattr(extra, "username", "") or ""
+                if username:
+                    break
+        sender_id = str(getattr(sender, "id", "") or
+                        getattr(event, "sender_id", "") or "")
+        who = name
         link_url = ""
         cid = str(event.chat_id)
         if cid.startswith("-100"):
@@ -2499,7 +2516,8 @@ class SimpleBot:
             when = event.date.astimezone().strftime("%H:%M")
         except Exception:
             pass
-        alert = format_alert(result, text, group, who, link_url, when=when)
+        alert = format_alert(result, text, group, who, link_url, when=when,
+                             username=username, sender_id=sender_id)
         day = time.strftime("%F")
         if rec.get("day") != day:
             rec["day"], rec["alerts"] = day, 0

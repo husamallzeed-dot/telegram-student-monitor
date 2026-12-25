@@ -135,7 +135,8 @@ def back_markup(callback="home") -> dict:
 
 # --- بطاقة الفرصة ---
 def format_opportunity(result: dict, text: str, group: str = "", who: str = "",
-                       link_url: str = "", when: str = "") -> str:
+                       link_url: str = "", when: str = "",
+                       username: str = "", sender_id: str = "") -> str:
     label = result.get("label")
     priority = str(result.get("priority") or "متوسطة")
     score = int(result.get("score") or 0)
@@ -159,11 +160,24 @@ def format_opportunity(result: dict, text: str, group: str = "", who: str = "",
              f"{quote_tag}{esc(body)}</blockquote>"]
     if label == "probable":
         lines.append(f"{RLM}تحقق منها قبل التواصل.")
+    # المرسل بسطر واضح مستقل: الاسم + @username رابطًا إن وُجد،
+    # وإلا الاسم رابطًا لحسابه، دون رقم هاتف أبدًا.
+    uname = re.sub(r"[^A-Za-z0-9_]", "", str(username or "").lstrip("@"))[:32]
+    name = str(who or "").strip()
+    if uname and f"(@{uname})" in name:
+        name = name.replace(f"(@{uname})", "").strip()
+    if uname:
+        who_html = (f"{_bdi(name)} " if name else "") + \
+            f'<a href="https://t.me/{uname}">@{uname}</a>'
+    elif name and str(sender_id or "").isdigit():
+        who_html = f'<a href="tg://user?id={sender_id}">{_bdi(name)}</a>'
+    else:
+        who_html = _bdi(name) if name else ""
+    if who_html:
+        lines.append(f"{RLM}👤 المرسل: {who_html}")
     meta = []
     if group:
         meta.append(f"المصدر: {_bdi(group)}")
-    if who:
-        meta.append(f"المرسل: {_bdi(who)}")
     if when:
         meta.append(f"الوقت: {esc(when)}")
     if meta:

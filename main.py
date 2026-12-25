@@ -1139,6 +1139,17 @@ def owner_claim_matches(phone: str, claim_hash: str) -> bool:
 def parse_id_set(raw: str) -> set[str]:
     return {x.strip() for x in re.split(r"[,\s]+", raw or "") if x.strip()}
 
+def merge_phrase_lists(*lists) -> list:
+    """دمج جمل المالك/النائب دون تكرار، مع الحفاظ على ترتيب أول ظهور."""
+    out, seen = [], set()
+    for phrases in lists:
+        for phrase in phrases or []:
+            text = " ".join(str(phrase).split())[:200].strip()
+            key = text.casefold()
+            if text and key not in seen:
+                seen.add(key); out.append(text)
+    return out
+
 def role_for(uid, owner_id, deputy_ids) -> str:
     uid = str(uid or "")
     if owner_id and uid == str(owner_id):
@@ -1473,6 +1484,8 @@ class SimpleBot:
             _rec = self.store.setdefault(_uid, {"phrases": [], "expires": 0})
             _rec["expires"] = max(int(_rec.get("expires", 0) or 0),
                                   int(time.time()) + 3650 * 86400)
+        if self.sync_admin_phrases():
+            save_clients(self.store)
         self.flow: dict[str, dict] = {}
         self.connected = 0
         self._seen: set[tuple[int, int]] = set()
@@ -1614,7 +1627,20 @@ class SimpleBot:
         ids = [str(self.owner_id)] if self.owner_id else []
         return ids + [x for x in sorted(self.deputy_ids) if x not in ids]
 
+    def sync_admin_phrases(self) -> bool:
+        """قائمة واحدة مشتركة للمالك ونائبه فقط؛ المشتركون يبقون معزولين."""
+        ids = self.admin_ids()
+        if len(ids) < 2:
+            return False
+        merged = merge_phrase_lists(*(self.rec(uid).get("phrases", []) for uid in ids))
+        changed = any(self.rec(uid).get("phrases", []) != merged for uid in ids)
+        for uid in ids:
+            self.rec(uid)["phrases"] = merged
+        return changed
+
     def phrases_for(self, uid: str) -> list:
+        if self.is_admin(uid):
+            self.sync_admin_phrases()
         return self.rec(uid).get("phrases", [])
 
     def user_clients(self, uid: str) -> dict:
@@ -1711,6 +1737,8 @@ class SimpleBot:
         return {"ok": ok, "no": no, "candidates": cand}
 
     def miniapp_payload(self, uid: str, is_owner: bool) -> dict:
+        if self.is_admin(uid):
+            self.sync_admin_phrases()
         rec = self.rec(uid)
         clients = [r for cid, r in self.store.items() if cid not in self.admin_ids()]
         return {"known": True, "active": True if is_owner else is_active(rec),
@@ -1790,6 +1818,8 @@ class SimpleBot:
                 rec["muted_until"] = 0
                 done.append("إلغاء الكتم 🔔")
         if can_edit:
+            if self.is_admin(uid):
+                self.sync_admin_phrases()
             phrases = rec.setdefault("phrases", [])
             for ph in (changes.get("del_phrases") or [])[:30]:
                 if isinstance(ph, str) and ph in phrases:
@@ -2230,6 +2260,7 @@ class SimpleBot:
                            " ".join(filter(None, [getattr(me, "first_name", ""),
                                                   getattr(me, "last_name", "")])),
                            getattr(me, "username", "") or "")
+        self.sync_admin_phrases()
         save_clients(self.store)
         update_env_values(ROOT / ".env", {
             "ALERT_BOT_CHAT_ID": str(uid),
@@ -2258,7 +2289,12 @@ class SimpleBot:
         if flow["step"] == "phrase":
             if len(text.split()) < 3:
                 await self.send("اكتب جملة كاملة من 3 كلمات على الأقل.", chat_id=uid); return
-            rec.setdefault("phrases", []).append(text[:200])
+            if self.is_admin(uid):
+                self.sync_admin_phrases()
+            phrases = rec.setdefault("phrases", [])
+            phrase = " ".join(text.split())[:200]
+            if phrase.casefold() not in {str(x).casefold() for x in phrases}:
+                phrases.append(phrase)
             save_clients(self.store); self.flow.pop(uid, None)
             await self.send("تمت إضافة الجملة ✅", back_markup(), chat_id=uid); return
         if flow["step"] == "phone":

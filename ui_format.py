@@ -158,6 +158,8 @@ def format_opportunity(result: dict, text: str, group: str = "", who: str = "",
              f"{RLM}الأولوية {bar(score)} {esc(priority)} · {score}/100",
              "",
              f"{quote_tag}{esc(body)}</blockquote>"]
+    if result.get("deadline"):
+        lines.append(f"{RLM}⏰ الموعد المذكور: {esc(str(result['deadline']))}")
     if label == "probable":
         lines.append(f"{RLM}تحقق منها قبل التواصل.")
     # المرسل بسطر واضح مستقل: الاسم + @username رابطًا إن وُجد،
@@ -194,6 +196,8 @@ def alert_markup(feedback_hash: str, copy_text: str = "", link_url: str = "",
     # بطلب المستخدم: لا زر «نسخ الطلب» في إشعار الفرصة.
     if _valid_link(link_url):
         rows.append([_btn("↗ فتح الرسالة", url=link_url, style="primary")])
+    rows.append([_btn("📩 تم التواصل", f"fb:contact:{h}", "primary"),
+                 _btn("🤝 تم الاتفاق", f"fb:deal:{h}", "success")])
     rows.append([_btn("✓ مناسبة", f"fb:ok:{h}", "success"),
                  _btn("✕ ليست طلبًا", f"fb:no:{h}", "danger")])
     if not expanded:
@@ -207,6 +211,18 @@ def alert_markup(feedback_hash: str, copy_text: str = "", link_url: str = "",
              _btn("مكررة خطأً", f"fb:wrong_duplicate:{h}"),
              _btn("مراجعة لاحقًا", f"fb:later:{h}")],
         ]
+    return {"inline_keyboard": rows}
+
+
+def pipeline_markup(feedback_hash: str, stage: str) -> dict:
+    """بعد تسجيل التواصل/الاتفاق: تبقى خطوة الاتفاق والتقييم متاحتين."""
+    h = feedback_hash
+    label = "🤝 تم الاتفاق ✓" if stage == "deal" else "📩 تم التواصل ✓"
+    rows = [[_btn(label, disabled=True)]]
+    if stage == "contact":
+        rows.append([_btn("🤝 تم الاتفاق", f"fb:deal:{h}", "success")])
+    rows.append([_btn("✓ مناسبة", f"fb:ok:{h}", "success"),
+                 _btn("✕ ليست طلبًا", f"fb:no:{h}", "danger")])
     return {"inline_keyboard": rows}
 
 

@@ -17,11 +17,11 @@ def test_page_modern_light_no_copy_no_secrets():
     for rel in ("docs/index.html", "miniapp/index.html"):
         html = (ROOT / rel).read_text(encoding="utf-8")
         assert 'dir="rtl"' in html and "telegram-web-app.js" in html
-        assert "النسخة السابعة" in html and "حساباتي" in html
+        assert "النسخة الثامنة" in html and "حساباتي" in html
         assert "وضع التنبيه" in html and "التعلم من اقتراحاتك" in html
         assert "نسخ الطلب" not in html and "BOT_TOKEN" not in html
         assert "966568197943" not in html
-        assert len(html.encode()) < 32768  # خفيفة على الجوال
+        assert len(html.encode()) < 40960  # خفيفة على الجوال
 
 
 def _payload(bot, uid, is_owner):
@@ -41,7 +41,7 @@ def test_payload_v6_admin_and_client():
                         "alert_mode": "strong",
                         "accounts": [{"slot": 1, "phone_masked": "+966•••7943"}]}
     admin = _payload(bot, "222", True)
-    assert admin["v"] == 7 and admin["role"] == "deputy"
+    assert admin["v"] == 8 and admin["role"] == "deputy"
     assert admin["alert_mode"] == "strong" and admin["phrases"] == 1
     assert admin["accounts_list"] and "966568197943" not in json.dumps(admin)
     assert set(admin["learning"]) == {"ok", "no", "candidates"}

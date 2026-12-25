@@ -121,6 +121,21 @@
     background:var(--card);color:var(--deep);font-size:18px;font-weight:900;cursor:pointer}
   .unlink{border:0;background:rgba(239,68,68,.13);color:#991b1b;border-radius:10px;
     padding:6px 11px;font-weight:800;cursor:pointer}
+  .ichips{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+  .ichip{border:1.5px solid var(--line);background:var(--card);color:var(--text);
+    border-radius:99px;padding:8px 13px;font-size:13px;font-weight:800;cursor:pointer}
+  .ichip.sel{background:linear-gradient(135deg,var(--deep),var(--green));
+    color:#fff;border-color:transparent}
+  .funnel{display:flex;align-items:center;gap:6px;margin-top:10px;text-align:center}
+  .funnel div{flex:1;background:rgba(16,185,129,.1);border-radius:14px;padding:10px 4px}
+  .funnel b{display:block;font-size:19px;color:var(--deep)}
+  .funnel span{font-size:11.5px;color:var(--hint)}
+  .funnel i{color:var(--hint);font-style:normal}
+  .trend{display:flex;align-items:flex-end;gap:6px;height:74px;margin-top:12px}
+  .trend div{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px}
+  .trend i{display:block;width:100%;border-radius:7px 7px 3px 3px;min-height:4px;
+    background:linear-gradient(180deg,var(--green),var(--deep))}
+  .trend span{font-size:10px;color:var(--hint)}
 </style>
 </head>
 <body>
@@ -149,6 +164,19 @@
       <div class="row"><span>جمل الطلب الخاصة</span><b id="phrasesCount">—</b></div>
     </div>
     <div class="card">
+      <h2>🚀 مسار فرصك <span id="convPill" class="pill">—</span></h2>
+      <div class="funnel">
+        <div><b id="funAlerts">—</b><span>تنبيه</span></div><i>←</i>
+        <div><b id="funContact">—</b><span>تواصل</span></div><i>←</i>
+        <div><b id="funDeals">—</b><span>اتفاق</span></div>
+      </div>
+      <p class="muted" id="funHint">من بطاقة الفرصة اضغط «تم التواصل» ثم «تم الاتفاق» لتتابع نتائجك.</p>
+      <div id="trendBox" hidden="">
+        <div class="trend" id="trend"></div>
+        <p class="muted" id="trendHint"></p>
+      </div>
+    </div>
+    <div class="card">
       <h2>🎯 آخر الفرص</h2>
       <div id="recent"><div class="empty">لا فرص معروضة بعد.<br>أول فرصة مناسبة ستصلك في المحادثة فورًا.</div></div>
     </div>
@@ -156,7 +184,7 @@
       <button class="act primary" id="goRecent">🎯 آخر الفرص</button>
       <button class="act" id="goPhrases">✍️ جملي</button>
     </div>
-    <div class="grid" id="reqRow" hidden>
+    <div class="grid" id="reqRow" hidden="">
       <button class="act primary" data-action="reqact">طلب تفعيل الاشتراك</button>
     </div>
   </section>
@@ -195,6 +223,23 @@
       <div class="switch"><span>🔕 كتم التنبيهات ساعة</span>
         <span id="muteTrack" class="track" role="switch" aria-checked="false"></span></div>
     </div>
+    <div class="card">
+      <h2>🎯 اهتمامات الخدمة</h2>
+      <div class="ichips" id="interestChips"></div>
+      <p class="muted">اختر ما يهمك فقط فلا تصلك غيره. بلا اختيار = كل الخدمات. جملك الخاصة تمر دائمًا.</p>
+    </div>
+    <div class="card">
+      <h2>🌙 ساعات الهدوء <span id="heldPill" class="pill" hidden=""></span></h2>
+      <div class="switch"><span>حفظ غير العاجل لوقت لاحق</span>
+        <span id="quietTrack" class="track" role="switch" aria-checked="false"></span></div>
+      <div class="switch"><span>من الساعة</span>
+        <span class="stepper"><button id="qStartMinus">−</button>
+        <b id="qStart">1:00</b><button id="qStartPlus">＋</button></span></div>
+      <div class="switch"><span>إلى الساعة</span>
+        <span class="stepper"><button id="qEndMinus">−</button>
+        <b id="qEnd">7:00</b><button id="qEndPlus">＋</button></span></div>
+      <p class="muted">العاجل جدًا وطلبات اليوم تصلك فورًا حتى في الهدوء، والباقي يصلك عند انتهاء النافذة.</p>
+    </div>
     <div class="card" id="phrasesCard">
       <h2>✍️ جمل الطلب الخاصة <span id="phrPill" class="pill">0</span></h2>
       <div id="phrList"></div>
@@ -229,6 +274,16 @@
       </div>
     </div>
     <div class="card">
+      <h2>📡 صحة التشغيل <span id="healthPill" class="pill">—</span></h2>
+      <div class="row"><span>دقة التقييمات</span><b id="healthPrec">—</b></div>
+      <div class="row"><span>متوسط التصنيف</span><b id="healthMs">—</b></div>
+      <div class="row"><span>صندوق الصادر / عالق</span><b id="healthOut">—</b></div>
+      <div class="row"><span>محفوظ للهدوء</span><b id="healthHeld">—</b></div>
+      <div class="row"><span>ذروة الطلبات</span><b id="healthPeak">—</b></div>
+      <p class="muted" id="topSvc"></p>
+      <div id="auditList"></div>
+    </div>
+    <div class="card">
       <h2>⚙️ إعدادات الإدارة</h2>
       <div class="switch"><span>📡 المراقبة تعمل</span>
         <span id="pauseTrack" class="track" role="switch" aria-checked="true"></span></div>
@@ -251,7 +306,7 @@
     </div>
   </section>
 
-  <p class="ver">النسخة السابعة · عدّل كل شيء من داخل الصفحة</p>
+  <p class="ver">النسخة الثامنة · مسار فرص واهتمامات وساعات هدوء</p>
   <div class="toast" id="toast"></div>
   <div class="savebar" id="saveBar"><button id="saveBtn">💾 حفظ التعديلات</button></div>
 
@@ -259,7 +314,7 @@
     <button data-tab="home" class="active"><i>🏠</i>الرئيسية</button>
     <button data-tab="account"><i>👤</i>حساباتي</button>
     <button data-tab="settings"><i>⚙️</i>الإعدادات</button>
-    <button data-tab="admin" id="adminTab" hidden><i>🛠</i>الإدارة</button>
+    <button data-tab="admin" id="adminTab" hidden=""><i>🛠</i>الإدارة</button>
   </nav>
 
 <script>
@@ -495,6 +550,89 @@
       dedup = dedup === 24 ? 48 : dedup === 48 ? 72 : 24; showDedup();
       changes.admin_settings = changes.admin_settings || {};
       changes.admin_settings.dedup_hours = dedup; markDirty();
+    });
+  }
+
+  // مسار الفرص والاتجاه (v8)
+  var fun = s.funnel || {};
+  $("funAlerts").textContent = fun.alerts != null ? fun.alerts : "—";
+  $("funContact").textContent = fun.contacted != null ? fun.contacted : "—";
+  $("funDeals").textContent = fun.deals != null ? fun.deals : "—";
+  $("convPill").textContent = isAdmin
+    ? "اتفاق " + (fun.conv || 0) + "٪ آخر 7 أيام" : "نتائجك";
+  if (Array.isArray(s.trend) && s.trend.length){
+    $("trendBox").hidden = false;
+    var maxT = Math.max.apply(null, s.trend.map(function(x){ return +x[1] || 0; }).concat([1]));
+    s.trend.forEach(function(x){
+      var d = document.createElement("div");
+      var bar = document.createElement("i");
+      bar.style.height = Math.max(4, (+x[1] || 0) / maxT * 52) + "px";
+      var lab = document.createElement("span"); lab.textContent = x[0];
+      var val = document.createElement("span"); val.textContent = x[1];
+      d.append(val, bar, lab); $("trend").appendChild(d);
+    });
+    $("trendHint").textContent = "تنبيهات آخر 7 أيام" +
+      (s.peak_hour ? " · ذروة الطلبات حول " + s.peak_hour : "");
+  }
+  // اهتمامات الخدمة (v8)
+  var interests = Array.isArray(s.interests) ? s.interests.slice() : [];
+  (s.interest_groups || []).forEach(function(g){
+    var b = document.createElement("button");
+    b.className = "ichip" + (interests.indexOf(g) >= 0 ? " sel" : "");
+    b.textContent = g;
+    b.addEventListener("click", function(){
+      var i = interests.indexOf(g);
+      if (i >= 0) interests.splice(i, 1); else interests.push(g);
+      b.classList.toggle("sel", i < 0);
+      changes.interests = interests.slice(); markDirty();
+      toast(interests.length ? "اهتماماتك: " + interests.join("، ")
+                             : "كل الخدمات");
+    });
+    $("interestChips").appendChild(b);
+  });
+  // ساعات الهدوء (v8)
+  var quiet = s.quiet || {on:false, start:1, end:7};
+  function showQuiet(){
+    setTrack($("quietTrack"), !!quiet.on);
+    $("qStart").textContent = quiet.start + ":00";
+    $("qEnd").textContent = quiet.end + ":00";
+    changes.quiet = {on: !!quiet.on, start: +quiet.start, end: +quiet.end};
+  }
+  setTrack($("quietTrack"), !!quiet.on);
+  $("qStart").textContent = quiet.start + ":00";
+  $("qEnd").textContent = quiet.end + ":00";
+  if (+s.held > 0){
+    $("heldPill").hidden = false;
+    $("heldPill").textContent = s.held + " محفوظ";
+  }
+  $("quietTrack").addEventListener("click", function(){
+    quiet.on = !quiet.on; showQuiet(); markDirty();
+    toast(quiet.on ? "ساعات الهدوء ستُفعّل عند الحفظ" : "ستُغلق عند الحفظ");
+  });
+  [["qStartMinus","start",-1],["qStartPlus","start",1],
+   ["qEndMinus","end",-1],["qEndPlus","end",1]].forEach(function(cfg){
+    $(cfg[0]).addEventListener("click", function(){
+      quiet[cfg[1]] = (+quiet[cfg[1]] + cfg[2] + 24) % 24;
+      showQuiet(); markDirty();
+    });
+  });
+  // صحة التشغيل والتدقيق (v8، إدارة)
+  if (isAdmin && s.health){
+    var H = s.health;
+    $("healthPill").textContent = H.score + "/100";
+    $("healthPrec").textContent = H.precision + "٪";
+    $("healthMs").textContent = H.avg_ms + "ms";
+    $("healthOut").textContent = H.outbox + " / " + H.dead;
+    $("healthHeld").textContent = H.held;
+    $("healthPeak").textContent = s.peak_hour || "—";
+    if (Array.isArray(s.top_services) && s.top_services.length)
+      $("topSvc").textContent = "أكثر الخدمات طلبًا: " +
+        s.top_services.map(function(x){ return x[0] + " (" + x[1] + ")"; }).join("، ");
+    (s.audit || []).forEach(function(a){
+      var row = document.createElement("div"); row.className = "row";
+      var l = document.createElement("span"); l.textContent = a[2];
+      var r = document.createElement("b"); r.textContent = a[0] + " · " + a[1];
+      row.append(l, r); $("auditList").appendChild(row);
     });
   }
 

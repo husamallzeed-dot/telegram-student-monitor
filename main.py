@@ -29,6 +29,10 @@ try:
     import stability as _stab  # استقرار: إشراف/تراجع/عزل حسابات
 except Exception:
     _stab = None
+try:
+    import v8 as _v8  # النسخة الثامنة: مواعيد/اهتمامات/هدوء/مسار فرص/صحة
+except Exception:
+    _v8 = None
 STATE_FILE = ROOT / "simple_state.json"
 CLIENTS_FILE = ROOT / "clients.json"
 OUTBOX_FILE = ROOT / "outbox.json"
@@ -39,6 +43,8 @@ SETTINGS_FILE = ROOT / "settings.json"
 STATS_FILE = ROOT / "stats.json"
 DEDUP_FILE = ROOT / "dedup.json"
 RECENT_FILE = ROOT / "recent.jsonl"
+AUDIT_FILE = ROOT / "audit.jsonl"
+HELD_FILE = ROOT / "held_alerts.json"
 LEDGER_FILE = ROOT / "processing_ledger.json"
 ERRORS_FILE = ROOT / "classification_errors.jsonl"
 STATUS_FILE = ROOT / "logs" / "status.json"
@@ -965,7 +971,23 @@ def _classify_message_v2(text: str) -> dict:
 
 _DIFFICULTY_RE = re.compile(r"(مو جاهز|مو جاهزه|كله اخطاء|اخطاء لغويه|خرب علي|واقفه علي|واقف علي|ملخبطه|ملخبط|ناقصها شغل|ناقصه شغل|معقد علي|معقده علي|يحتاج ترتيب|يحتاج تنسيق|مو فاهم|مو فاهمه|فاضيه وتسليمي|باقي له يوم|باقي لها يوم)")
 
+_classify_cache: dict = {}
+
 def classify_message(text: str, context: str | None = None) -> dict:
+    # ذاكرة تصنيف للرسائل المتكررة (v8): نفس النص بلا سياق لا يُعاد حسابه
+    if context is None and len(text or "") <= 2000:
+        key = hashlib.sha1((text or "").encode()).hexdigest()
+        hit = _classify_cache.get(key)
+        if hit is not None:
+            return dict(hit)
+        result = _classify_message_full(text, None)
+        if len(_classify_cache) > 2000:
+            _classify_cache.clear()
+        _classify_cache[key] = dict(result)
+        return result
+    return _classify_message_full(text, context)
+
+def _classify_message_full(text: str, context: str | None = None) -> dict:
     """مرحلة3 فوق مرحلة2: سياق رد، إعلان متخفٍ، حاجة ضمنية، تعدد خدمات،
     منطقة عدم يقين، ثقة معايرة محافظة، أولوية منفصلة، وexplanation trace.
     الاستبعاد (غش/انتحال/عذر/حضور) يبقى مراجعة دون تنبيه دائمًا."""
@@ -1017,6 +1039,12 @@ def classify_message(text: str, context: str | None = None) -> dict:
         if result["uncertain"]:
             trace.append({"rule": "R-UNC-01", "effect": "قرب العتبة"})
         pscore, pwhy = _p3.priority_score(result, t)
+        if _v8 is not None and result.get("label") in ("confirmed", "probable"):
+            deadline, boost = _v8.extract_deadline(t)
+            if deadline:
+                result["deadline"] = deadline
+                pscore = min(100, pscore + boost)
+                pwhy = list(pwhy) + [f"موعد: {deadline}"]
         result["priority_score"] = pscore
         result["priority_reasons"] = pwhy
         if result.get("label") in ("confirmed", "probable"):
@@ -1071,6 +1099,24 @@ def record_candidate(text: str, result: dict) -> None:
         seen.clear(); seen.add(h)
     _append_jsonl(CANDIDATES_FILE, {"ts": int(time.time()), "hash": h, "text": t,
                                     "service": result.get("service"), "score": result.get("score")})
+
+def audit(uid: str, role: str, action: str, target: str = "") -> None:
+    """سجل تدقيق (v8): من فعل ماذا ومتى، بلا أسرار أو نصوص رسائل."""
+    _append_jsonl(AUDIT_FILE, {"ts": int(time.time()), "uid": str(uid),
+                               "role": role, "action": str(action)[:80],
+                               "target": str(target)[:60]},
+                  max_bytes=1_000_000, keep_lines=1000)
+
+def load_held() -> list:
+    try:
+        data = json.loads(HELD_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def save_held(items: list) -> None:
+    try: atomic_write(HELD_FILE, json.dumps(items[-300:], ensure_ascii=False))
+    except Exception: pass
 
 def load_clients() -> dict:
     try: return json.loads(CLIENTS_FILE.read_text(encoding="utf-8"))
@@ -1295,7 +1341,8 @@ def load_stats() -> dict:
 def _day_stats(stats: dict, day: str) -> dict:
     return stats.setdefault(day, {"processed": 0, "confirmed": 0, "probable": 0, "weak": 0,
         "review": 0, "ad": 0, "irrelevant": 0, "duplicate": 0, "alerts": 0,
-        "score_sum": 0, "ms_sum": 0.0, "by_service": {}, "by_hour": {}})
+        "score_sum": 0, "ms_sum": 0.0, "by_service": {}, "by_hour": {},
+        "contacted": 0, "deals": 0})
 
 def record_stat(stats: dict, result: dict, ms: float, alerted: bool = False, duplicate: bool = False) -> None:
     day = time.strftime("%F"); d = _day_stats(stats, day)
@@ -1336,6 +1383,7 @@ def _report_text_fallback(stats: dict, days: int = 1) -> str:
     avg_score = round(agg["score_sum"] / agg["alerts"]) if agg["alerts"] else 0
     avg_ms = round(agg["ms_sum"] / agg["processed"], 2) if agg["processed"] else 0
     top = "، ".join(f"{k} ({v})" for k, v in sorted(services.items(), key=lambda x: -x[1])[:5]) or "لا تنبيهات بعد"
+    fun = _v8.funnel(stats, days) if _v8 else {"contacted": 0, "deals": 0, "conv": 0}
     title = "تقرير اليوم" if days == 1 else f"تقرير آخر {days} أيام"
     return (f"<b>📊 {title}</b>\n"
             f"رسائل معالجة: {agg['processed']}\n"
@@ -1343,7 +1391,9 @@ def _report_text_fallback(stats: dict, days: int = 1) -> str:
             f"إعلانات مستبعدة: {agg['ad']} | مراجعة/مستبعد: {agg['review']} | ضعيفة: {agg['weak']}\n"
             f"مكررة: {agg['duplicate']} | غير ذات صلة: {agg['irrelevant']}\n"
             f"متوسط درجة الفرصة: {avg_score}/100 | متوسط المعالجة: {avg_ms}ms\n"
-            f"أكثر التصنيفات: {html.escape(top)}")
+            f"أكثر التصنيفات: {html.escape(top)}\n"
+            f"مسار الفرص: تواصل {fun['contacted']} · اتفاق {fun['deals']} "
+            f"(نسبة اتفاق {fun['conv']}٪)")
 
 def _tokens(t: str) -> set:
     return {w for w in t.split() if len(w) > 2}
@@ -1507,6 +1557,8 @@ class SimpleBot:
         self._stats_dirty = 0
         self._last_report_day = ""
         self.started_at = time.time()
+        self.last_seen: dict = {}
+        self.held: list = load_held()
 
     def _save_outbox(self) -> None:
         try: atomic_write(OUTBOX_FILE, json.dumps(self.outbox, ensure_ascii=False))
@@ -1518,6 +1570,13 @@ class SimpleBot:
             now = time.time()
             self.outbox = [i for i in self.outbox
                            if now - i.get("ts", now) < 7 * 86400][-200:]
+            # تنبيهات ساعات الهدوء المحفوظة تُرسل عند انتهاء النافذة (v8)
+            for item in list(self.held):
+                if item.get("release", 0) <= now:
+                    self.held.remove(item); save_held(self.held)
+                    await self.send("🌙 <b>تنبيه محفوظ من ساعات الهدوء</b>\n"
+                                    + item.get("text", ""), item.get("markup"),
+                                    chat_id=item.get("chat_id"), queue=True)
             for item in list(self.outbox):
                 if item.get("next_try", 0) > now:
                     continue  # تراجع تدريجي بدل الطرق كل 30 ثانية
@@ -1736,6 +1795,38 @@ class SimpleBot:
         except Exception: pass
         return {"ok": ok, "no": no, "candidates": cand}
 
+    def health_payload(self) -> dict:
+        """صحة تشغيلية للإدارة (v8): اتصال، صادر، تأخر رسائل، دقة تقييمات."""
+        dead = sum(1 for i in self.outbox if int(i.get("tries", 0)) >= 5)
+        learn = self.learning_summary()
+        today = self.stats.get(time.strftime("%F"), {})
+        avg_ms = (round(today.get("ms_sum", 0) / today["processed"], 2)
+                  if today.get("processed") else 0)
+        lag = {}
+        for uid in self.admin_ids():
+            seen = self.last_seen.get(uid)
+            lag[uid] = int((time.time() - seen) // 60) if seen else None
+        return {"score": (_v8.health_score(self.connected,
+                                           max(self.total_accounts(), 1),
+                                           len(self.outbox), dead, self.paused)
+                          if _v8 else 0),
+                "outbox": len(self.outbox), "dead": dead, "avg_ms": avg_ms,
+                "precision": (_v8.precision(learn["ok"], learn["no"])
+                              if _v8 else 0),
+                "uptime_min": int((time.time() - self.started_at) // 60),
+                "lag_min": lag, "held": len(self.held)}
+
+    def audit_tail(self, limit: int = 5) -> list:
+        out = []
+        try:
+            for line in AUDIT_FILE.read_text(encoding="utf-8").splitlines()[-limit:]:
+                d = json.loads(line)
+                out.append([time.strftime("%H:%M", time.localtime(d.get("ts", 0))),
+                            d.get("role", ""), d.get("action", "")])
+        except Exception:
+            pass
+        return list(reversed(out))
+
     def miniapp_payload(self, uid: str, is_owner: bool) -> dict:
         if self.is_admin(uid):
             self.sync_admin_phrases()
@@ -1749,7 +1840,7 @@ class SimpleBot:
                 "alerts": self.stats.get(time.strftime("%F"), {}).get("alerts", 0)
                 if is_owner else (rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0),
                 "recent": [[a, b, str(c)[:80]] for a, b, c in self.recent_items(uid, is_owner)],
-                "v": 7, "role": self.role(uid), "bot": self.bot_username,
+                "v": 8, "role": self.role(uid), "bot": self.bot_username,
                 "alert_mode": rec.get("alert_mode", "all"),
                 "phrases": len(rec.get("phrases", []) or []),
                 "phrases_list": [str(x)[:200] for x in (rec.get("phrases", []) or [])[:30]],
@@ -1766,7 +1857,25 @@ class SimpleBot:
                 "clients_summary": ({"total": len(clients),
                                      "active": sum(1 for r in clients if is_active(r))}
                                     if is_owner else None),
-                "owner_pending": bool(self.owner_claim_hash)}
+                "owner_pending": bool(self.owner_claim_hash),
+                "interests": (_v8.clean_interests(rec.get("interests"))
+                              if _v8 else []),
+                "interest_groups": list(_v8.INTEREST_GROUPS) if _v8 else [],
+                "quiet": (_v8.clean_quiet(rec.get("quiet")) if _v8
+                          else {"on": False, "start": 1, "end": 7}),
+                "held": sum(1 for i in self.held
+                            if str(i.get("chat_id")) == uid),
+                "funnel": (_v8.funnel(self.stats, 7) if _v8 and is_owner else
+                           {"alerts": rec.get("alerts", 0),
+                            "contacted": rec.get("contacted", 0),
+                            "deals": rec.get("deals", 0),
+                            "conv": 0}),
+                "trend": _v8.trend(self.stats, 7) if _v8 and is_owner else [],
+                "peak_hour": _v8.peak_hour(self.stats, 7) if _v8 and is_owner else "",
+                "top_services": (_v8.top_services(self.stats, 7)
+                                 if _v8 and is_owner else []),
+                "health": self.health_payload() if is_owner else None,
+                "audit": self.audit_tail() if is_owner else []}
 
     def miniapp_url_for(self, uid: str, is_owner: bool) -> str:
         url = self.miniapp_url
@@ -1850,8 +1959,24 @@ class SimpleBot:
                 save_settings(cur)
                 done.append(f"إعدادات الإدارة: حد الإرسال {cur['min_score']}/100، "
                             f"منع التكرار {cur['dedup_hours']} ساعة")
+        if can_edit and _v8 is not None and isinstance(changes.get("interests"), list):
+            new_i = _v8.clean_interests(changes["interests"])
+            if new_i != _v8.clean_interests(rec.get("interests")):
+                rec["interests"] = new_i
+                if self.is_admin(uid):  # اهتمامات المالك/النائب متزامنة
+                    for other in self.admin_ids():
+                        self.rec(other)["interests"] = list(new_i)
+                done.append("اهتمامات الخدمة: "
+                            + ("، ".join(new_i) if new_i else "كل الخدمات"))
+        if can_edit and _v8 is not None and isinstance(changes.get("quiet"), dict):
+            new_q = _v8.clean_quiet(changes["quiet"])
+            if new_q != _v8.clean_quiet(rec.get("quiet")):
+                rec["quiet"] = new_q
+                done.append(f"ساعات الهدوء: {'مفعّلة' if new_q['on'] else 'مغلقة'} "
+                            f"{new_q['start']}:00–{new_q['end']}:00")
         if done:
             save_clients(self.store)
+            audit(uid, self.role(uid), "تعديل من التطبيق", "؛ ".join(done)[:60])
         return done
 
     async def handle_update(self, upd: dict) -> None:
@@ -1965,6 +2090,31 @@ class SimpleBot:
                 return
             if data.startswith("fb:"):
                 _, verdict, h = data.split(":", 2)
+                if verdict in ("contact", "deal"):
+                    item = self.pending_fb.get(h, {})
+                    stage = "📩 تم التواصل" if verdict == "contact" else "🤝 تم الاتفاق"
+                    if item.get("stage") != verdict:
+                        item["stage"] = verdict
+                        self.pending_fb[h] = item
+                        try: atomic_write(PENDING_FB_FILE, json.dumps(
+                            self.pending_fb, ensure_ascii=False))
+                        except Exception: pass
+                        day = _day_stats(self.stats, time.strftime("%F"))
+                        day["contacted" if verdict == "contact" else "deals"] = \
+                            int(day.get("contacted" if verdict == "contact"
+                                        else "deals", 0)) + 1
+                        save_stats(self.stats)
+                        rec[verdict + "ed" if verdict == "contact" else "deals"] = \
+                            int(rec.get("contacted" if verdict == "contact"
+                                        else "deals", 0)) + 1
+                        save_clients(self.store)
+                        audit(uid, self.role(uid), stage,
+                              str(item.get("service", "")))
+                    await self.answer_callback(cb.get("id", ""), stage + " ✓")
+                    if _ui is not None and cb_msg.get("message_id"):
+                        await self.edit_markup(uid, cb_msg["message_id"],
+                                               _ui.pipeline_markup(h, verdict))
+                    return
                 item = self.pending_fb.pop(h, {})
                 try: atomic_write(PENDING_FB_FILE, json.dumps(self.pending_fb, ensure_ascii=False))
                 except Exception: pass
@@ -2577,6 +2727,7 @@ class SimpleBot:
         except Exception:
             pass
         text = event.raw_text or ""
+        self.last_seen[uid] = time.time()
         if self.health: self.health.received()
         context_text = ""
         if self.context:
@@ -2617,6 +2768,10 @@ class SimpleBot:
             if self.health: self.health.done()
             return
         if not alert_mode_allows(rec, result, custom):
+            record_stat(self.stats, result, ms); self._stats_dirty += 1
+            if self.health: self.health.done()
+            return
+        if _v8 is not None and not _v8.interests_allow(rec, result, custom):
             record_stat(self.stats, result, ms); self._stats_dirty += 1
             if self.health: self.health.done()
             return
@@ -2693,8 +2848,16 @@ class SimpleBot:
         record_stat(self.stats, result, ms, alerted=True); save_stats(self.stats)
         _append_jsonl(RECENT_FILE, {"ts": int(time.time()), "uid": uid, "service": result.get("service"),
                                     "score": result.get("score"), "text": text[:200]})
-        # لا نعطّل استقبال الرسائل التالية بانتظار الإرسال
-        asyncio.create_task(self.send(alert, markup, chat_id=uid, queue=True))
+        # ساعات الهدوء: غير العاجل يُحفظ ويُرسل عند انتهاء النافذة (v8)
+        if _v8 is not None and not _v8.quiet_allows(rec, result, custom):
+            self.held.append({"chat_id": uid, "text": alert, "markup": markup,
+                              "ts": time.time(),
+                              "release": _v8.quiet_release_ts(rec)})
+            self.held = self.held[-300:]; save_held(self.held)
+            log.info("تنبيه محفوظ لساعات الهدوء")
+        else:
+            # لا نعطّل استقبال الرسائل التالية بانتظار الإرسال
+            asyncio.create_task(self.send(alert, markup, chat_id=uid, queue=True))
         if self.ledger: self.ledger.transition(ledger_key, "notified")
         if self.health: self.health.done(alerted=True)
 

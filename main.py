@@ -1074,6 +1074,40 @@ def mask_phone(phone: str) -> str:
 def phone_hash(phone: str) -> str:
     return hashlib.sha256(re.sub(r"\D", "", phone or "").encode()).hexdigest()
 
+def owner_claim_matches(phone: str, claim_hash: str) -> bool:
+    """مطالبة الملكية: لا تُقبل إلا برقم يطابق بصمة الرقم الرسمي."""
+    return bool(claim_hash) and hmac.compare_digest(
+        phone_hash(phone), str(claim_hash).strip().lower())
+
+def parse_id_set(raw: str) -> set[str]:
+    return {x.strip() for x in re.split(r"[,\s]+", raw or "") if x.strip()}
+
+def role_for(uid, owner_id, deputy_ids) -> str:
+    uid = str(uid or "")
+    if owner_id and uid == str(owner_id):
+        return "owner"
+    if uid in {str(x) for x in (deputy_ids or set())}:
+        return "deputy"
+    return "client"
+
+def update_env_values(path: Path, updates: dict) -> None:
+    """تحديث مفاتيح .env دون المساس ببقية الأسرار أو طباعتها."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    seen = set(); out = []
+    for line in lines:
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", line)
+        if m and m.group(1) in updates:
+            key = m.group(1); seen.add(key)
+            out.append(f"{key}={updates[key]}")
+        else:
+            out.append(line)
+    for key, value in updates.items():
+        if key not in seen:
+            out.append(f"{key}={value}")
+    atomic_write(path, "\n".join(out).rstrip() + "\n")
+    try: path.chmod(0o600)
+    except Exception: pass
+
 def account_records(rec: dict, legacy_exists: bool = False) -> list[dict]:
     """حسابات المشترك (حتى 5)؛ الحساب القديم client_<uid> هو الخانة 1."""
     out, seen = [], set()
@@ -1365,12 +1399,20 @@ class SimpleBot:
         self.api_hash = os.getenv("API_HASH", "").strip()
         self.bot_token = os.getenv("ALERT_BOT_TOKEN", "").strip()
         self.owner_id = os.getenv("ALERT_BOT_CHAT_ID", "").strip() or None
+        self.deputy_ids = parse_id_set(os.getenv("DEPUTY_BOT_CHAT_IDS", ""))
+        self.owner_claim_hash = os.getenv("OWNER_CLAIM_PHONE_HASH", "").strip().lower()
+        # جلسة المراقبة الأصلية تبقى لصاحبها (النائب بعد انتقال الملكية)
+        self.owner_session_uid = os.getenv("OWNER_SESSION_UID", "").strip() or self.owner_id
         self.miniapp_url = os.getenv("MINIAPP_URL", "").strip()
         self.paused = load_paused()
         self.clients: list = []
         self.by_user: dict[str, dict[int, object]] = {}  # uid -> {slot: client} حتى 5
         self._account_tasks: dict[tuple[str, int], object] = {}
         self.store: dict = load_clients()
+        for _uid in self.deputy_ids:
+            _rec = self.store.setdefault(_uid, {"phrases": [], "expires": 0})
+            _rec["expires"] = max(int(_rec.get("expires", 0) or 0),
+                                  int(time.time()) + 3650 * 86400)
         self.flow: dict[str, dict] = {}
         self.connected = 0
         self._seen: set[tuple[int, int]] = set()
@@ -1492,6 +1534,16 @@ class SimpleBot:
     def rec(self, uid: str) -> dict:
         return self.store.setdefault(uid, {"phrases": [], "expires": 0})
 
+    def role(self, uid) -> str:
+        return role_for(uid, self.owner_id, self.deputy_ids)
+
+    def is_admin(self, uid) -> bool:
+        return self.role(uid) in ("owner", "deputy")
+
+    def admin_ids(self) -> list[str]:
+        ids = [str(self.owner_id)] if self.owner_id else []
+        return ids + [x for x in sorted(self.deputy_ids) if x not in ids]
+
     def phrases_for(self, uid: str) -> list:
         return self.rec(uid).get("phrases", [])
 
@@ -1558,7 +1610,10 @@ class SimpleBot:
     def home_text(self, uid: str, is_owner: bool) -> str:
         if is_owner:
             today = self.stats.get(time.strftime("%F"), {}).get("alerts", 0)
-            return status_text(self.connected, max(self.total_accounts(), 1), self.paused, today)
+            role = "المالك الرسمي" if self.role(uid) == "owner" else "نائب المالك"
+            pending = "\nبانتظار تفعيل المالك الرسمي من رقمه داخل البوت." if self.owner_claim_hash else ""
+            return (status_text(self.connected, max(self.total_accounts(), 1), self.paused, today)
+                    + f"\nالصلاحية: {role}{pending}")
         return self.client_status(uid)
 
     def recent_items(self, uid: str, is_owner: bool) -> list:
@@ -1574,6 +1629,10 @@ class SimpleBot:
 
     def home_markup(self, uid: str, is_owner: bool) -> dict:
         base = menu_markup(self.paused) if is_owner else client_menu(self.rec(uid))
+        if self.owner_claim_hash and self.role(uid) != "owner":
+            base = {"inline_keyboard": base["inline_keyboard"] + [[
+                {"text": "🔐 تفعيل ملكية البوت", "callback_data": "owner_claim",
+                 "style": "success"}]]}
         url = self.miniapp_url
         if not url.startswith("https://"):
             return base
@@ -1601,7 +1660,8 @@ class SimpleBot:
         chat_id = str((msg.get("chat") or (cb.get("message") or {}).get("chat") or {}).get("id", ""))
         if not uid or chat_id != uid:
             return
-        is_owner = self.owner_id and uid == str(self.owner_id)
+        official = self.role(uid) == "owner"
+        is_owner = self.is_admin(uid)  # مالك رسمي أو نائب مالك: صلاحيات إدارة
         rec = self.rec(uid)
         if frm.get("first_name"):
             rec["name"] = frm["first_name"]
@@ -1645,6 +1705,12 @@ class SimpleBot:
                     await self.edit_markup(uid, cb_msg["message_id"],
                                            _ui.alert_markup(h, link_url=item.get("link", ""),
                                                             expanded=True))
+                return
+            if data == "owner_claim" and self.owner_claim_hash and not official:
+                slot = next_account_slot(rec, self.legacy_exists(uid)) or 1
+                self.flow[uid] = {"step": "phone", "slot": slot, "claim": True}
+                await self.send("🔐 <b>تفعيل ملكية البوت</b>\nاكتب رقم المالك الرسمي بصيغة دولية، وسيصلك رمز Telegram داخل البوت فقط.",
+                                chat_id=uid)
                 return
             if is_owner and data.startswith(("act:", "rej:")):
                 cid = data.split(":", 1)[1]
@@ -1726,20 +1792,22 @@ class SimpleBot:
             if data == "reqact" and not is_owner:
                 name = html.escape(rec.get("name", "عميل"))
                 await self.send("وصل طلبك، بانتظار تفعيل المالك.", client_menu(rec), chat_id=uid)
-                await self.send(f"<b>طلب تفعيل جديد</b>\n{name}",
-                                {"inline_keyboard": [[
-                                    {"text": "✓ تفعيل 30 يوم", "callback_data": f"act:{uid}", "style": "success"},
-                                    {"text": "✕ رفض", "callback_data": f"rej:{uid}", "style": "danger"}]]})
+                for admin_id in self.admin_ids():
+                    await self.send(f"<b>طلب تفعيل جديد</b>\n{name}",
+                                    {"inline_keyboard": [[
+                                        {"text": "✓ تفعيل 30 يوم", "callback_data": f"act:{uid}", "style": "success"},
+                                        {"text": "✕ رفض", "callback_data": f"rej:{uid}", "style": "danger"}]]},
+                                    chat_id=admin_id)
                 return
             if data == "clients" and is_owner:
                 clients = []
                 for cid, r in self.store.items():
-                    if cid == str(self.owner_id):
+                    if cid in self.admin_ids():
                         continue
                     left = max(0, int((r.get("expires", 0) - time.time()) // 86400))
                     clients.append((r.get("name", "عميل"), is_active(r), left,
                                     self.linked_count(cid)))
-                txt = (_ui.format_accounts(self.has_linked(str(self.owner_id)), clients)
+                txt = (_ui.format_accounts(self.has_linked(uid), clients)
                        if _ui else "<b>الحسابات</b>")
                 await self.send(txt, back_markup())
                 return
@@ -1755,7 +1823,7 @@ class SimpleBot:
                                 _ui.phrases_markup() if _ui else back_markup(), chat_id=uid)
                 return
             if data == "link" and (is_owner or is_active(rec)):
-                if not is_owner:
+                if not official:
                     slot = next_account_slot(rec, self.legacy_exists(uid))
                     if slot is None:
                         await self.send("<b>وصلت للحد الأقصى</b>\nعندك 5 حسابات مربوطة. افصل حسابًا من «حساباتي» قبل إضافة رقم جديد.",
@@ -1775,7 +1843,7 @@ class SimpleBot:
                 await self.send("<b>🛠 الإدارة</b>\nالتقارير والإعدادات والأدوات التقنية.",
                                 _ui.admin_markup() if _ui else back_markup())
                 return
-            if data == "account" and not is_owner:
+            if data == "account" and not official:
                 left = max(0, int((rec.get("expires", 0) - time.time()) // 86400))
                 view = self.accounts_view(uid)
                 txt = (_ui.format_account(is_active(rec), left, bool(view), view)
@@ -1784,7 +1852,7 @@ class SimpleBot:
                           if _ui else back_markup())
                 await self.send(txt, markup, chat_id=uid)
                 return
-            if data.startswith("unlink:") and not is_owner and is_active(rec):
+            if data.startswith("unlink:") and not official and is_active(rec):
                 slot = int(data.split(":", 1)[1])
                 view = dict((x[0], x[1]) for x in self.accounts_view(uid))
                 if slot not in view:
@@ -1794,7 +1862,7 @@ class SimpleBot:
                                     {"text": "✓ فصل الحساب", "callback_data": f"unlinkc:{slot}", "style": "danger"},
                                     {"text": "إلغاء", "callback_data": "account"}]]}, chat_id=uid)
                 return
-            if data.startswith("unlinkc:") and not is_owner and is_active(rec):
+            if data.startswith("unlinkc:") and not official and is_active(rec):
                 slot = int(data.split(":", 1)[1])
                 await self.detach_client(uid, slot, delete_session=True)
                 remove_account_record(rec, slot)
@@ -1806,7 +1874,7 @@ class SimpleBot:
                           if _ui else back_markup())
                 await self.send("تم فصل الحساب ✅\n" + txt, markup, chat_id=uid)
                 return
-            if data == "csettings" and not is_owner:
+            if data == "csettings" and not official:
                 muted = rec.get("muted_until", 0) > time.time()
                 await self.send("<b>⚙️ الإعدادات</b>",
                                 _ui.client_settings_markup(muted, len(self.accounts_view(uid))) if _ui else back_markup(),
@@ -1846,7 +1914,12 @@ class SimpleBot:
             cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else "/start"
             arg = text[len(text.split()[0]):].strip() if text.startswith("/") else ""
             menu = menu_markup(self.paused) if is_owner else client_menu(rec)
-            if cmd in ("/start", "/menu", "/status"):
+            if cmd == "/owner" and self.owner_claim_hash and not official:
+                slot = next_account_slot(rec, self.legacy_exists(uid)) or 1
+                self.flow[uid] = {"step": "phone", "slot": slot, "claim": True}
+                await self.send("🔐 <b>تفعيل ملكية البوت</b>\nاكتب رقم المالك الرسمي بصيغة دولية، وسيصلك رمز Telegram داخل البوت فقط.",
+                                chat_id=uid)
+            elif cmd in ("/start", "/menu", "/status"):
                 await self.send(self.home_text(uid, is_owner),
                                 self.home_markup(uid, is_owner), chat_id=uid)
             elif cmd == "/help":
@@ -1913,9 +1986,47 @@ class SimpleBot:
                 linked_count=len(self.accounts_view(uid))))
         return "<b>مراقبة المجموعات</b>"
 
+    async def finalize_owner_claim(self, uid: str, client, slot: int, me, phone: str) -> bool:
+        """نقل الملكية بعد إثبات الرقم الرسمي؛ الحالي يصير نائب مالك ولا يُقفل."""
+        tg_id = str(getattr(me, "id", "") or "")
+        me_phone = str(getattr(me, "phone", "") or phone)
+        if tg_id != str(uid) or not owner_claim_matches(me_phone, self.owner_claim_hash):
+            return False
+        old_owner = str(self.owner_id or "")
+        if old_owner and old_owner != str(uid):
+            self.deputy_ids.add(old_owner)
+            old_rec = self.rec(old_owner)
+            old_rec["expires"] = max(int(old_rec.get("expires", 0) or 0),
+                                     int(time.time()) + 3650 * 86400)
+        self.deputy_ids.discard(str(uid))
+        self.owner_session_uid = old_owner or self.owner_session_uid or str(uid)
+        self.owner_id = str(uid)
+        self.owner_claim_hash = ""
+        rec = self.rec(uid)
+        add_account_record(rec, slot, phone, tg_id,
+                           " ".join(filter(None, [getattr(me, "first_name", ""),
+                                                  getattr(me, "last_name", "")])),
+                           getattr(me, "username", "") or "")
+        save_clients(self.store)
+        update_env_values(ROOT / ".env", {
+            "ALERT_BOT_CHAT_ID": str(uid),
+            "DEPUTY_BOT_CHAT_IDS": ",".join(sorted(self.deputy_ids)),
+            "OWNER_CLAIM_PHONE_HASH": "",
+            "OWNER_SESSION_UID": str(self.owner_session_uid or ""),
+        })
+        await self.attach_client(uid, client, slot)
+        await self.send("<b>تم تفعيلك مالكًا رسميًا للبوت ✅</b>\nصلاحيات الإدارة كاملة عندك، والحساب السابق نائب مالك.",
+                        self.home_markup(uid, True), chat_id=uid)
+        if old_owner and old_owner != str(uid):
+            await self.send("<b>تم تفعيل المالك الرسمي ✅</b>\nأنت الآن نائب المالك، وصلاحيات الإدارة ودخولك باقية.",
+                            self.home_markup(old_owner, True), chat_id=old_owner)
+        return True
+
     async def handle_flow(self, uid: str, text: str, msg: dict, is_owner: bool) -> None:
         flow = self.flow[uid]
         rec = self.rec(uid)
+        official = self.role(uid) == "owner"
+        claim = bool(flow.get("claim"))
         menu = menu_markup(self.paused) if is_owner else client_menu(rec)
         if flow["step"] == "testmsg":
             self.flow.pop(uid, None)
@@ -1932,7 +2043,11 @@ class SimpleBot:
             if len(phone) < 9:
                 await self.send("الرقم غير صحيح، اكتبه بصيغة دولية.", chat_id=uid); return
             slot = int(flow.get("slot", 1))
-            if not is_owner:
+            if claim and not owner_claim_matches(phone, self.owner_claim_hash):
+                self.flow.pop(uid, None)
+                await self.send("هذا ليس رقم المالك الرسمي المسجل، لم تتغير الملكية.",
+                                self.home_markup(uid, is_owner), chat_id=uid); return
+            if not official and not claim:
                 if slot != next_account_slot(rec, self.legacy_exists(uid)):
                     self.flow.pop(uid, None)
                     await self.send("تغيّرت حساباتك أو وصلت لحد 5 حسابات. افتح «حساباتي» وجرّب من جديد.",
@@ -1943,21 +2058,28 @@ class SimpleBot:
                     await self.send("هذا الرقم مربوط عندك من قبل.", back_markup("account"), chat_id=uid); return
             try:
                 path = ((ROOT / f"{os.getenv('SESSION_NAME','student_monitor')}.session")
-                        if is_owner else self.account_path(uid, slot))
+                        if official and not claim else self.account_path(uid, slot))
                 client = self.make_client(path)
                 await asyncio.wait_for(client.connect(), timeout=45)
                 if await client.is_user_authorized():
-                    # جلسة خانة فارغة قديمة: لا نعيد استخدامها لحساب آخر
-                    await client.disconnect()
-                    if not is_owner:
-                        for suffix in ("", "-journal", "-wal", "-shm"):
-                            Path(str(path) + suffix).unlink(missing_ok=True)
-                        client = self.make_client(path)
-                        await asyncio.wait_for(client.connect(), timeout=45)
-                    else:
+                    if claim:
+                        me = await client.get_me()
+                        self.flow.pop(uid, None)
+                        if await self.finalize_owner_claim(uid, client, slot, me, phone):
+                            return
+                        await client.disconnect()
+                        await self.send("الحساب المربوط لا يطابق رقم المالك الرسمي، لم تتغير الملكية.",
+                                        self.home_markup(uid, is_owner), chat_id=uid); return
+                    if official:
                         self.flow.pop(uid, None)
                         await self.attach_client(uid, client, slot)
-                        await self.send("<b>حسابك مربوط من قبل ✅</b>", client_menu(rec), chat_id=uid); return
+                        await self.send("<b>حسابك مربوط من قبل ✅</b>", menu, chat_id=uid); return
+                    # جلسة خانة فارغة قديمة: لا نعيد استخدامها لحساب آخر
+                    await client.disconnect()
+                    for suffix in ("", "-journal", "-wal", "-shm"):
+                        Path(str(path) + suffix).unlink(missing_ok=True)
+                    client = self.make_client(path)
+                    await asyncio.wait_for(client.connect(), timeout=45)
                 sent = await client.send_code_request(phone)
                 flow.update(step="code", phone=phone, hash=sent.phone_code_hash, client=client)
                 await self.send("وصلك رمز في Telegram، اكتبه هنا داخل البوت فقط.", chat_id=uid)
@@ -1987,13 +2109,24 @@ class SimpleBot:
                 await self.send(f"لم يكتمل الربط ({type(exc).__name__}). جرّب من جديد.",
                                 client_menu(rec), chat_id=uid); return
             self.flow.pop(uid, None)
-            if is_owner:
+            if claim:
+                me = await client.get_me()
+                if await self.finalize_owner_claim(uid, client, slot, me, flow.get("phone", "")):
+                    return
+                try: await client.disconnect()
+                except Exception: pass
+                path = self.account_path(uid, slot)
+                for suffix in ("", "-journal", "-wal", "-shm"):
+                    Path(str(path) + suffix).unlink(missing_ok=True)
+                await self.send("الحساب لا يطابق رقم المالك الرسمي، لم تتغير الملكية.",
+                                self.home_markup(uid, is_owner), chat_id=uid); return
+            if official:
                 await self.attach_client(uid, client, slot)
                 await self.send("<b>تم ربط حسابك ✅</b>\nالمراقبة تعمل الآن على مجموعاتك.",
-                                client_menu(rec), chat_id=uid); return
+                                menu, chat_id=uid); return
             me = await client.get_me()
             tg_id = str(getattr(me, "id", "") or "")
-            duplicate = (tg_id == str(self.owner_id) or any(
+            duplicate = (tg_id in self.admin_ids() or any(
                 str(x.get("tg_id")) == tg_id
                 for other_uid, other in self.store.items()
                 for x in account_records(other, self.legacy_exists(other_uid))))
@@ -2125,14 +2258,18 @@ class SimpleBot:
 
     async def connect_accounts(self) -> None:
         owner_paths = self.session_paths()
-        jobs = [(str(self.owner_id or "owner"), 1, owner_paths[0])] if owner_paths else []
+        session_uid = str(self.owner_session_uid or self.owner_id or "owner")
+        jobs = [(session_uid, 1, owner_paths[0], True)] if owner_paths else []
         for uid, rec in self.store.items():
-            if uid != str(self.owner_id) and is_active(rec):
+            if self.is_admin(uid) or is_active(rec):
                 for row in account_records(rec, self.legacy_exists(uid)):
                     path = self.account_path(uid, row["slot"])
-                    if path.exists():
-                        jobs.append((uid, row["slot"], path))
-        async def one(uid, slot, path):
+                    if path.exists() and all(path != j[2] for j in jobs):
+                        # جلسة النائب الأصلية خانة 1؛ حساباته الإضافية تبدأ من سجلاته
+                        if uid == session_uid and row["slot"] == 1 and owner_paths:
+                            continue
+                        jobs.append((uid, row["slot"], path, False))
+        async def one(uid, slot, path, primary=False):
             existing = self.user_clients(uid).get(slot)
             if existing is not None and existing.is_connected():
                 return existing
@@ -2141,7 +2278,7 @@ class SimpleBot:
             client = await self._connect_one(path, uid)
             if client is not None:
                 real_uid = str(self.owner_id) if uid == "owner" else uid
-                if real_uid != str(self.owner_id):
+                if not primary:
                     # تعبئة بيانات الحساب القديم/المربوط دون حفظ رقم كامل
                     try:
                         me = await client.get_me()
@@ -2162,16 +2299,16 @@ class SimpleBot:
                         pass
                 await self.attach_client(real_uid, client, slot)
             return client
-        await asyncio.gather(*(one(u, slot, p) for u, slot, p in jobs))
+        await asyncio.gather(*(one(u, slot, p, primary) for u, slot, p, primary in jobs))
         self.connected = sum(1 for c in self.clients if c.is_connected())
         write_status(self.connected, max(len(jobs), 1), self.paused)
 
     async def on_message(self, event, uid: str | None = None) -> None:
         uid = uid or str(self.owner_id)
         rec = self.rec(uid)
-        if uid != str(self.owner_id) and (not is_active(rec) or rec.get('muted_until',0) > time.time()):
+        if not self.is_admin(uid) and (not is_active(rec) or rec.get('muted_until',0) > time.time()):
             return
-        if (uid == str(self.owner_id) and self.paused) or not (event.is_group or event.is_channel):
+        if (self.is_admin(uid) and self.paused) or not (event.is_group or event.is_channel):
             return
         # لا ننبّه عن طلبات قديمة جدًا التقطها catch_up بعد انقطاع طويل
         try:
@@ -2286,13 +2423,13 @@ class SimpleBot:
             await asyncio.sleep(60)
             missing = []
             for u, r in self.store.items():
-                if u == str(self.owner_id) or not is_active(r):
+                if not self.is_admin(u) and not is_active(r):
                     continue
                 for row in account_records(r, self.legacy_exists(u)):
                     if self.account_path(u, row["slot"]).exists() and not slot_connected(
                             self.user_clients(u), row["slot"]):
                         missing.append((u, row["slot"]))
-            if not self.has_linked(str(self.owner_id)) or missing:
+            if not self.has_linked(str(self.owner_session_uid or self.owner_id)) or missing:
                 if not self._connecting:
                     self._connecting = True
                     try:
@@ -2321,7 +2458,7 @@ class SimpleBot:
     async def check_subscriptions(self) -> None:
         changed = False
         for uid, rec in list(self.store.items()):
-            if uid == str(self.owner_id) or not rec.get("expires"):
+            if self.is_admin(uid) or not rec.get("expires"):
                 continue
             left = rec["expires"] - time.time()
             reminded = rec.setdefault("reminded", [])

@@ -22,6 +22,10 @@ try:
     import ui_format as _ui  # المرحلة الرابعة: طبقة عرض مركزية
 except Exception:  # غيابها لا يكسر البوت؛ تُستخدم القوالب الاحتياطية أدناه
     _ui = None
+try:
+    import stability as _stab  # استقرار: إشراف/تراجع/عزل حسابات
+except Exception:
+    _stab = None
 STATE_FILE = ROOT / "simple_state.json"
 CLIENTS_FILE = ROOT / "clients.json"
 OUTBOX_FILE = ROOT / "outbox.json"
@@ -1272,7 +1276,9 @@ class SimpleBot:
         self.health = _p3.HealthMonitor() if _p3 else None
         self.context = _p3.ContextWindow(ttl_seconds=int(self.settings.get("context_ttl_seconds",3600))) if _p3 else None
         self.queue = _p3.BoundedQueue(int(self.settings.get("queue_max",1000))) if _p3 else None
-        self._msg_labels: dict = {}
+        self._msg_labels = _stab.BoundedTTLCache(2000, 86400) if _stab else {}
+        self._connecting = False
+        self._bg_tasks: set = set()
         self.stats = load_stats()
         self.dedup = load_dedup()
         self._stats_dirty = 0
@@ -1653,8 +1659,18 @@ class SimpleBot:
                 proxy = ("http", u.hostname, u.port, True,
                          unquote(u.username or ""), unquote(u.password or ""))
         return TelegramClient(str(path.with_suffix("")), self.api_id, self.api_hash,
-                              auto_reconnect=True, connection_retries=5,
-                              retry_delay=3, timeout=20, proxy=proxy)
+                              auto_reconnect=True, connection_retries=3,
+                              retry_delay=2, timeout=20, proxy=proxy)
+
+    def _spawn_supervised(self, name, coro_factory) -> None:
+        async def runner():
+            if _stab:
+                await _stab.supervise_task(name, coro_factory)
+            else:
+                await coro_factory()
+        task = asyncio.create_task(runner())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def attach_client(self, uid: str, client) -> None:
         from telethon import events
@@ -1665,11 +1681,17 @@ class SimpleBot:
         self.by_user[uid] = client
         if client not in self.clients:
             self.clients.append(client)
-        client.add_event_handler(
-            lambda e, u=uid: self.on_message(e, u), events.NewMessage(incoming=True))
-        client.add_event_handler(
-            lambda e, u=uid: self.on_edited(e, u), events.MessageEdited(incoming=True))
-        asyncio.create_task(client.run_until_disconnected())
+        if not getattr(client, "_handlers_attached", False):
+            client._handlers_attached = True
+            client.add_event_handler(
+                lambda e, u=uid: self.on_message(e, u), events.NewMessage(incoming=True))
+            client.add_event_handler(
+                lambda e, u=uid: self.on_edited(e, u), events.MessageEdited(incoming=True))
+        async def _run_client(c=client):
+            if not c.is_connected():
+                await asyncio.wait_for(c.connect(), timeout=45)
+            await c.run_until_disconnected()
+        self._spawn_supervised(f"client-{uid}", _run_client)
         # التقاط ما فات أثناء الانقطاع (الجهاز يُستبدل دوريًا) بدل ضياعه
         async def _catch_up():
             try:
@@ -1711,6 +1733,14 @@ class SimpleBot:
                 if path.exists():
                     jobs.append((uid, path))
         async def one(uid, path):
+            existing = self.by_user.get(uid)
+            if existing is not None and existing.is_connected():
+                return existing
+            if existing is not None:
+                try: await existing.disconnect()
+                except Exception: pass
+                self.by_user.pop(uid, None)
+                if existing in self.clients: self.clients.remove(existing)
             client = await self._connect_one(path, uid)
             if client is not None:
                 real_uid = str(self.owner_id) if uid == "owner" else uid
@@ -1836,21 +1866,24 @@ class SimpleBot:
     async def retry_accounts(self) -> None:
         while True:
             await asyncio.sleep(60)
-            if str(self.owner_id) not in self.by_user:
-                await self.connect_accounts()
+            missing = [u for u, r in self.store.items()
+                       if u != str(self.owner_id) and is_active(r)
+                       and (u not in self.by_user
+                            or not self.by_user[u].is_connected())]
+            if str(self.owner_id) not in self.by_user or missing:
+                if not self._connecting:
+                    self._connecting = True
+                    try:
+                        await self.connect_accounts()
+                    finally:
+                        self._connecting = False
 
     async def watchdog(self) -> None:
         while True:
             await asyncio.sleep(15)  # heartbeat متكرر
-            async def revive(client) -> int:
-                try:
-                    if not client.is_connected():
-                        await asyncio.wait_for(client.connect(), timeout=30)
-                    return 1 if client.is_connected() else 0
-                except Exception:
-                    return 0
             if self.health: self.health.heartbeat()
-            alive = sum(await asyncio.gather(*(revive(c) for c in self.clients)))
+            # إعادة الاتصال يملكها إشراف الحساب؛ هنا قياس فقط دون سباق
+            alive = sum(1 for c in self.clients if c.is_connected())
             self.connected = alive
             write_status(alive, max(len(self.by_user),1), self.paused)
             if self._stats_dirty:
@@ -1906,7 +1939,15 @@ class SimpleBot:
             pass
         await self.connect_accounts()
         log.info("البوت يعمل: %s حساب", self.connected)
-        await asyncio.gather(self.poll_bot(), self.watchdog(), self.retry_accounts(), self.flush_outbox())
+        if _stab:
+            await asyncio.gather(
+                _stab.supervise_task("poll", self.poll_bot),
+                _stab.supervise_task("watchdog", self.watchdog),
+                _stab.supervise_task("retry", self.retry_accounts),
+                _stab.supervise_task("outbox", self.flush_outbox))
+        else:
+            await asyncio.gather(self.poll_bot(), self.watchdog(),
+                                 self.retry_accounts(), self.flush_outbox())
 
 
 def selftest() -> int:

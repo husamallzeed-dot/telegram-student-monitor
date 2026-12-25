@@ -13,8 +13,8 @@ import time
 from collections import Counter, deque
 from pathlib import Path
 
-PHASE3_VERSION = "3.0.0"
-RULES_VERSION = "rules-2026-12-25"
+PHASE3_VERSION = "5.0.0"
+RULES_VERSION = "rules-2026-12-25-v5"
 
 # --- 14) قواعد مُعرّفة: معرف/وزن/إصدار/حالة/سبب، وكشف تعارض ---
 RULES = [
@@ -177,36 +177,85 @@ def edited_decision(old_label: str, new_result: dict) -> str:
 
 # --- 9) سجل معالجة متين + idempotency + dead-letter ---
 class ProcessingLedger:
-    """حالات received/processing/classified/notified/failed/dead في JSON ذري محلي.
-    الضمان الفعلي: at-least-once للمعالجة، ومنع تنبيه مزدوج بمفتاح idempotency
-    قبل الإرسال؛ لا ادعاء exactly-once عبر Telegram."""
+    """سجل معالجة v5: journal append-only + snapshot مضغوط عند الحاجة.
+
+    قبل v5 كانت كل رسالة تعيد كتابة ملف JSON كاملًا (8.5MB و~150ms × 3
+    انتقالات) فتحجب حلقة الأحداث وتؤخر التنبيهات. الآن كل انتقال سطر
+    صغير يُلحق بالملف، والتحميل يعيد تشغيل الـjournal فوق الـsnapshot.
+    الضمان: at-least-once للمعالجة ومنع تنبيه مزدوج بمفتاح idempotency؛
+    لا ادعاء exactly-once عبر Telegram. الاحتفاظ: notified 7 أيام،
+    classified 48 ساعة (الرسائل الأقدم من ساعة تُتجاهل أصلًا)،
+    والفشل/الميت يبقى للمراجعة."""
+
     STATES = ("received", "processing", "classified", "notified", "failed", "dead")
+    COMPACT_LINES = 20000
 
     def __init__(self, path: Path, max_attempts: int = 3, retention_days: int = 14):
         self.path, self.max_attempts, self.retention_days = Path(path), max_attempts, retention_days
+        self.journal = self.path.with_suffix(".jsonl")
+        self.items: dict = {}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            self.items = data if isinstance(data, dict) else {}
+            if isinstance(data, dict):
+                self.items = data
         except Exception:
             self.items = {}
+        lines = 0
+        try:
+            for line in self.journal.read_text(encoding="utf-8").splitlines():
+                lines += 1
+                try:
+                    rec = json.loads(line)
+                    if isinstance(rec, dict) and rec.get("k"):
+                        self.items[rec["k"]] = rec.get("v", {})
+                except Exception:
+                    continue  # سطر أخير ناقص بعد انقطاع لا يكسر التحميل
+        except Exception:
+            pass
+        self._journal_lines = lines
+        before = len(self.items)
+        self._prune()
+        # ترحيل/ضغط: snapshot قديم ضخم أو journal طويل -> snapshot نظيف مرة واحدة
+        if len(self.items) != before or lines > self.COMPACT_LINES or before > 5000:
+            self.compact()
 
     @staticmethod
     def key(uid, chat_id, msg_id) -> str:
         return hashlib.sha1(f"{uid}:{chat_id}:{msg_id}".encode()).hexdigest()[:20]
 
-    def _save(self) -> None:
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self.items, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.path)
+    def _append(self, k: str) -> None:
+        try:
+            with self.journal.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"k": k, "v": self.items[k]},
+                                    ensure_ascii=False) + "\n")
+            self._journal_lines += 1
+            if self._journal_lines > self.COMPACT_LINES:
+                self.compact()
+        except Exception:
+            pass  # الذاكرة تحمل الحالة؛ فشل قرص عابر لا يوقف المراقبة
+
+    def compact(self) -> None:
+        """snapshot ذري بالعناصر الحية فقط ثم تصفير الـjournal."""
+        self._prune()
+        try:
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp.write_text(json.dumps(self.items, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+            self.journal.write_text("", encoding="utf-8")
+            self._journal_lines = 0
+        except Exception:
+            pass
+
+    def _save(self) -> None:  # توافق خلفي: لم يعد يعيد كتابة الملف كاملًا
+        self.compact()
 
     def begin(self, uid, chat_id, msg_id) -> tuple[str, bool]:
-        """(مفتاح، هل هو جديد؟) — إعادة تشغيل/تكرار حدث لا يعيد التنبيه."""
         k = self.key(uid, chat_id, msg_id)
         if k in self.items:
             return k, False
         self.items[k] = {"state": "received", "attempts": 0, "ts": int(time.time()),
                          "chat_id": str(chat_id), "msg_id": msg_id}
-        self._prune(); self._save()
+        self._append(k)
         return k, True
 
     def transition(self, k: str, state: str, **extra) -> dict:
@@ -219,7 +268,7 @@ class ProcessingLedger:
         item["state"] = state
         item.update({kk: vv for kk, vv in extra.items() if kk in ("label", "service", "score", "error")})
         item["updated"] = int(time.time())
-        self._save()
+        self._append(k)
         return item
 
     def already_notified(self, k: str) -> bool:
@@ -232,9 +281,19 @@ class ProcessingLedger:
         return [v for v in self.items.values() if v.get("state") == "dead"]
 
     def _prune(self) -> None:
-        cutoff = time.time() - self.retention_days * 86400
-        self.items = {k: v for k, v in self.items.items()
-                      if v.get("ts", 0) >= cutoff or v.get("state") in ("failed", "dead")}
+        now = time.time()
+        keep = {}
+        for k, v in self.items.items():
+            state, ts = v.get("state"), v.get("ts", 0)
+            if state in ("failed", "dead"):
+                keep[k] = v
+            elif state == "notified" and ts >= now - 7 * 86400:
+                keep[k] = v
+            elif state == "classified" and ts >= now - 2 * 86400:
+                keep[k] = v
+            elif ts >= now - 86400:
+                keep[k] = v
+        self.items = keep
 
 # --- 10) أعطال صامتة ---
 class HealthMonitor:

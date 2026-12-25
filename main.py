@@ -821,6 +821,11 @@ _OFFER_FIRST_RE = re.compile(r"(انا اسوي|انا احل|انا اكتب|ا
 _OFFICIAL_RE = re.compile(r"(تنبيه مهم|الدعم الفني|رفع تذكره|مشكله الكاميرا|الكاميرا الثانيه|اعلان الجامعه|تنبيه الجامعه|عماده|شؤون الطلاب|المراقبه الالكترونيه|تعليمات الاختبار|ضوابط الاختبار|لجنه الاختبارات|اداره الجامعه|بوابه الطالب|النظام الاكاديمي)")
 _DISCUSS_RE = re.compile(r"(تنصحوني|تنصحون|انصحوني|رايكم|وش رايكم|انزل ماده|انزل مواد|كيف اسجل|طريقه التسجيل|متى الاختبار|وين القاعه|جدول المحاضرات|مواعيد|رابط القروب|قروب الماده|كيف اذاكر|حذف واضافه|تحويل تخصص|معدلي|كانو طالبين|اول موضوع|قصتي)")
 _CHANNEL_RE = re.compile(r"(قناه|قناة)")
+# v5: تنبيهات خاطئة حقيقية من تقييمات المالك/العميل
+_DUA_RE = re.compile(r"(جمعه مباركه|جمعة مباركة|دعاء اخر ساعه|ساعه استجابه|تقبل الله|اللهم اني اسالك|اللهم في يوم الجمعه|صلوا على النبي)")
+_JOB_SCAM_RE = re.compile(r"(من يبي وظيفه|من يبغى وظيفه|وظيفه يدخل|ربح مضمون|استثمار مضمون|تداول مضمون|دخل يومي)")
+_OFFICIAL_STEPS_RE = re.compile(r"(خطوات اصدار|خطوات استخراج|الدخول الى موقع|اختيار تسجيل الدخول|التامينات الاجتماعيه|منصه قوى)")
+_PAID_OFFER_RE = re.compile(r"(باشتراك ب? ?\d|اشتراكه? ب ?\d+ ?ريال|سعر الاشتراك|للاشتراك تواصل)")
 
 def _ad_score(t: str, cats: int, actions: int) -> int:
     score = 0
@@ -847,6 +852,7 @@ def is_advertisement(t: str) -> bool:
 
 _LEGIT_RE = re.compile(_LEGIT_SERVICES)
 _LEGIT_PHRASE_NORM = [normalize(x) for x in _LEGIT_PHRASES]
+_LEGIT_PHRASE_RE = re.compile("|".join(re.escape(p) for p in _LEGIT_PHRASE_NORM if p))
 _PROVIDER_RE = re.compile(r"(مصمم|مصممه|مدقق|مدققه|مترجم|مترجمه|مدرس|مدرسه|شخص|وحده|واحد|احد|حد)")
 _DETAILS_RE = re.compile(r"(تسليم|تسليمي|قبل|ماده|مشروعي|بحثي|رسالتي|تقريري|عرضي|موضوع|دكتور|مشرف|مناقشه|جامعه|دليل|محاضرات|المحاضرات|المنصه|بكره|اليوم|قريب)")
 
@@ -890,6 +896,14 @@ def _classify_message_v2(text: str) -> dict:
     ad_prob = min(95, ad * 18 + (15 if _MARKETING_RE.search(t) else 0) + (10 if _OFFER_FIRST_RE.search(t) else 0))
     if _OFFICIAL_RE.search(t):
         return {**base, "label": "irrelevant", "service": service, "ad_probability": ad_prob, "reasons": ["تنبيه رسمي"]}
+    # v5: أدعية/خطوات رسمية ليست طلبات؛ وظائف/اشتراكات مدفوعة إعلانات
+    if (_DUA_RE.search(t) or _OFFICIAL_STEPS_RE.search(t)) and not _NEED_RE.search(t):
+        return {**base, "label": "irrelevant", "service": service,
+                "ad_probability": ad_prob, "reasons": ["دعاء/خطوات رسمية"]}
+    if _JOB_SCAM_RE.search(t) or (_PAID_OFFER_RE.search(t) and not _NEED_RE.search(t)):
+        return {**base, "label": "ad", "score": 20,
+                "confidence": 85, "ad_probability": 90, "decision": "ad",
+                "service": service, "reasons": ["إعلان وظيفة/اشتراك"]}
     # طلب طالب صريح لخدمة مشروعة واحدة لا يُحظر لمجرد رقم/تواصل/سؤال سعر
     need = bool(_NEED_RE.search(t)); ask = bool(_ASK_RE.search(t))
     genuine = (need or ask) and legit and cats <= 2 and not _OFFER_FIRST_RE.search(t) \
@@ -898,7 +912,7 @@ def _classify_message_v2(text: str) -> dict:
         ad = max(0, ad - 4); ad_prob = min(ad_prob, 25)
     if _PRICE_ASK_RE.search(t) and (need or ask or legit):
         ad_prob = min(ad_prob, 20)
-    phrase = bool(_PHRASE_RE.search(t)) or any(ph in t for ph in _LEGIT_PHRASE_NORM)
+    phrase = bool(_PHRASE_RE.search(t)) or bool(_LEGIT_PHRASE_RE.search(t))
     score, parts = _score100(t, words, legit, has_service, phrase, ad)
     reasons = []
     if phrase: reasons.append("عبارة معروفة")
@@ -1015,12 +1029,33 @@ def classify_message(text: str, context: str | None = None) -> dict:
 def is_request(text: str) -> bool:
     return classify_message(text)["label"] in ("confirmed", "probable")
 
-def _append_jsonl(path: Path, obj: dict) -> None:
+def _append_jsonl(path: Path, obj: dict, max_bytes: int = 2_000_000,
+                  keep_lines: int = 2000) -> None:
     try:
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        if path.stat().st_size > max_bytes:  # تدوير: لا نمو بلا حد
+            lines = path.read_text(encoding="utf-8").splitlines()[-keep_lines:]
+            atomic_write(path, "\n".join(lines) + "\n")
     except Exception:
         pass
+
+_CANDIDATE_HASHES: set | None = None
+
+def _candidate_hashes() -> set:
+    """v5: بصمات المرشحين في الذاكرة بدل قراءة الملف كاملًا كل رسالة."""
+    global _CANDIDATE_HASHES
+    if _CANDIDATE_HASHES is None:
+        _CANDIDATE_HASHES = set()
+        try:
+            for line in CANDIDATES_FILE.read_text(encoding="utf-8").splitlines():
+                try:
+                    _CANDIDATE_HASHES.add(json.loads(line).get("hash", ""))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+    return _CANDIDATE_HASHES
 
 def record_candidate(text: str, result: dict) -> None:
     """اكتشاف عبارات جديدة للمراجعة فقط، دون تعلّم تلقائي."""
@@ -1028,11 +1063,12 @@ def record_candidate(text: str, result: dict) -> None:
         return
     t = normalize(text)[:200]
     h = hashlib.sha1(t.encode()).hexdigest()[:12]
-    try:
-        if CANDIDATES_FILE.exists() and h in CANDIDATES_FILE.read_text(encoding="utf-8"):
-            return
-    except Exception:
-        pass
+    seen = _candidate_hashes()
+    if h in seen:
+        return
+    seen.add(h)
+    if len(seen) > 20000:
+        seen.clear(); seen.add(h)
     _append_jsonl(CANDIDATES_FILE, {"ts": int(time.time()), "hash": h, "text": t,
                                     "service": result.get("service"), "score": result.get("score")})
 
@@ -1049,6 +1085,27 @@ def atomic_write(path: Path, text: str) -> None:
 
 def save_clients(data: dict) -> None:
     atomic_write(CLIENTS_FILE, json.dumps(data, ensure_ascii=False, indent=1))
+
+ALERT_MODES = ("all", "strong", "urgent")
+ALERT_MODE_LABELS = {"all": "كل الفرص", "strong": "القوية فقط", "urgent": "العاجلة فقط"}
+
+def alert_mode_allows(rec: dict, result: dict, custom: bool = False) -> bool:
+    """وضع تنبيه كل مشترك على حدة (v5). الجملة المخصصة تمر دائمًا."""
+    if custom:
+        return True
+    mode = rec.get("alert_mode", "all")
+    if mode == "strong":
+        return result.get("label") == "confirmed" and int(result.get("score", 0)) >= 70
+    if mode == "urgent":
+        return int(result.get("priority_score", 0)) >= 70 or int(result.get("score", 0)) >= 90
+    return True
+
+def next_alert_mode(rec: dict) -> str:
+    cur = rec.get("alert_mode", "all")
+    nxt = ALERT_MODES[(ALERT_MODES.index(cur) + 1) % len(ALERT_MODES)] \
+        if cur in ALERT_MODES else "all"
+    rec["alert_mode"] = nxt
+    return nxt
 
 def phrase_match(text: str, phrases: list) -> bool:
     t = normalize(text); tt = set(t.split())
@@ -1312,13 +1369,14 @@ def save_dedup(store: list) -> None:
     try: atomic_write(DEDUP_FILE, json.dumps(store, ensure_ascii=False))
     except Exception: pass
 
-def format_alert(result: dict, text: str, group: str, who: str, link: str = "") -> str:
+def format_alert(result: dict, text: str, group: str, who: str, link: str = "",
+                 when: str = "") -> str:
     """بطاقة موحدة عبر ui_format؛ link قد يكون URL أو HTML قديمًا فيُستخرج منه الرابط فقط."""
     if _ui is not None:
         m = re.search(r'https://t\.me/[^"\'\s<>]+', link or "")
         return _ui.safe(lambda: _ui.format_opportunity(
             result, text, group=html.unescape(group or ""), who=html.unescape(who or ""),
-            link_url=m.group(0) if m else ""))
+            link_url=m.group(0) if m else "", when=when))
     kind = "فرصة طلابية جديدة" if result.get("label") == "confirmed" else "فرصة محتملة — تحتاج تحقق"
     reasons = "، ".join(result.get("reasons", [])[:4]) or "طلب خدمة"
     return (f"<b>🎯 {kind}</b>\n"
@@ -1442,10 +1500,19 @@ class SimpleBot:
     async def flush_outbox(self) -> None:
         while True:
             await asyncio.sleep(30)
+            now = time.time()
+            self.outbox = [i for i in self.outbox
+                           if now - i.get("ts", now) < 7 * 86400][-200:]
             for item in list(self.outbox):
+                if item.get("next_try", 0) > now:
+                    continue  # تراجع تدريجي بدل الطرق كل 30 ثانية
                 if await self.send(item["text"], item.get("markup"), chat_id=item["chat_id"]):
                     self.outbox.remove(item); self._save_outbox()
                     log.info("أُرسل تنبيه محفوظ من صندوق الصادر")
+                else:
+                    item["tries"] = int(item.get("tries", 0)) + 1
+                    item["next_try"] = now + min(1800, 60 * 2 ** min(item["tries"], 5))
+                    self._save_outbox()
 
     async def send(self, text: str, markup: dict | None = None, chat_id=None, queue: bool = False) -> bool:
         target = chat_id or self.owner_id
@@ -1485,7 +1552,8 @@ class SimpleBot:
                 log.warning("فشل إرسال (محاولة %s): %s", attempt + 1, type(exc).__name__)
             await asyncio.sleep(2 * (attempt + 1))
         if queue:  # لا يضيع التنبيه: يُحفظ ويُعاد إرساله حتى ينجح
-            self.outbox.append({"chat_id": target, "text": text, "markup": markup, "ts": time.time()})
+            self.outbox.append({"chat_id": target, "text": text, "markup": markup, "ts": time.time(), "tries": 0, "next_try": 0})
+            self.outbox = self.outbox[-200:]
             self._save_outbox()
             log.warning("حُفظ تنبيه في صندوق الصادر لإعادة الإرسال")
         return False
@@ -1743,9 +1811,10 @@ class SimpleBot:
                 try:
                     for line in FEEDBACK_FILE.read_text(encoding="utf-8").splitlines():
                         d = json.loads(line)
-                        if d.get("verdict") == "ok": ok += 1
-                        else:
-                            no += 1; wrong.append(d.get("text", "")[:80])
+                        if d.get("verdict") in ("ok", "important"): ok += 1
+                        elif d.get("verdict") in ("no", "ad", "wrong"):
+                            no += 1
+                            if d.get("text"): wrong.append(d["text"][:80])
                 except Exception: pass
                 try: cand = len(CANDIDATES_FILE.read_text(encoding="utf-8").splitlines())
                 except Exception: pass
@@ -1874,10 +1943,18 @@ class SimpleBot:
                           if _ui else back_markup())
                 await self.send("تم فصل الحساب ✅\n" + txt, markup, chat_id=uid)
                 return
+            if data == "alertmode" and not official and (is_owner or is_active(rec)):
+                mode = next_alert_mode(rec); save_clients(self.store)
+                muted = rec.get("muted_until", 0) > time.time()
+                await self.send(f"<b>⚙️ الإعدادات</b>\nتنبيهاتك: {ALERT_MODE_LABELS[mode]}",
+                                _ui.client_settings_markup(muted, len(self.accounts_view(uid)), mode) if _ui else back_markup(),
+                                chat_id=uid)
+                return
             if data == "csettings" and not official:
                 muted = rec.get("muted_until", 0) > time.time()
-                await self.send("<b>⚙️ الإعدادات</b>",
-                                _ui.client_settings_markup(muted, len(self.accounts_view(uid))) if _ui else back_markup(),
+                mode = rec.get("alert_mode", "all")
+                await self.send(f"<b>⚙️ الإعدادات</b>\nتنبيهاتك: {ALERT_MODE_LABELS.get(mode, mode)}",
+                                _ui.client_settings_markup(muted, len(self.accounts_view(uid)), mode) if _ui else back_markup(),
                                 chat_id=uid)
                 return
             if data == "recent" and (is_owner or is_active(rec)):
@@ -1887,10 +1964,14 @@ class SimpleBot:
                 return
             if data == "health" and is_owner:
                 up = int((time.time() - self.started_at) // 60)
+                _today = self.stats.get(time.strftime("%F"), {})
+                _avg_ms = round(_today.get("ms_sum", 0) / max(_today.get("processed", 1), 1), 2)
                 await self.send(f"<b>📡 صحة النظام</b>\nالحسابات: {self.connected}/{max(self.total_accounts(),1)}\n"
                                 f"المراقبة: {'متوقفة' if self.paused else 'تعمل'}\nمدة التشغيل: {up} دقيقة\n"
                                 f"صندوق الصادر: {len(self.outbox)} | حد الإرسال: {self.settings['min_score']}/100\n"
-                                f"المعالجة المعلقة: {len(self.ledger.pending()) if self.ledger else 0} | "
+                                f"معالجة اليوم: {_today.get('processed', 0)} رسالة · متوسط {_avg_ms}ms\n"
+                                f"سجل المعالجة: {len(self.ledger.items) if self.ledger else 0} | "
+                                f"معلقة: {len(self.ledger.pending()) if self.ledger else 0} | "
                                 f"فشل نهائي: {len(self.ledger.dead()) if self.ledger else 0}",
                                 back_markup("admin"))
                 return
@@ -2345,14 +2426,21 @@ class SimpleBot:
         if result["label"] not in ("confirmed", "probable"):
             record_candidate(text, result)
             record_stat(self.stats, result, ms); self._stats_dirty += 1
+            if self.health: self.health.done()
             return
         if int(result.get("score", 0)) < int(self.settings.get("min_score", 50)):
             record_candidate(text, result)
             record_stat(self.stats, result, ms); self._stats_dirty += 1
+            if self.health: self.health.done()
             return
         if result["label"] == "probable" and not self.settings.get("probable_alerts", True):
             record_candidate(text, result)
             record_stat(self.stats, result, ms); self._stats_dirty += 1
+            if self.health: self.health.done()
+            return
+        if not alert_mode_allows(rec, result, custom):
+            record_stat(self.stats, result, ms); self._stats_dirty += 1
+            if self.health: self.health.done()
             return
         dup = (_p3.dedup_decision(self.dedup, uid, normalize(text), result.get("service",""),
                                    int(self.settings.get("dedup_hours", 48)),
@@ -2362,6 +2450,7 @@ class SimpleBot:
         if dup_reason:
             record_stat(self.stats, result, ms, duplicate=True); self._stats_dirty += 1
             log.info("تنبيه مكرر مُنع: %s", dup_reason)
+            if self.health: self.health.done()
             return
         record_candidate(text, result)
         key = (uid, event.chat_id, event.id)
@@ -2382,7 +2471,12 @@ class SimpleBot:
         cid = str(event.chat_id)
         if cid.startswith("-100"):
             link_url = f"https://t.me/c/{cid[4:]}/{event.id}"
-        alert = format_alert(result, text, group, who, link_url)
+        when = ""
+        try:
+            when = event.date.astimezone().strftime("%H:%M")
+        except Exception:
+            pass
+        alert = format_alert(result, text, group, who, link_url, when=when)
         day = time.strftime("%F")
         if rec.get("day") != day:
             rec["day"], rec["alerts"] = day, 0

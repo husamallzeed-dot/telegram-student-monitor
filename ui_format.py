@@ -164,6 +164,8 @@ def format_opportunity(result: dict, text: str, group: str = "", who: str = "",
         meta.append(f"المصدر: {_bdi(group)}")
     if who:
         meta.append(f"المرسل: {_bdi(who)}")
+    if when:
+        meta.append(f"الوقت: {esc(when)}")
     if meta:
         lines.append(RLM + " · ".join(meta))
     return clamp_message("\n".join(lines))
@@ -363,8 +365,13 @@ def phrases_markup() -> dict:
                                  [_btn("↩ رجوع", "home")]]}
 
 
-def client_settings_markup(muted: bool = False, linked_count: int = 0) -> dict:
+_MODE_LABELS = {"all": "🎯 كل الفرص", "strong": "💪 القوية فقط",
+                "urgent": "🔴 العاجلة فقط"}
+
+def client_settings_markup(muted: bool = False, linked_count: int = 0,
+                           alert_mode: str = "all") -> dict:
     return {"inline_keyboard": [
+        [_btn(_MODE_LABELS.get(alert_mode, _MODE_LABELS["all"]), "alertmode", "primary")],
         [_btn("🔔 الكتم ●━━ مفعّل" if muted else "🔕 الكتم ━━● موقف", "mute")],
         [_btn("✍️ جملي", "myphrases"),
          _btn(f"👤 حساباتي ({linked_count} من 5)", "account")],

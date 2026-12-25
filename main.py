@@ -1695,6 +1695,19 @@ class SimpleBot:
             pass
         return list(reversed(items[-5:]))
 
+    def learning_summary(self) -> dict:
+        """ملخص تعلّم آمن للإدارة: عدّادات فقط بلا نصوص، والاقتراحات للمراجعة لا تُطبق تلقائيًا."""
+        ok = no = cand = 0
+        try:
+            for line in FEEDBACK_FILE.read_text(encoding="utf-8").splitlines()[-2000:]:
+                d = json.loads(line)
+                if d.get("verdict") in ("ok", "important"): ok += 1
+                elif d.get("verdict") in ("no", "ad", "wrong", "unrelated"): no += 1
+        except Exception: pass
+        try: cand = len(CANDIDATES_FILE.read_text(encoding="utf-8").splitlines())
+        except Exception: pass
+        return {"ok": ok, "no": no, "candidates": cand}
+
     def home_markup(self, uid: str, is_owner: bool) -> dict:
         base = menu_markup(self.paused) if is_owner else client_menu(self.rec(uid))
         if self.owner_claim_hash and self.role(uid) != "owner":
@@ -1712,7 +1725,16 @@ class SimpleBot:
                    "muted": rec.get("muted_until", 0) > time.time(),
                    "alerts": self.stats.get(time.strftime("%F"), {}).get("alerts", 0)
                    if is_owner else (rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0),
-                   "recent": [[a, b, str(c)[:80]] for a, b, c in self.recent_items(uid, is_owner)]}
+                   "recent": [[a, b, str(c)[:80]] for a, b, c in self.recent_items(uid, is_owner)],
+                   "v": 6, "role": self.role(uid),
+                   "alert_mode": rec.get("alert_mode", "all"),
+                   "phrases": len(rec.get("phrases", []) or []),
+                   "accounts_list": [[slot, label, bool(conn)]
+                                     for slot, label, conn in self.accounts_view(uid)],
+                   "connected": self.connected if is_owner else None,
+                   "total": max(self.total_accounts(), 1) if is_owner else None,
+                   "learning": self.learning_summary() if is_owner else None,
+                   "owner_pending": bool(self.owner_claim_hash)}
         d = base64.urlsafe_b64encode(
             json.dumps(payload, ensure_ascii=False).encode()).decode().rstrip("=")
         sep = "&" if "?" in url else "?"
@@ -1744,7 +1766,8 @@ class SimpleBot:
             action = {"settings": "settings" if is_owner else "csettings",
                       "phrases": "myphrases"}.get(action, action)
             if action in ("recent", "account", "csettings", "settings", "myphrases",
-                          "mute", "link", "reqact", "admin", "report", "home"):
+                          "mute", "link", "reqact", "admin", "report", "home",
+                          "alertmode", "review", "health", "clients"):
                 cb = {"data": action, "id": "", "from": frm, "message": msg}
                 upd = {**upd, "callback_query": cb}
                 msg = {}

@@ -253,24 +253,37 @@ def format_status(connected: int, total: int, paused: bool, alerts_today: int = 
 
 
 def format_client_status(active: bool, days_left: int = 0, linked: bool = False,
-                         alerts_today: int = 0, muted: bool = False) -> str:
+                         alerts_today: int = 0, muted: bool = False,
+                         linked_count: int | None = None) -> str:
     if not active:
         return (f"{RLM}👋 <b>أهلًا بك</b>\n"
                 f"{RLM}اشتراكك غير مفعّل بعد. اطلب التفعيل ونبدأ مراقبة الفرص لك.")
     mute = " · الكتم مفعّل ساعة" if muted else ""
-    link = "حسابك مربوط" if linked else "حسابك غير مربوط بعد"
+    n = linked_count if linked_count is not None else (1 if linked else 0)
+    link = f"حساباتك المربوطة: {n} من 5" if n else "لا حسابات مربوطة بعد"
     return (f"{RLM}🟢 <b>خدمتك تعمل الآن</b>\n"
             f"{RLM}نراقب الفرص المناسبة لك ونرسلها فور ظهورها.\n"
             f"{RLM}الاشتراك {bar(days_left, 30)} باقي {days_left} يومًا\n"
             f"{RLM}{link} · تنبيهات اليوم: {alerts_today}{mute}")
 
 
-def format_account(active: bool, days_left: int = 0, linked: bool = False) -> str:
+def format_account(active: bool, days_left: int = 0, linked: bool = False,
+                   accounts: list | None = None) -> str:
+    """accounts: [(slot, label, connected)] حتى 5 حسابات للمشترك."""
     if not active:
-        return f"{RLM}👤 <b>حسابي</b>\n{RLM}الاشتراك غير مفعّل بعد."
-    return (f"{RLM}👤 <b>حسابي</b>\n"
-            f"{RLM}{'🟢 مربوط' if linked else '🟡 غير مربوط'} · الاشتراك مفعّل\n"
-            f"{RLM}المدة {bar(days_left, 30)} باقي {days_left} يومًا")
+        return f"{RLM}👤 <b>حساباتي</b>\n{RLM}الاشتراك غير مفعّل بعد."
+    rows = accounts or ([(1, "حساب مربوط", True)] if linked else [])
+    lines = [f"{RLM}👤 <b>حساباتي</b> · {len(rows)} من 5",
+             f"{RLM}الاشتراك مفعّل · المدة {bar(days_left, 30)} باقي {days_left} يومًا", ""]
+    if rows:
+        for slot, label, connected in rows[:5]:
+            lines.append(f"{RLM}{'🟢' if connected else '🟡'} {slot}. {_bdi(label)}"
+                         f"{'' if connected else ' · غير متصل الآن'}")
+    else:
+        lines.append(f"{RLM}لا حسابات مربوطة بعد. اربط أول رقم لبدء المراقبة.")
+    if len(rows) < 5:
+        lines.append(f"{RLM}تقدر تربط {5 - len(rows)} حسابات إضافية.")
+    return clamp_message("\n".join(lines))
 
 
 def format_accounts(owner_connected: bool, clients: list) -> str:
@@ -280,7 +293,8 @@ def format_accounts(owner_connected: bool, clients: list) -> str:
     if clients:
         lines.append(f"{RLM}<b>العملاء</b>")
         for name, active, days, linked in clients:
-            state = (f"مفعّل · باقي {days} يومًا · {'مربوط' if linked else 'غير مربوط'}"
+            count = linked if isinstance(linked, int) else (1 if linked else 0)
+            state = (f"مفعّل · باقي {days} يومًا · حسابات {count} من 5"
                      if active else "غير مفعّل")
             lines.append(f"{RLM}• {_bdi(name)} — {state}")
     else:
@@ -333,9 +347,15 @@ def confirm_pause_markup() -> dict:
                                   _btn("إلغاء", "home")]]}
 
 
-def account_markup() -> dict:
-    return {"inline_keyboard": [[_btn("🔗 ربط حسابي", "link", "primary")],
-                                 [_btn("↩ رجوع", "home")]]}
+def account_markup(accounts: list | None = None, can_add: bool = True) -> dict:
+    """أزرار حسابات المشترك: إضافة حتى 5 وفصل كل حساب على حدة."""
+    rows = []
+    if can_add:
+        rows.append([_btn("＋ ربط رقم جديد", "link", "primary")])
+    for slot, label, _connected in (accounts or [])[:5]:
+        rows.append([_btn(f"فصل {slot}. {clip(label, 28)}", f"unlink:{slot}", "danger")])
+    rows.append([_btn("↩ رجوع", "home")])
+    return {"inline_keyboard": rows}
 
 
 def phrases_markup() -> dict:
@@ -343,10 +363,11 @@ def phrases_markup() -> dict:
                                  [_btn("↩ رجوع", "home")]]}
 
 
-def client_settings_markup(muted: bool = False) -> dict:
+def client_settings_markup(muted: bool = False, linked_count: int = 0) -> dict:
     return {"inline_keyboard": [
         [_btn("🔔 الكتم ●━━ مفعّل" if muted else "🔕 الكتم ━━● موقف", "mute")],
-        [_btn("✍️ جملي", "myphrases"), _btn("🔗 ربط حسابي", "link")],
+        [_btn("✍️ جملي", "myphrases"),
+         _btn(f"👤 حساباتي ({linked_count} من 5)", "account")],
         [_btn("↩ رجوع", "home")]]}
 
 

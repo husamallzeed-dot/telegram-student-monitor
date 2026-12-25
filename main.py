@@ -1062,6 +1062,79 @@ def phrase_match(text: str, phrases: list) -> bool:
 def is_active(rec: dict) -> bool:
     return bool(rec and rec.get("expires",0) > time.time())
 
+MAX_ACCOUNTS_PER_CLIENT = 5
+
+def mask_phone(phone: str) -> str:
+    """عرض الرقم مخفيًا جزئيًا؛ لا نحفظ الرقم الكامل في clients.json."""
+    d = re.sub(r"\D", "", phone or "")
+    if len(d) < 7:
+        return "رقم مربوط"
+    return f"+{d[:3]}•••{d[-4:]}"
+
+def phone_hash(phone: str) -> str:
+    return hashlib.sha256(re.sub(r"\D", "", phone or "").encode()).hexdigest()
+
+def account_records(rec: dict, legacy_exists: bool = False) -> list[dict]:
+    """حسابات المشترك (حتى 5)؛ الحساب القديم client_<uid> هو الخانة 1."""
+    out, seen = [], set()
+    for item in (rec or {}).get("accounts") or []:
+        try:
+            slot = int(item.get("slot", 0))
+        except Exception:
+            continue
+        if 1 <= slot <= MAX_ACCOUNTS_PER_CLIENT and slot not in seen:
+            seen.add(slot)
+            out.append({**item, "slot": slot})
+    if legacy_exists and 1 not in seen and len(out) < MAX_ACCOUNTS_PER_CLIENT:
+        out.append({"slot": 1, "label": "حساب مربوط", "legacy": True})
+    return sorted(out, key=lambda x: x["slot"])[:MAX_ACCOUNTS_PER_CLIENT]
+
+def can_add_account(rec: dict, legacy_exists: bool = False) -> bool:
+    return len(account_records(rec, legacy_exists)) < MAX_ACCOUNTS_PER_CLIENT
+
+def next_account_slot(rec: dict, legacy_exists: bool = False) -> int | None:
+    used = {x["slot"] for x in account_records(rec, legacy_exists)}
+    for slot in range(1, MAX_ACCOUNTS_PER_CLIENT + 1):
+        if slot not in used:
+            return slot
+    return None
+
+def add_account_record(rec: dict, slot: int, phone: str = "", tg_id=None,
+                       name: str = "", username: str = "") -> bool:
+    """إضافة/تحديث خانة واحدة مع فرض حد 5 ومنع تكرار الحساب نفسه."""
+    rows = account_records(rec, legacy_exists=(slot == 1 and not rec.get("accounts")))
+    if slot not in {x["slot"] for x in rows} and len(rows) >= MAX_ACCOUNTS_PER_CLIENT:
+        return False
+    if tg_id and any(str(x.get("tg_id")) == str(tg_id) and x["slot"] != slot for x in rows):
+        return False
+    label = name or (("@" + username) if username else mask_phone(phone))
+    if username and name:
+        label = f"{name} (@{username})"
+    entry = {"slot": int(slot), "label": label[:80],
+             "phone_masked": mask_phone(phone) if phone else "",
+             "phone_hash": phone_hash(phone) if phone else "",
+             "tg_id": str(tg_id or ""), "username": username or "",
+             "linked_at": int(time.time())}
+    rows = [x for x in rows if x["slot"] != slot] + [entry]
+    rec["accounts"] = sorted(rows, key=lambda x: x["slot"])[:MAX_ACCOUNTS_PER_CLIENT]
+    return True
+
+def slot_connected(clients: dict, slot: int) -> bool:
+    c = (clients or {}).get(int(slot))
+    try:
+        return bool(c and c.is_connected())
+    except Exception:
+        return False
+
+def remove_account_record(rec: dict, slot: int) -> bool:
+    rows = account_records(rec)
+    kept = [x for x in rows if x["slot"] != int(slot)]
+    if len(kept) == len(rows):
+        return False
+    rec["accounts"] = kept
+    return True
+
+
 def load_paused() -> bool:
     try:
         return bool(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("paused"))
@@ -1295,7 +1368,8 @@ class SimpleBot:
         self.miniapp_url = os.getenv("MINIAPP_URL", "").strip()
         self.paused = load_paused()
         self.clients: list = []
-        self.by_user: dict[str, object] = {}
+        self.by_user: dict[str, dict[int, object]] = {}  # uid -> {slot: client} حتى 5
+        self._account_tasks: dict[tuple[str, int], object] = {}
         self.store: dict = load_clients()
         self.flow: dict[str, dict] = {}
         self.connected = 0
@@ -1421,10 +1495,70 @@ class SimpleBot:
     def phrases_for(self, uid: str) -> list:
         return self.rec(uid).get("phrases", [])
 
+    def user_clients(self, uid: str) -> dict:
+        return self.by_user.get(str(uid), {})
+
+    def has_linked(self, uid: str) -> bool:
+        return bool(self.user_clients(uid))
+
+    def linked_count(self, uid: str) -> int:
+        return len(self.user_clients(uid))
+
+    def total_accounts(self) -> int:
+        return sum(len(v) for v in self.by_user.values())
+
+    def account_path(self, uid: str, slot: int) -> Path:
+        slot = int(slot)
+        if slot == 1:
+            return ROOT / "accounts" / f"client_{uid}.session"
+        return ROOT / "accounts" / f"client_{uid}_{slot}.session"
+
+    def legacy_exists(self, uid: str) -> bool:
+        return self.account_path(uid, 1).exists()
+
+    def accounts_view(self, uid: str) -> list:
+        """[(slot, label, connected)] للعرض، شاملًا الحساب القديم."""
+        rec = self.rec(uid)
+        connected = self.user_clients(uid)
+        rows = account_records(rec, self.legacy_exists(uid))
+        known = {x["slot"] for x in rows}
+        for slot in connected:
+            if slot not in known:
+                rows.append({"slot": slot, "label": "حساب مربوط"})
+        return [(x["slot"], x.get("phone_masked") or x.get("label") or "حساب مربوط",
+                 slot_connected(connected, x["slot"]))
+                for x in sorted(rows, key=lambda z: z["slot"])[:MAX_ACCOUNTS_PER_CLIENT]]
+
+    async def detach_client(self, uid: str, slot: int, delete_session: bool = False) -> bool:
+        uid, slot = str(uid), int(slot)
+        client = self.user_clients(uid).pop(slot, None)
+        if uid in self.by_user and not self.by_user[uid]:
+            self.by_user.pop(uid, None)
+        task = self._account_tasks.pop((uid, slot), None)
+        if task is not None and not task.done():
+            task.cancel()
+        if client is not None:
+            if client in self.clients:
+                self.clients.remove(client)
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        if delete_session:
+            base = self.account_path(uid, slot)
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                try:
+                    Path(str(base) + suffix).unlink(missing_ok=True)
+                except Exception:
+                    pass
+        self.connected = sum(1 for c in self.clients if c.is_connected())
+        write_status(self.connected, max(self.total_accounts(), 1), self.paused)
+        return client is not None
+
     def home_text(self, uid: str, is_owner: bool) -> str:
         if is_owner:
             today = self.stats.get(time.strftime("%F"), {}).get("alerts", 0)
-            return status_text(self.connected, max(len(self.by_user), 1), self.paused, today)
+            return status_text(self.connected, max(self.total_accounts(), 1), self.paused, today)
         return self.client_status(uid)
 
     def recent_items(self, uid: str, is_owner: bool) -> list:
@@ -1446,7 +1580,8 @@ class SimpleBot:
         rec = self.rec(uid)
         payload = {"known": True, "active": True if is_owner else is_active(rec),
                    "days": 30 if is_owner else max(0, int((rec.get("expires", 0) - time.time()) // 86400)),
-                   "linked": uid in self.by_user, "paused": self.paused,
+                   "linked": self.has_linked(uid), "accounts": self.linked_count(uid),
+                   "accounts_max": MAX_ACCOUNTS_PER_CLIENT, "paused": self.paused,
                    "muted": rec.get("muted_until", 0) > time.time(),
                    "alerts": self.stats.get(time.strftime("%F"), {}).get("alerts", 0)
                    if is_owner else (rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0),
@@ -1603,10 +1738,10 @@ class SimpleBot:
                         continue
                     left = max(0, int((r.get("expires", 0) - time.time()) // 86400))
                     clients.append((r.get("name", "عميل"), is_active(r), left,
-                                    cid in self.by_user))
-                txt = (_ui.format_accounts(str(self.owner_id) in self.by_user, clients)
+                                    self.linked_count(cid)))
+                txt = (_ui.format_accounts(self.has_linked(str(self.owner_id)), clients)
                        if _ui else "<b>الحسابات</b>")
-                await self.send(txt, _ui.account_markup() if _ui else back_markup())
+                await self.send(txt, back_markup())
                 return
             if data == "addphrase" and (is_owner or is_active(rec)):
                 self.flow[uid] = {"step": "phrase"}
@@ -1620,8 +1755,16 @@ class SimpleBot:
                                 _ui.phrases_markup() if _ui else back_markup(), chat_id=uid)
                 return
             if data == "link" and (is_owner or is_active(rec)):
-                self.flow[uid] = {"step": "phone"}
-                await self.send("اكتب رقم هاتف حسابك بصيغة دولية، مثال: +9665xxxxxxxx", chat_id=uid)
+                if not is_owner:
+                    slot = next_account_slot(rec, self.legacy_exists(uid))
+                    if slot is None:
+                        await self.send("<b>وصلت للحد الأقصى</b>\nعندك 5 حسابات مربوطة. افصل حسابًا من «حساباتي» قبل إضافة رقم جديد.",
+                                        back_markup("account"), chat_id=uid); return
+                    self.flow[uid] = {"step": "phone", "slot": slot}
+                    await self.send(f"ربط الحساب {slot} من 5\nاكتب رقم هاتف الحساب بصيغة دولية، مثال: +9665xxxxxxxx", chat_id=uid)
+                else:
+                    self.flow[uid] = {"step": "phone", "slot": 1}
+                    await self.send("اكتب رقم هاتف حسابك بصيغة دولية، مثال: +9665xxxxxxxx", chat_id=uid)
                 return
             if data == "mute" and is_active(rec):
                 rec["muted_until"] = 0 if rec.get("muted_until", 0) > time.time() else int(time.time()) + 3600
@@ -1634,14 +1777,39 @@ class SimpleBot:
                 return
             if data == "account" and not is_owner:
                 left = max(0, int((rec.get("expires", 0) - time.time()) // 86400))
-                txt = (_ui.format_account(is_active(rec), left, uid in self.by_user)
-                       if _ui else "<b>حسابي</b>")
-                await self.send(txt, _ui.account_markup() if _ui else back_markup(), chat_id=uid)
+                view = self.accounts_view(uid)
+                txt = (_ui.format_account(is_active(rec), left, bool(view), view)
+                       if _ui else "<b>حساباتي</b>")
+                markup = (_ui.account_markup(view, can_add=is_active(rec) and len(view) < MAX_ACCOUNTS_PER_CLIENT)
+                          if _ui else back_markup())
+                await self.send(txt, markup, chat_id=uid)
+                return
+            if data.startswith("unlink:") and not is_owner and is_active(rec):
+                slot = int(data.split(":", 1)[1])
+                view = dict((x[0], x[1]) for x in self.accounts_view(uid))
+                if slot not in view:
+                    await self.send("هذا الحساب غير مربوط.", back_markup("account"), chat_id=uid); return
+                await self.send(f"<b>فصل الحساب {slot}؟</b>\n{html.escape(view[slot])}\nستتوقف مراقبة هذا الرقم فقط.",
+                                {"inline_keyboard": [[
+                                    {"text": "✓ فصل الحساب", "callback_data": f"unlinkc:{slot}", "style": "danger"},
+                                    {"text": "إلغاء", "callback_data": "account"}]]}, chat_id=uid)
+                return
+            if data.startswith("unlinkc:") and not is_owner and is_active(rec):
+                slot = int(data.split(":", 1)[1])
+                await self.detach_client(uid, slot, delete_session=True)
+                remove_account_record(rec, slot)
+                save_clients(self.store)
+                view = self.accounts_view(uid)
+                left = max(0, int((rec.get("expires", 0) - time.time()) // 86400))
+                txt = (_ui.format_account(True, left, bool(view), view) if _ui else "تم فصل الحساب ✅")
+                markup = (_ui.account_markup(view, can_add=len(view) < MAX_ACCOUNTS_PER_CLIENT)
+                          if _ui else back_markup())
+                await self.send("تم فصل الحساب ✅\n" + txt, markup, chat_id=uid)
                 return
             if data == "csettings" and not is_owner:
                 muted = rec.get("muted_until", 0) > time.time()
                 await self.send("<b>⚙️ الإعدادات</b>",
-                                _ui.client_settings_markup(muted) if _ui else back_markup(),
+                                _ui.client_settings_markup(muted, len(self.accounts_view(uid))) if _ui else back_markup(),
                                 chat_id=uid)
                 return
             if data == "recent" and (is_owner or is_active(rec)):
@@ -1651,7 +1819,7 @@ class SimpleBot:
                 return
             if data == "health" and is_owner:
                 up = int((time.time() - self.started_at) // 60)
-                await self.send(f"<b>📡 صحة النظام</b>\nالحسابات: {self.connected}/{max(len(self.by_user),1)}\n"
+                await self.send(f"<b>📡 صحة النظام</b>\nالحسابات: {self.connected}/{max(self.total_accounts(),1)}\n"
                                 f"المراقبة: {'متوقفة' if self.paused else 'تعمل'}\nمدة التشغيل: {up} دقيقة\n"
                                 f"صندوق الصادر: {len(self.outbox)} | حد الإرسال: {self.settings['min_score']}/100\n"
                                 f"المعالجة المعلقة: {len(self.ledger.pending()) if self.ledger else 0} | "
@@ -1665,7 +1833,7 @@ class SimpleBot:
             if data == "toggle" and is_owner:
                 self.paused = not self.paused
                 save_paused(self.paused)
-                write_status(self.connected, len(self.clients), self.paused)
+                write_status(self.connected, max(self.total_accounts(), 1), self.paused)
             if data == "test" and (is_owner or is_active(rec)):
                 await self.send("<b>تنبيه تجريبي</b>\nالبوت يرسل التنبيهات بشكل صحيح.",
                                 back_markup(), chat_id=uid)
@@ -1709,11 +1877,11 @@ class SimpleBot:
                     await self.send("اكتب رقمًا، مثال: /threshold 60", back_markup("admin"))
             elif cmd == "/pause" and is_owner:
                 self.paused = True; save_paused(True)
-                write_status(self.connected, len(self.clients), self.paused)
+                write_status(self.connected, max(self.total_accounts(), 1), self.paused)
                 await self.send(self.home_text(uid, True), self.home_markup(uid, True))
             elif cmd == "/resume" and is_owner:
                 self.paused = False; save_paused(False)
-                write_status(self.connected, len(self.clients), self.paused)
+                write_status(self.connected, max(self.total_accounts(), 1), self.paused)
                 await self.send(self.home_text(uid, True), self.home_markup(uid, True))
             elif cmd == "/recent" and (is_owner or is_active(rec)):
                 items = self.recent_items(uid, is_owner)
@@ -1721,7 +1889,7 @@ class SimpleBot:
                                 back_markup(), chat_id=uid)
             elif cmd == "/health" and is_owner:
                 up = int((time.time() - self.started_at) // 60)
-                await self.send(f"<b>صحة النظام</b>\nالحسابات: {self.connected}/{max(len(self.by_user),1)}\n"
+                await self.send(f"<b>صحة النظام</b>\nالحسابات: {self.connected}/{max(self.total_accounts(),1)}\n"
                                 f"المراقبة: {'متوقفة' if self.paused else 'تعمل'}\nمدة التشغيل: {up} دقيقة\n"
                                 f"صندوق الصادر: {len(self.outbox)} | حد الإرسال: {self.settings['min_score']}/100\n"
                                 f"المعالجة المعلقة: {len(self.ledger.pending()) if self.ledger else 0} | "
@@ -1740,8 +1908,9 @@ class SimpleBot:
             left = max(0, int((rec.get("expires", 0) - time.time()) // 86400))
             today = rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0
             return _ui.safe(lambda: _ui.format_client_status(
-                is_active(rec), left, uid in self.by_user, today,
-                rec.get("muted_until", 0) > time.time()))
+                is_active(rec), left, self.has_linked(uid), today,
+                rec.get("muted_until", 0) > time.time(),
+                linked_count=len(self.accounts_view(uid))))
         return "<b>مراقبة المجموعات</b>"
 
     async def handle_flow(self, uid: str, text: str, msg: dict, is_owner: bool) -> None:
@@ -1762,38 +1931,96 @@ class SimpleBot:
             phone = re.sub(r"[^+0-9]", "", text)
             if len(phone) < 9:
                 await self.send("الرقم غير صحيح، اكتبه بصيغة دولية.", chat_id=uid); return
+            slot = int(flow.get("slot", 1))
+            if not is_owner:
+                if slot != next_account_slot(rec, self.legacy_exists(uid)):
+                    self.flow.pop(uid, None)
+                    await self.send("تغيّرت حساباتك أو وصلت لحد 5 حسابات. افتح «حساباتي» وجرّب من جديد.",
+                                    back_markup("account"), chat_id=uid); return
+                if any(x.get("phone_hash") == phone_hash(phone)
+                       for x in account_records(rec, self.legacy_exists(uid))):
+                    self.flow.pop(uid, None)
+                    await self.send("هذا الرقم مربوط عندك من قبل.", back_markup("account"), chat_id=uid); return
             try:
-                client = self.make_client((ROOT / f"{os.getenv('SESSION_NAME','student_monitor')}.session") if is_owner else (ROOT / "accounts" / f"client_{uid}.session"))
+                path = ((ROOT / f"{os.getenv('SESSION_NAME','student_monitor')}.session")
+                        if is_owner else self.account_path(uid, slot))
+                client = self.make_client(path)
                 await asyncio.wait_for(client.connect(), timeout=45)
+                if await client.is_user_authorized():
+                    # جلسة خانة فارغة قديمة: لا نعيد استخدامها لحساب آخر
+                    await client.disconnect()
+                    if not is_owner:
+                        for suffix in ("", "-journal", "-wal", "-shm"):
+                            Path(str(path) + suffix).unlink(missing_ok=True)
+                        client = self.make_client(path)
+                        await asyncio.wait_for(client.connect(), timeout=45)
+                    else:
+                        self.flow.pop(uid, None)
+                        await self.attach_client(uid, client, slot)
+                        await self.send("<b>حسابك مربوط من قبل ✅</b>", client_menu(rec), chat_id=uid); return
                 sent = await client.send_code_request(phone)
                 flow.update(step="code", phone=phone, hash=sent.phone_code_hash, client=client)
-                await self.send("وصلك رمز في Telegram، اكتبه هنا.", chat_id=uid)
+                await self.send("وصلك رمز في Telegram، اكتبه هنا داخل البوت فقط.", chat_id=uid)
             except Exception as exc:
                 self.flow.pop(uid, None)
-                await self.send(f"تعذّر إرسال الرمز ({type(exc).__name__}). جرّب «ربط حسابي» من جديد.",
+                await self.send(f"تعذّر إرسال الرمز ({type(exc).__name__}). جرّب «ربط رقم جديد» من جديد.",
                                 client_menu(rec), chat_id=uid)
             return
         if flow["step"] in ("code", "password"):
             client = flow["client"]
+            slot = int(flow.get("slot", 1))
             try:
+                await self.delete_msg(uid, msg.get("message_id"))
                 if flow["step"] == "code":
                     await client.sign_in(flow["phone"], text.replace(" ", ""),
                                          phone_code_hash=flow["hash"])
                 else:
-                    await self.delete_msg(uid, msg.get("message_id"))
                     await client.sign_in(password=text)
             except Exception as exc:
                 if type(exc).__name__ == "SessionPasswordNeededError":
                     flow["step"] = "password"
-                    await self.send("حسابك فيه تحقق بخطوتين. اكتب كلمة المرور هنا وستُحذف رسالتك فورًا.",
+                    await self.send("حسابك فيه تحقق بخطوتين. اكتب كلمة المرور هنا داخل البوت وستُحذف رسالتك فورًا.",
                                     chat_id=uid); return
                 self.flow.pop(uid, None)
+                try: await client.disconnect()
+                except Exception: pass
                 await self.send(f"لم يكتمل الربط ({type(exc).__name__}). جرّب من جديد.",
                                 client_menu(rec), chat_id=uid); return
             self.flow.pop(uid, None)
-            await self.attach_client(uid, client)
-            await self.send("<b>تم ربط حسابك ✅</b>\nالمراقبة تعمل الآن على مجموعاتك.",
-                            client_menu(rec), chat_id=uid)
+            if is_owner:
+                await self.attach_client(uid, client, slot)
+                await self.send("<b>تم ربط حسابك ✅</b>\nالمراقبة تعمل الآن على مجموعاتك.",
+                                client_menu(rec), chat_id=uid); return
+            me = await client.get_me()
+            tg_id = str(getattr(me, "id", "") or "")
+            duplicate = (tg_id == str(self.owner_id) or any(
+                str(x.get("tg_id")) == tg_id
+                for other_uid, other in self.store.items()
+                for x in account_records(other, self.legacy_exists(other_uid))))
+            if not duplicate:
+                for other_client in list(self.clients):
+                    try:
+                        if str(getattr(await other_client.get_me(), "id", "")) == tg_id:
+                            duplicate = True; break
+                    except Exception:
+                        pass
+            if duplicate or not add_account_record(
+                    rec, slot, flow.get("phone", ""), tg_id,
+                    " ".join(filter(None, [getattr(me, "first_name", ""),
+                                           getattr(me, "last_name", "")])),
+                    getattr(me, "username", "") or ""):
+                try: await client.disconnect()
+                except Exception: pass
+                path = self.account_path(uid, slot)
+                for suffix in ("", "-journal", "-wal", "-shm"):
+                    Path(str(path) + suffix).unlink(missing_ok=True)
+                await self.send("هذا الحساب مربوط من قبل، أو وصلت لحد 5 حسابات.",
+                                back_markup("account"), chat_id=uid); return
+            save_clients(self.store)
+            await self.attach_client(uid, client, slot)
+            count = len(account_records(rec, self.legacy_exists(uid)))
+            await self.send(f"<b>تم ربط الحساب {slot} ✅</b>\nحساباتك المربوطة: {count} من 5، والمراقبة تعمل عليها.",
+                            back_markup("account"), chat_id=uid)
 
     async def delete_msg(self, chat_id: str, message_id) -> None:
         try:
@@ -1842,14 +2069,15 @@ class SimpleBot:
         task = asyncio.create_task(runner())
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        return task
 
-    async def attach_client(self, uid: str, client) -> None:
+    async def attach_client(self, uid: str, client, slot: int = 1) -> None:
         from telethon import events
-        old = self.by_user.get(uid)
+        uid, slot = str(uid), int(slot)
+        old = self.user_clients(uid).get(slot)
         if old is not None and old is not client:
-            try: await old.disconnect()
-            except Exception: pass
-        self.by_user[uid] = client
+            await self.detach_client(uid, slot)
+        self.by_user.setdefault(uid, {})[slot] = client
         if client not in self.clients:
             self.clients.append(client)
         if not getattr(client, "_handlers_attached", False):
@@ -1862,17 +2090,17 @@ class SimpleBot:
             if not c.is_connected():
                 await asyncio.wait_for(c.connect(), timeout=45)
             await c.run_until_disconnected()
-        self._spawn_supervised(f"client-{uid}", _run_client)
-        # التقاط ما فات أثناء الانقطاع (الجهاز يُستبدل دوريًا) بدل ضياعه
+        self._account_tasks[(uid, slot)] = self._spawn_supervised(
+            f"client-{uid}-{slot}", _run_client)
         async def _catch_up():
             try:
-                await client.get_dialogs(limit=300)  # تعبئة ذاكرة القنوات قبل الالتقاط
+                await client.get_dialogs(limit=300)
                 await client.catch_up()
             except Exception as exc:
                 log.warning("catch_up فشل: %s", type(exc).__name__)
         asyncio.create_task(_catch_up())
-        self.connected = len(self.by_user)
-        write_status(self.connected, max(len(self.by_user),1), self.paused)
+        self.connected = sum(1 for c in self.clients if c.is_connected())
+        write_status(self.connected, max(self.total_accounts(), 1), self.paused)
 
     async def _connect_one(self, path: Path, uid: str | None = None):
         client = self.make_client(path)
@@ -1897,28 +2125,45 @@ class SimpleBot:
 
     async def connect_accounts(self) -> None:
         owner_paths = self.session_paths()
-        jobs = [(str(self.owner_id or "owner"), owner_paths[0])] if owner_paths else []
+        jobs = [(str(self.owner_id or "owner"), 1, owner_paths[0])] if owner_paths else []
         for uid, rec in self.store.items():
             if uid != str(self.owner_id) and is_active(rec):
-                path = ROOT / "accounts" / f"client_{uid}.session"
-                if path.exists():
-                    jobs.append((uid, path))
-        async def one(uid, path):
-            existing = self.by_user.get(uid)
+                for row in account_records(rec, self.legacy_exists(uid)):
+                    path = self.account_path(uid, row["slot"])
+                    if path.exists():
+                        jobs.append((uid, row["slot"], path))
+        async def one(uid, slot, path):
+            existing = self.user_clients(uid).get(slot)
             if existing is not None and existing.is_connected():
                 return existing
             if existing is not None:
-                try: await existing.disconnect()
-                except Exception: pass
-                self.by_user.pop(uid, None)
-                if existing in self.clients: self.clients.remove(existing)
+                await self.detach_client(uid, slot)
             client = await self._connect_one(path, uid)
             if client is not None:
                 real_uid = str(self.owner_id) if uid == "owner" else uid
-                await self.attach_client(real_uid, client)
+                if real_uid != str(self.owner_id):
+                    # تعبئة بيانات الحساب القديم/المربوط دون حفظ رقم كامل
+                    try:
+                        me = await client.get_me()
+                        rec = self.rec(real_uid)
+                        rows = account_records(rec, self.legacy_exists(real_uid))
+                        old = next((x for x in rows if x["slot"] == slot), {})
+                        if add_account_record(
+                                rec, slot, "", getattr(me, "id", ""),
+                                " ".join(filter(None, [getattr(me, "first_name", ""),
+                                                       getattr(me, "last_name", "")])),
+                                getattr(me, "username", "") or ""):
+                            for row in rec["accounts"]:
+                                if row["slot"] == slot:
+                                    row["phone_masked"] = old.get("phone_masked", "")
+                                    row["phone_hash"] = old.get("phone_hash", "")
+                            save_clients(self.store)
+                    except Exception:
+                        pass
+                await self.attach_client(real_uid, client, slot)
             return client
-        await asyncio.gather(*(one(u, p) for u, p in jobs))
-        self.connected = len(self.by_user)
+        await asyncio.gather(*(one(u, slot, p) for u, slot, p in jobs))
+        self.connected = sum(1 for c in self.clients if c.is_connected())
         write_status(self.connected, max(len(jobs), 1), self.paused)
 
     async def on_message(self, event, uid: str | None = None) -> None:
@@ -2039,11 +2284,15 @@ class SimpleBot:
     async def retry_accounts(self) -> None:
         while True:
             await asyncio.sleep(60)
-            missing = [u for u, r in self.store.items()
-                       if u != str(self.owner_id) and is_active(r)
-                       and (u not in self.by_user
-                            or not self.by_user[u].is_connected())]
-            if str(self.owner_id) not in self.by_user or missing:
+            missing = []
+            for u, r in self.store.items():
+                if u == str(self.owner_id) or not is_active(r):
+                    continue
+                for row in account_records(r, self.legacy_exists(u)):
+                    if self.account_path(u, row["slot"]).exists() and not slot_connected(
+                            self.user_clients(u), row["slot"]):
+                        missing.append((u, row["slot"]))
+            if not self.has_linked(str(self.owner_id)) or missing:
                 if not self._connecting:
                     self._connecting = True
                     try:
@@ -2058,7 +2307,7 @@ class SimpleBot:
             # إعادة الاتصال يملكها إشراف الحساب؛ هنا قياس فقط دون سباق
             alive = sum(1 for c in self.clients if c.is_connected())
             self.connected = alive
-            write_status(alive, max(len(self.by_user),1), self.paused)
+            write_status(alive, max(self.total_accounts(),1), self.paused)
             if self._stats_dirty:
                 save_stats(self.stats); self._stats_dirty = 0
             today = time.strftime("%F")
@@ -2081,13 +2330,10 @@ class SimpleBot:
                     reminded.append(days); changed = True
                     await self.send(f"تنبيه: اشتراكك ينتهي بعد {days} يوم تقريبًا.",
                                     client_menu(rec), chat_id=uid)
-            if left <= 0 and uid in self.by_user:
-                client = self.by_user.pop(uid)
-                if client in self.clients:
-                    self.clients.remove(client)
-                try: await client.disconnect()
-                except Exception: pass
-                await self.send("انتهى اشتراكك وتوقفت المراقبة. جدّد من المالك للمتابعة.",
+            if left <= 0 and self.has_linked(uid):
+                for slot in list(self.user_clients(uid)):
+                    await self.detach_client(uid, slot)
+                await self.send("انتهى اشتراكك وتوقفت مراقبة كل حساباتك. جدّد من المالك للمتابعة.",
                                 client_menu(rec), chat_id=uid)
         if changed:
             save_clients(self.store)

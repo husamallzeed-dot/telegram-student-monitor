@@ -14,6 +14,10 @@ from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+try:
+    import phase3 as _p3
+except Exception:  # غياب الوحدة لا يكسر البوت
+    _p3 = None
 STATE_FILE = ROOT / "simple_state.json"
 CLIENTS_FILE = ROOT / "clients.json"
 OUTBOX_FILE = ROOT / "outbox.json"
@@ -24,6 +28,8 @@ SETTINGS_FILE = ROOT / "settings.json"
 STATS_FILE = ROOT / "stats.json"
 DEDUP_FILE = ROOT / "dedup.json"
 RECENT_FILE = ROOT / "recent.jsonl"
+LEDGER_FILE = ROOT / "processing_ledger.json"
+ERRORS_FILE = ROOT / "classification_errors.jsonl"
 STATUS_FILE = ROOT / "logs" / "status.json"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("simple-bot")
@@ -68,9 +74,9 @@ _LEGIT_CATS = {
  "توثيق ومراجع": r"توثيق|مراجع|apa|شيكاغو|قائمه المراجع|استشهاد|توثيق المراجع",
  "استبيانات": r"استبانه|استبيان|يصمم استبانه|اعداد استبانه|تصميم استبانه",
  "مراجعة مشاريع": r"مراجعه مشروع|يراجع مشروع|تراجع مشروع|ملاحظات علي مشروع|تقييم مشروع|يراجع مشروعي|مراجعه مشروعي|مراجعه بحث|يراجع بحثي",
- "شرح وتعليم": r"شرح|يشرح|تشرح|تلخيص|يلخص|تلخص|ملخص|ملخصات|مراجعه الماده|مذاكره|يفهمني|تفهمني|دروس تقويه|تدريس|مدرس خصوصي|مدرسه خصوصي",
+ "شرح وتعليم": r"شرح|يشرح|تشرح|تلخيص|يلخص|تلخص|ملخص|ملخصات|مراجعه الماده|مذاكره|يفهمني|تفهمني|دروس تقويه|تدريس|مدرس خصوصي|مدرسه خصوصي|احصاء|الاحصاء|مو فاهم|مو فاهمه",
  "دعم تقني وبرمجي تعليمي": r"شرح برمجه|يشرح برمجه|بايثون|python|جافا|java|دعم تقني|مساعده برمجيه|تعليم برمجه|برمجه تعليميه",
- "سيرة ذاتية": r"سيره ذاتيه|cv|لينكد ان|linkedin",
+ "سيرة ذاتية": r"سيره ذاتيه|السيره الذاتيه|cv|لينكد ان|linkedin",
  "ملفات إنجاز": r"ملف انجاز|ملف الانجاز|بورتفوليو|portfolio",
  "مخططات ونماذج": r"مخططات|مخطط|رسوم بيانيه|جداول ورسوم|رسم بياني",
  "ترجمة ومراجعة لغوية": r"ترجمه|يترجم|تترجم|ترجمه بحث|مراجعه ترجمه|مترجم|مترجمه",
@@ -84,9 +90,9 @@ _LEGIT_SERVICES = "|".join(_LEGIT_CATS.values())
 _BLOCKED = [
  ("عذر طبي", r"عذر طبي|سكاليف|عذر صحتي|مرافق مريض|اجازه مرضيه|عذر غياب|عذر ورقي|عذر بباركود|باركود صحتي"),
  ("حضور/انتحال نيابة", r"يحضر عني|تحضر عني|حضور عني|يدخل عني|تدخل عني|يثبت حضوري|تثبت حضوري|يسجل حضوري|يمسك الترم|تمسك الترم|يمسك لي المواد|تمسك لي المواد|يدخل الكلاس عني|يشارك عني|تشارك عني|يرد على مناقشات|ترد على مناقشات|يحل منتديات|تحل منتديات|حل المنتديات|يخلص مهام المنصه|تخلص مهام المنصه|يتابع المنصه عني|يدخل المنصه عني"),
- ("اختبار نيابة", r"يختبر عني|يدخل الاختبار عني|يحل الكويز|تحل الكويز|حل كويز|حل اختبار|يحل اختبار|يحله لي|تحله لي|يدخل عني الاختبار"),
+ ("اختبار نيابة", r"يختبر عني|يدخل الاختبار عني|يحل الكويز|تحل الكويز|حل كويز|حل اختبار|يحل اختبار|يحله لي|تحله لي|يدخل عني الاختبار|يدخل الاختبار بدالي|يختبر بدالي|يحل الاختبار بدالي|يدخل بدالي"),
  ("واجب/تكليف نيابة", r"يحل واجب|تحل واجب|حل الواجب|حل واجبات|يسوي الواجب|يكتب الواجب|يحل تكليف|يسوي تكليف|حل التكاليف|يحل التكليف|يرفع لي الواجب|يسلم عني|يحل اسايمنت|يحل هومورك|حل اسايمنت"),
- ("كتابة عمل أكاديمي نيابة", r"يكتب رساله ماجستير|تكتب رساله ماجستير|يكتب بحث|تكتب بحث|يسوي بحث تخرج|مشروع جاهز|بحث جاهز|رساله جاهزه|يسوي مشروع لي|يسوي لي مشروع|تسوي لي مشروع|يسوي مشاريع|يكتب تقرير التدريب|يكتب الاطار النظري|يكتب خطه البحث|يقلل نسبه الاقتباس|اعاده صياغه البحث|يسوي تكاليف|يسوي واجبات"),
+ ("كتابة عمل أكاديمي نيابة", r"يكتب رساله ماجستير|تكتب رساله ماجستير|يكتب لي رساله|تكتب لي رساله|يكتب بحث|تكتب بحث|يكتب لي بحث|يسوي بحث تخرج|مشروع جاهز|بحث جاهز|رساله جاهزه|يسوي مشروع لي|يسوي لي مشروع|تسوي لي مشروع|يسوي مشاريع|يكتب تقرير التدريب|يكتب الاطار النظري|يكتب خطه البحث|يقلل نسبه الاقتباس|اعاده صياغه البحث|يسوي تكاليف|يسوي واجبات"),
 ]
 _BLOCKED_RES = [(name, re.compile(pat)) for name, pat in _BLOCKED]
 
@@ -855,7 +861,7 @@ def _score100(t, words, legit, has_service, phrase, ad):
     return total, parts
 
 @lru_cache(maxsize=4096)
-def classify_message(text: str) -> dict:
+def _classify_message_v2(text: str) -> dict:
     """مراحل: رفض سريع -> استبعاد غش/انتحال -> إعلان -> بنك عبارات -> نقاط 100.
     كلها قواعد محلية سريعة، بلا نموذج مكلف لكل رسالة ولا إرسال خارجي."""
     t = normalize(text)
@@ -909,7 +915,7 @@ def classify_message(text: str) -> dict:
     if _CHANNEL_RE.search(t) and not re.search(r"(يسوي|يحل|يكتب|يشرح|يلخص|يصمم|ينسق) لي", t):
         return {**base, "label": "irrelevant", "score": score, "service": service,
                 "ad_probability": ad_prob, "reasons": ["طلب قناة"], "parts": parts}
-    if _DISCUSS_RE.search(t) and not need:
+    if _DISCUSS_RE.search(t) and not need and not (legit and ask):
         return {**base, "label": "irrelevant", "score": score, "service": service,
                 "ad_probability": ad_prob, "reasons": ["نقاش/نصيحة"], "parts": parts}
     if not has_service and not phrase:
@@ -931,6 +937,69 @@ def classify_message(text: str) -> dict:
     return {"label": label, "score": score, "req_score": score // 10, "confidence": confidence,
             "ad_probability": ad_prob, "priority": priority, "decision": decision,
             "service": service, "reasons": reasons, "parts": parts}
+
+_DIFFICULTY_RE = re.compile(r"(مو جاهز|مو جاهزه|كله اخطاء|اخطاء لغويه|خرب علي|واقفه علي|واقف علي|ملخبطه|ملخبط|ناقصها شغل|ناقصه شغل|معقد علي|معقده علي|يحتاج ترتيب|يحتاج تنسيق|مو فاهم|مو فاهمه|فاضيه وتسليمي|باقي له يوم|باقي لها يوم)")
+
+def classify_message(text: str, context: str | None = None) -> dict:
+    """مرحلة3 فوق مرحلة2: سياق رد، إعلان متخفٍ، حاجة ضمنية، تعدد خدمات،
+    منطقة عدم يقين، ثقة معايرة محافظة، أولوية منفصلة، وexplanation trace.
+    الاستبعاد (غش/انتحال/عذر/حضور) يبقى مراجعة دون تنبيه دائمًا."""
+    t = normalize(text)
+    result = dict(_classify_message_v2(text))
+    trace = [{"rule": "R-BASE-02", "effect": result.get("label"), "score": result.get("score")}]
+    # سياق: رد قصير يرث قرار الرسالة المرجعية فقط
+    if context and _p3 is not None and _p3.is_followup(t):
+        ctx = _classify_message_v2(context)
+        trace.append({"rule": "R-CTX-01", "context_label": ctx.get("label"),
+                      "context_service": ctx.get("service")})
+        if ctx.get("label") in ("confirmed", "probable"):
+            result = {**result, "label": "probable", "decision": "send",
+                      "score": max(int(result.get("score", 0)), 60),
+                      "service": ctx.get("service", result.get("service")),
+                      "reasons": ["رد على طلب سابق: " + str(ctx.get("service", ""))]}
+        elif ctx.get("label") == "review":
+            result = {**result, "label": "review", "decision": "review",
+                      "reasons": ["رد على طلب مستبعد للمراجعة"]}
+        else:
+            result = {**result, "label": "irrelevant", "decision": "ignore",
+                      "reasons": ["سياق غير ذي صلة"]}
+    elif context:
+        trace.append({"rule": "R-CTX-01", "effect": "سياق متاح غير مستخدم: ليست متابعة قصيرة"})
+    # إعلان متخفٍ يسبق الحاجة الضمنية، ولا يلغي طلبًا صريحًا واضحًا
+    if _p3 is not None and result.get("label") in ("confirmed", "probable", "weak"):
+        disguised = _p3.disguised_ad(t)
+        explicit = bool(_NEED_RE.search(t)) and not re.search(r"(اعرف شخص|اعرف احد|يتواصل معي|يكلمني خاص)", t)
+        if disguised and not explicit:
+            trace.append({"rule": "R-AD-01", "effect": disguised})
+            result = {**result, "label": "ad", "decision": "ad",
+                      "score": min(int(result.get("score", 0)), 29),
+                      "ad_probability": max(int(result.get("ad_probability", 0)), 75),
+                      "reasons": [disguised]}
+    # حاجة ضمنية مع خدمة مشروعة: فقد فرص مرحلة2 (لا خفض عتبة عام)
+    if result.get("label") in ("weak", "irrelevant") and _LEGIT_RE.search(t) \
+            and _DIFFICULTY_RE.search(t) and not blocked_reason(t):
+        trace.append({"rule": "R-NEED-01", "effect": "حاجة ضمنية مع خدمة مشروعة"})
+        result = {**result, "label": "probable", "decision": "send",
+                  "score": max(int(result.get("score", 0)), 55),
+                  "reasons": list(result.get("reasons", [])) + ["حاجة ضمنية/صعوبة مع خدمة مشروعة"]}
+    # إثراء: خدمات متعددة، معايرة، عدم يقين، أولوية، تتبع
+    services = _p3.multi_services(t, _LEGIT_CATS) if _p3 else [result.get("service")]
+    result["services"] = services or [result.get("service")]
+    if _p3 is not None:
+        result["confidence"] = _p3.calibrated_confidence(
+            int(result.get("score", 0)), int(result.get("ad_probability", 0)), result.get("label", ""))
+        result["uncertain"] = _p3.uncertainty_zone(int(result.get("score", 0)))
+        if result["uncertain"]:
+            trace.append({"rule": "R-UNC-01", "effect": "قرب العتبة"})
+        pscore, pwhy = _p3.priority_score(result, t)
+        result["priority_score"] = pscore
+        result["priority_reasons"] = pwhy
+        if result.get("label") in ("confirmed", "probable"):
+            result["priority"] = _p3.priority_label(pscore)
+    result["trace"] = trace
+    result["rules_version"] = _p3.RULES_VERSION if _p3 else "phase2"
+    result["version"] = _p3.PHASE3_VERSION if _p3 else "2"
+    return result
 
 def is_request(text: str) -> bool:
     return classify_message(text)["label"] in ("confirmed", "probable")
@@ -1127,7 +1196,8 @@ def format_alert(result: dict, text: str, group: str, who: str, link: str = "") 
     return ("━━━━━━━━━━━━━━━━━━\n"
             f"<b>🎯 {kind}</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"📌 التصنيف: {html.escape(str(result.get('service','طلب جامعي')) )}\n"
+            f"📌 التصنيف: {html.escape(str(result.get('service','طلب جامعي')) )}"
+            + (f" (+ {html.escape('، '.join(result.get('services',[])[1:3]))})" if len(result.get("services",[]))>1 else "") + "\n"
             f"🔥 الأولوية: {result.get('priority','متوسطة')}\n"
             f"📊 درجة الفرصة: {result.get('score',0)}/100\n"
             f"🧠 ثقة التصنيف: {result.get('confidence',0)}% | احتمال إعلان: {result.get('ad_probability',0)}%\n"
@@ -1222,7 +1292,12 @@ class SimpleBot:
         except Exception: self.pending_fb = {}
         try: self.outbox: list = json.loads(OUTBOX_FILE.read_text(encoding="utf-8"))
         except Exception: self.outbox = []
-        self.settings = load_settings()
+        self.settings = _p3.migrate_settings(load_settings()) if _p3 else load_settings()
+        self.ledger = _p3.ProcessingLedger(LEDGER_FILE) if _p3 else None
+        self.health = _p3.HealthMonitor() if _p3 else None
+        self.context = _p3.ContextWindow(ttl_seconds=int(self.settings.get("context_ttl_seconds",3600))) if _p3 else None
+        self.queue = _p3.BoundedQueue(int(self.settings.get("queue_max",1000))) if _p3 else None
+        self._msg_labels: dict = {}
         self.stats = load_stats()
         self.dedup = load_dedup()
         self._stats_dirty = 0
@@ -1338,9 +1413,10 @@ class SimpleBot:
                 item = self.pending_fb.pop(h, {})
                 try: atomic_write(PENDING_FB_FILE, json.dumps(self.pending_fb, ensure_ascii=False))
                 except Exception: pass
-                _append_jsonl(FEEDBACK_FILE, {"ts": int(time.time()), "uid": uid,
-                    "verdict": verdict, "label": item.get("label"),
-                    "service": item.get("service"), "text": item.get("text", "")[:300]})
+                entry = (_p3.review_entry(uid, verdict, item) if _p3 and verdict in _p3.REVIEW_VERDICTS
+                         else {"ts": int(time.time()), "uid": uid, "verdict": verdict,
+                               "label": item.get("label"), "service": item.get("service")})
+                _append_jsonl(FEEDBACK_FILE, entry)
                 await self.send("سُجّل تقييمك، شكرًا. يُراجع قبل أي تعلّم." ,
                                 menu_markup(self.paused) if is_owner else client_menu(rec), chat_id=uid)
                 return
@@ -1496,7 +1572,9 @@ class SimpleBot:
                 up = int((time.time() - self.started_at) // 60)
                 await self.send(f"<b>صحة النظام</b>\nالحسابات: {self.connected}/{max(len(self.by_user),1)}\n"
                                 f"المراقبة: {'متوقفة' if self.paused else 'تعمل'}\nمدة التشغيل: {up} دقيقة\n"
-                                f"صندوق الصادر: {len(self.outbox)} | حد الإرسال: {self.settings['min_score']}/100", menu)
+                                f"صندوق الصادر: {len(self.outbox)} | حد الإرسال: {self.settings['min_score']}/100\n"
+                                f"المعالجة المعلقة: {len(self.ledger.pending()) if self.ledger else 0} | "
+                                f"فشل نهائي: {len(self.ledger.dead()) if self.ledger else 0}", menu)
             elif cmd == "/feedback" and is_owner:
                 await self.send("قيّم كل تنبيه بأزراره: مناسب / ليس طلبًا / إعلان / تصنيف خاطئ / مهم جدًا. تُراجع قبل أي تعلّم.", menu)
             elif cmd == "/groups" and is_owner:
@@ -1613,6 +1691,8 @@ class SimpleBot:
             self.clients.append(client)
         client.add_event_handler(
             lambda e, u=uid: self.on_message(e, u), events.NewMessage(incoming=True))
+        client.add_event_handler(
+            lambda e, u=uid: self.on_edited(e, u), events.MessageEdited(incoming=True))
         asyncio.create_task(client.run_until_disconnected())
         # التقاط ما فات أثناء الانقطاع (الجهاز يُستبدل دوريًا) بدل ضياعه
         async def _catch_up():
@@ -1679,8 +1759,23 @@ class SimpleBot:
         except Exception:
             pass
         text = event.raw_text or ""
+        if self.health: self.health.received()
+        context_text = ""
+        if self.context:
+            reply_id = getattr(event, "reply_to_msg_id", None)
+            context_text = self.context.referenced(event.chat_id, reply_id)
+            self.context.add(event.chat_id, event.id, text)
+        ledger_key, is_new = (self.ledger.begin(uid, event.chat_id, event.id)
+                              if self.ledger else ("", True))
+        if self.ledger and (not is_new or self.ledger.already_notified(ledger_key)):
+            return  # idempotency: حدث مكرر/إعادة تشغيل لا يعيد التنبيه
+        if self.ledger: self.ledger.transition(ledger_key, "processing")
         t0 = time.perf_counter()
-        result = classify_message(text)
+        result = classify_message(text, context_text or None)
+        self._msg_labels[(event.chat_id, event.id)] = result["label"]
+        if self.ledger:
+            self.ledger.transition(ledger_key, "classified", label=result["label"],
+                                   service=result.get("service"), score=result.get("score"))
         ms = (time.perf_counter() - t0) * 1000
         custom = phrase_match(text, self.phrases_for(uid))
         # جملة مخصصة لا تتجاوز استبعاد الغش/الانتحال ولا الإعلانات
@@ -1700,7 +1795,11 @@ class SimpleBot:
             record_candidate(text, result)
             record_stat(self.stats, result, ms); self._stats_dirty += 1
             return
-        dup_reason = dedup_check(self.dedup, uid, text, int(self.settings.get("dedup_hours", 48)))
+        dup = (_p3.dedup_decision(self.dedup, uid, normalize(text), result.get("service",""),
+                                   int(self.settings.get("dedup_hours", 48)),
+                                   chat_id=event.chat_id, msg_id=event.id) if _p3 else None)
+        dup_reason = dup["reason"] if dup and dup["duplicate"] else dedup_check(
+            self.dedup, uid, text, int(self.settings.get("dedup_hours", 48)))
         if dup_reason:
             record_stat(self.stats, result, ms, duplicate=True); self._stats_dirty += 1
             log.info("تنبيه مكرر مُنع: %s", dup_reason)
@@ -1742,7 +1841,10 @@ class SimpleBot:
              {"text": "🚫 ليست فرصة", "callback_data": f"fb:no:{h}"}],
             [{"text": "📢 إعلان", "callback_data": f"fb:ad:{h}"},
              {"text": "🏷 تصنيف خاطئ", "callback_data": f"fb:wrong:{h}"},
-             {"text": "⭐ مهم جدًا", "callback_data": f"fb:important:{h}"}]]}
+             {"text": "⭐ مهم جدًا", "callback_data": f"fb:important:{h}"}],
+            [{"text": "غير مرتبط", "callback_data": f"fb:unrelated:{h}"},
+             {"text": "مكرر خطأً", "callback_data": f"fb:wrong_duplicate:{h}"},
+             {"text": "مراجعة لاحقًا", "callback_data": f"fb:later:{h}"}]]}
         self.dedup = dedup_record(self.dedup, uid, text, int(self.settings.get("dedup_hours", 48)))
         save_dedup(self.dedup)
         record_stat(self.stats, result, ms, alerted=True); save_stats(self.stats)
@@ -1750,6 +1852,17 @@ class SimpleBot:
                                     "score": result.get("score"), "text": text[:200]})
         # لا نعطّل استقبال الرسائل التالية بانتظار الإرسال
         asyncio.create_task(self.send(alert, markup, chat_id=uid, queue=True))
+        if self.ledger: self.ledger.transition(ledger_key, "notified")
+        if self.health: self.health.done(alerted=True)
+
+    async def on_edited(self, event, uid: str | None = None) -> None:
+        """تعديل رسالة: تنبيه جديد فقط عند تحول مهم إلى طلب، وإلا تسجيل فقط."""
+        old = self._msg_labels.get((event.chat_id, event.id), "irrelevant")
+        result = classify_message(event.raw_text or "")
+        decision = _p3.edited_decision(old, result) if _p3 else "record_same"
+        self._msg_labels[(event.chat_id, event.id)] = result["label"]
+        if decision == "notify":
+            await self.on_message(event, uid)
 
     async def retry_accounts(self) -> None:
         while True:
@@ -1767,6 +1880,7 @@ class SimpleBot:
                     return 1 if client.is_connected() else 0
                 except Exception:
                     return 0
+            if self.health: self.health.heartbeat()
             alive = sum(await asyncio.gather(*(revive(c) for c in self.clients)))
             self.connected = alive
             write_status(alive, max(len(self.by_user),1), self.paused)

@@ -29,3 +29,5 @@ settings.json
 stats.json
 dedup.json
 recent.jsonl
+processing_ledger.json
+classification_errors.jsonl

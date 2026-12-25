@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>خدمة الفرص الطلابية</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root{
+    --bg:var(--tg-theme-bg-color,#f6f8f7);
+    --card:var(--tg-theme-section-bg-color,#ffffff);
+    --text:var(--tg-theme-text-color,#14201a);
+    --hint:var(--tg-theme-hint-color,#6b7a72);
+    --green:#10b981; --green-dark:#047857; --amber:#f59e0b; --red:#ef4444;
+    --line:var(--tg-theme-section-separator-color,#e3eae6);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 14px 92px;background:var(--bg);color:var(--text);
+       font-family:system-ui,-apple-system,"Segoe UI",Tahoma,Arial,sans-serif}
+  .hero{background:linear-gradient(135deg,var(--green-dark),var(--green));color:#fff;
+        border-radius:20px;padding:18px;box-shadow:0 10px 24px rgba(4,120,87,.25)}
+  .hero h1{margin:0 0 6px;font-size:21px}
+  .hero p{margin:0;opacity:.92;font-size:14px;line-height:1.7}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:18px;
+        padding:16px;margin-top:14px}
+  .card h2{margin:0 0 10px;font-size:16px}
+  .muted{color:var(--hint);font-size:13px;line-height:1.7}
+  .bar{height:9px;border-radius:99px;background:var(--line);overflow:hidden;margin:10px 0 6px}
+  .bar>i{display:block;height:100%;background:var(--green);border-radius:99px}
+  .row{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-top:1px solid var(--line)}
+  .row:first-of-type{border-top:0}
+  .pill{display:inline-block;padding:3px 10px;border-radius:99px;font-size:12px;
+        background:rgba(16,185,129,.14);color:var(--green-dark);font-weight:700}
+  .pill.warn{background:rgba(245,158,11,.16);color:#92400e}
+  .pill.bad{background:rgba(239,68,68,.14);color:#991b1b}
+  .opp{padding:11px 0;border-top:1px solid var(--line)}
+  .opp:first-of-type{border-top:0}
+  .opp b{font-size:14px}
+  .opp p{margin:5px 0 0;color:var(--hint);font-size:13px;line-height:1.7}
+  .score{float:left;font-weight:800;color:var(--green-dark)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+  button{border:0;border-radius:15px;padding:14px 10px;font-size:15px;font-weight:700;
+         background:var(--card);color:var(--text);border:1px solid var(--line);cursor:pointer}
+  button.primary{background:var(--green);border-color:var(--green);color:#fff}
+  button:active{transform:scale(.98)}
+  .switch{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
+  .switch:first-of-type{border-top:0}
+  .track{width:52px;height:30px;border-radius:99px;background:var(--line);position:relative;flex:none}
+  .track::after{content:"";position:absolute;top:3px;inset-inline-start:3px;width:24px;height:24px;
+                border-radius:50%;background:#fff;transition:.2s;box-shadow:0 1px 4px rgba(0,0,0,.25)}
+  .track.on{background:var(--green)}
+  .track.on::after{transform:translateX(-22px)}
+  nav{position:fixed;inset-inline:0;bottom:0;display:flex;gap:6px;padding:10px 12px
+      calc(10px + env(safe-area-inset-bottom));background:var(--card);border-top:1px solid var(--line)}
+  nav button{flex:1;padding:10px 4px;font-size:13px;border:0;background:transparent;color:var(--hint)}
+  nav button.active{color:var(--green-dark);background:rgba(16,185,129,.13)}
+  section{display:none} section.active{display:block}
+  .empty{text-align:center;padding:22px 8px;color:var(--hint);line-height:1.8}
+</style>
+</head>
+<body>
+  <div class="hero">
+    <h1 id="heroTitle">🟢 خدمتك تعمل الآن</h1>
+    <p>نراقب الفرص المناسبة لك ونرسلها فور ظهورها.</p>
+  </div>
+
+  <section id="tab-home" class="active">
+    <div class="card">
+      <h2>الاشتراك</h2>
+      <div id="subState" class="muted">افتح التطبيق من زر البوت لعرض بياناتك.</div>
+      <div class="bar"><i id="subBar" style="width:0%"></i></div>
+      <div class="row"><span>الحساب</span><b id="linkState">—</b></div>
+      <div class="row"><span>تنبيهات اليوم</span><b id="alertsToday">—</b></div>
+    </div>
+    <div class="card">
+      <h2>🎯 آخر الفرص</h2>
+      <div id="recent"><div class="empty">لا فرص معروضة بعد.<br>أول فرصة مناسبة ستصلك في المحادثة فورًا.</div></div>
+    </div>
+    <div class="grid">
+      <button class="primary" data-action="recent">🎯 آخر الفرص</button>
+      <button data-action="phrases">✍️ جملي</button>
+    </div>
+  </section>
+
+  <section id="tab-account">
+    <div class="card">
+      <h2>👤 حسابي</h2>
+      <div class="row"><span>حالة الربط</span><span id="accLink" class="pill warn">غير معروف</span></div>
+      <div class="row"><span>الاشتراك</span><b id="accSub">—</b></div>
+      <div class="row"><span>المتبقي</span><b id="accDays">—</b></div>
+    </div>
+    <div class="grid">
+      <button class="primary" data-action="link">🔗 ربط حسابي</button>
+      <button data-action="reqact">طلب تفعيل</button>
+    </div>
+    <p class="muted">الربط والتفعيل يكتملان داخل محادثة البوت حفاظًا على حسابك.</p>
+  </section>
+
+  <section id="tab-settings">
+    <div class="card">
+      <h2>⚙️ الإعدادات</h2>
+      <div class="switch"><span>🔕 كتم التنبيهات ساعة</span>
+        <span id="muteTrack" class="track" role="switch" aria-checked="false"></span></div>
+      <div class="switch"><span>✍️ جمل الطلب الخاصة</span>
+        <button data-action="phrases" style="padding:8px 14px">فتح</button></div>
+    </div>
+    <p class="muted">أي تغيير يُرسل إلى البوت ويُطبق على حسابك فقط بعد التحقق منه.</p>
+  </section>
+
+  <nav>
+    <button data-tab="home" class="active">🏠 الرئيسية</button>
+    <button data-tab="account">👤 حسابي</button>
+    <button data-tab="settings">⚙️ الإعدادات</button>
+  </nav>
+
+<script>
+(function(){
+  var tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) { tg.ready(); tg.expand(); }
+  function data(){
+    try{
+      var d = new URLSearchParams(location.search).get("d");
+      if(!d) return {};
+      d = d.replace(/-/g,"+").replace(/_/g,"/");
+      while(d.length % 4) d += "=";
+      return JSON.parse(decodeURIComponent(escape(atob(d))));
+    }catch(e){ return {}; }
+  }
+  var s = data();
+  var active = !!s.active, days = +s.days || 0;
+  if (s.paused) document.getElementById("heroTitle").textContent = "🔴 المراقبة متوقفة";
+  else if (!active && s.known) document.getElementById("heroTitle").textContent = "👋 أهلًا بك";
+  document.getElementById("subState").textContent =
+    s.known ? (active ? "اشتراكك مفعّل" : "اشتراكك غير مفعّل بعد") : "افتح التطبيق من زر البوت لعرض بياناتك.";
+  document.getElementById("subBar").style.width = Math.max(0, Math.min(100, days/30*100)) + "%";
+  document.getElementById("linkState").textContent = s.known ? (s.linked ? "مربوط 🟢" : "غير مربوط 🟡") : "—";
+  document.getElementById("alertsToday").textContent = s.known ? (+s.alerts || 0) : "—";
+  var acc = document.getElementById("accLink");
+  acc.textContent = s.linked ? "مربوط" : "غير مربوط";
+  acc.className = "pill " + (s.linked ? "" : "warn");
+  document.getElementById("accSub").textContent = active ? "مفعّل" : "غير مفعّل";
+  document.getElementById("accDays").textContent = active ? days + " يومًا" : "—";
+  var mute = document.getElementById("muteTrack");
+  mute.className = "track" + (s.muted ? " on" : "");
+  mute.setAttribute("aria-checked", s.muted ? "true" : "false");
+  if (Array.isArray(s.recent) && s.recent.length){
+    document.getElementById("recent").innerHTML = s.recent.slice(0,5).map(function(r){
+      var div=document.createElement("div"); div.className="opp";
+      var b=document.createElement("b"); b.textContent=r[0]||"فرصة";
+      var sc=document.createElement("span"); sc.className="score"; sc.textContent=(r[1]||0)+"/100";
+      var p=document.createElement("p"); p.textContent=r[2]||"";
+      div.append(sc,b,p); return div.outerHTML;
+    }).join("");
+  }
+  document.querySelectorAll("nav button").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      document.querySelectorAll("nav button").forEach(function(x){x.classList.remove("active")});
+      document.querySelectorAll("section").forEach(function(x){x.classList.remove("active")});
+      btn.classList.add("active");
+      document.getElementById("tab-"+btn.dataset.tab).classList.add("active");
+      if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
+    });
+  });
+  function act(action){
+    if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
+    // sendData يعمل عند الإطلاق من زر لوحة مفاتيح؛ البوت يتحقق من المرسل في التحديث.
+    if (tg && typeof tg.sendData === "function" && !(tg.initDataUnsafe && tg.initDataUnsafe.query_id)) {
+      tg.sendData(JSON.stringify({action: action}));
+    } else if (tg && tg.showAlert) {
+      tg.showAlert("أكمل هذا الإجراء من أزرار محادثة البوت.");
+    }
+  }
+  document.querySelectorAll("[data-action]").forEach(function(btn){
+    btn.addEventListener("click", function(){ act(btn.dataset.action); });
+  });
+  mute.addEventListener("click", function(){ act("mute"); });
+})();
+</script>
+</body>
+</html>

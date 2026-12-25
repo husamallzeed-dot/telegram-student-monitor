@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextvars
+import hmac
 import html
 import json
 import logging
@@ -1222,14 +1225,14 @@ def format_test(result: dict) -> str:
         return _ui.safe(lambda: _ui.format_test_result(result))
     return f"<b>🧪 نتيجة الاختبار</b>\nدرجة الفرصة: {result.get('score',0)}/100"
 
-def settings_text(st: dict) -> str:
+def settings_text(st: dict, advanced: bool = False) -> str:
     if _ui is not None:
-        return _ui.safe(lambda: _ui.format_settings(st))
+        return _ui.safe(lambda: _ui.format_settings(st, advanced))
     return f"<b>⚙️ الإعدادات</b>\nحد الإرسال: {st['min_score']}/100"
 
-def settings_markup(st: dict) -> dict:
+def settings_markup(st: dict, advanced: bool = False) -> dict:
     if _ui is not None:
-        return _ui.settings_markup(st)
+        return _ui.settings_markup(st, advanced)
     return {"inline_keyboard": [[{"text": "رجوع", "callback_data": "status"}]]}
 
 
@@ -1245,13 +1248,43 @@ def client_menu(rec: dict) -> dict:
     return {"inline_keyboard": [[{"text": "الحالة", "callback_data": "status"}]]}
 
 
-def status_text(connected: int, total: int, paused: bool) -> str:
+def status_text(connected: int, total: int, paused: bool, alerts_today: int = 0) -> str:
     if _ui is not None:
-        return _ui.safe(lambda: _ui.format_status(connected, total, paused))
+        return _ui.safe(lambda: _ui.format_status(connected, total, paused, alerts_today))
     return f"<b>📡 مراقبة المجموعات</b>\nالحالة: {'متوقفة' if paused else 'تعمل'}"
 
 
+def back_markup(callback: str = "home") -> dict:
+    if _ui is not None:
+        return _ui.back_markup(callback)
+    return {"inline_keyboard": [[{"text": "↩ رجوع", "callback_data": callback}]]}
+
+
+def validate_init_data(init_data: str, bot_token: str, max_age: int = 86400) -> dict | None:
+    """تحقق خادمي من Telegram Mini App initData (HMAC) لأي Backend مستقبلي.
+    لا يُستخدم التوكن في الواجهة أبدًا؛ هذه الدالة لجهة الخادم فقط."""
+    try:
+        from urllib.parse import parse_qsl
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        received = pairs.pop("hash", "")
+        if not received or not bot_token:
+            return None
+        check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+        secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+        calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc, received):
+            return None
+        if max_age and time.time() - int(pairs.get("auth_date", 0)) > max_age:
+            return None
+        return pairs
+    except Exception:
+        return None
+
+
 class SimpleBot:
+    # سياق تعديل رسالة الزر الحالي (تنقل في نفس الرسالة بدل رسائل متراكمة)
+    _edit_ctx: contextvars.ContextVar = contextvars.ContextVar("edit_ctx", default=None)
+
     def __init__(self) -> None:
         from dotenv import load_dotenv
         load_dotenv(ROOT / ".env")
@@ -1259,6 +1292,7 @@ class SimpleBot:
         self.api_hash = os.getenv("API_HASH", "").strip()
         self.bot_token = os.getenv("ALERT_BOT_TOKEN", "").strip()
         self.owner_id = os.getenv("ALERT_BOT_CHAT_ID", "").strip() or None
+        self.miniapp_url = os.getenv("MINIAPP_URL", "").strip()
         self.paused = load_paused()
         self.clients: list = []
         self.by_user: dict[str, object] = {}
@@ -1304,6 +1338,22 @@ class SimpleBot:
             return False
         if _ui is not None:
             text = _ui.clamp_message(text)
+        # تنقل الأزرار: عدّل الرسالة نفسها إن أمكن، وإلا أرسل جديدة
+        ctx = self._edit_ctx.get()
+        if ctx and not queue and str(target) == ctx[0]:
+            self._edit_ctx.set(None)
+            try:
+                ep = {"chat_id": target, "message_id": ctx[1], "text": text,
+                      "parse_mode": "HTML", "disable_web_page_preview": True}
+                if markup:
+                    ep["reply_markup"] = markup
+                r = await self._http.post(
+                    f"https://api.telegram.org/bot{self.bot_token}/editMessageText",
+                    json=ep, timeout=20)
+                if r.status_code == 200:
+                    return True
+            except Exception:
+                pass
         payload = {"chat_id": target, "text": text, "parse_mode": "HTML",
                    "disable_web_page_preview": True}
         if markup:
@@ -1324,13 +1374,26 @@ class SimpleBot:
             log.warning("حُفظ تنبيه في صندوق الصادر لإعادة الإرسال")
         return False
 
-    async def answer_callback(self, callback_id: str) -> None:
+    async def answer_callback(self, callback_id: str, text: str = "") -> None:
         try:
+            payload = {"callback_query_id": callback_id}
+            if text:
+                payload["text"] = text[:200]
             await self._http.post(
                 f"https://api.telegram.org/bot{self.bot_token}/answerCallbackQuery",
-                json={"callback_query_id": callback_id}, timeout=15)
+                json=payload, timeout=15)
         except Exception:
             pass
+
+    async def edit_markup(self, chat_id, message_id, markup: dict) -> bool:
+        try:
+            r = await self._http.post(
+                f"https://api.telegram.org/bot{self.bot_token}/editMessageReplyMarkup",
+                json={"chat_id": chat_id, "message_id": message_id,
+                      "reply_markup": markup}, timeout=15)
+            return r.status_code == 200
+        except Exception:
+            return False
 
     async def poll_bot(self) -> None:
         offset, delay = 0, 2
@@ -1358,6 +1421,43 @@ class SimpleBot:
     def phrases_for(self, uid: str) -> list:
         return self.rec(uid).get("phrases", [])
 
+    def home_text(self, uid: str, is_owner: bool) -> str:
+        if is_owner:
+            today = self.stats.get(time.strftime("%F"), {}).get("alerts", 0)
+            return status_text(self.connected, max(len(self.by_user), 1), self.paused, today)
+        return self.client_status(uid)
+
+    def recent_items(self, uid: str, is_owner: bool) -> list:
+        items = []
+        try:
+            for line in RECENT_FILE.read_text(encoding="utf-8").splitlines():
+                d = json.loads(line)
+                if is_owner or str(d.get("uid", "")) == uid:
+                    items.append((d.get("service", ""), d.get("score", 0), d.get("text", "")))
+        except Exception:
+            pass
+        return list(reversed(items[-5:]))
+
+    def home_markup(self, uid: str, is_owner: bool) -> dict:
+        base = menu_markup(self.paused) if is_owner else client_menu(self.rec(uid))
+        url = self.miniapp_url
+        if not url.startswith("https://"):
+            return base
+        rec = self.rec(uid)
+        payload = {"known": True, "active": True if is_owner else is_active(rec),
+                   "days": 30 if is_owner else max(0, int((rec.get("expires", 0) - time.time()) // 86400)),
+                   "linked": uid in self.by_user, "paused": self.paused,
+                   "muted": rec.get("muted_until", 0) > time.time(),
+                   "alerts": self.stats.get(time.strftime("%F"), {}).get("alerts", 0)
+                   if is_owner else (rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0),
+                   "recent": [[a, b, str(c)[:80]] for a, b, c in self.recent_items(uid, is_owner)]}
+        d = base64.urlsafe_b64encode(
+            json.dumps(payload, ensure_ascii=False).encode()).decode().rstrip("=")
+        sep = "&" if "?" in url else "?"
+        row = [{"text": "📱 فتح التطبيق", "style": "success",
+                "web_app": {"url": f"{url}{sep}d={d}"}}]
+        return {"inline_keyboard": [row] + base["inline_keyboard"]}
+
     async def handle_update(self, upd: dict) -> None:
         msg = upd.get("message") or {}
         cb = upd.get("callback_query") or {}
@@ -1371,13 +1471,46 @@ class SimpleBot:
         if frm.get("first_name"):
             rec["name"] = frm["first_name"]
         text = (msg.get("text") or "").strip()
+        # بيانات Mini App (إطلاق زر لوحة مفاتيح): إجراء معروف فقط، والمرسل موثوق من التحديث
+        wad = (msg.get("web_app_data") or {}).get("data", "")
+        if wad:
+            try:
+                action = str(json.loads(wad).get("action", ""))
+            except Exception:
+                action = ""
+            action = {"settings": "settings" if is_owner else "csettings",
+                      "phrases": "myphrases"}.get(action, action)
+            if action in ("recent", "account", "csettings", "settings", "myphrases",
+                          "mute", "link", "reqact", "admin", "report", "home"):
+                cb = {"data": action, "id": "", "from": frm, "message": msg}
+                upd = {**upd, "callback_query": cb}
+                msg = {}
+                text = ""
+            else:
+                return
         # خطوات إدخال: جملة / هاتف / رمز / كلمة تحقق
         if text and uid in self.flow:
             await self.handle_flow(uid, text, msg, is_owner)
             return
         if cb:
-            await self.answer_callback(cb.get("id", ""))
             data = cb.get("data", "")
+            cb_msg = cb.get("message") or {}
+            if cb.get("id") and data not in ("noop",) and not data.startswith(("fb:", "fbmore:")):
+                await self.answer_callback(cb.get("id", ""))
+            if cb_msg.get("message_id") and not data.startswith(("fb:", "fbmore:")):
+                self._edit_ctx.set((uid, cb_msg["message_id"]))
+            if data == "noop":
+                await self.answer_callback(cb.get("id", ""))
+                return
+            if data.startswith("fbmore:"):
+                await self.answer_callback(cb.get("id", ""))
+                h = data.split(":", 1)[1]
+                item = self.pending_fb.get(h, {})
+                if _ui is not None and cb_msg.get("message_id"):
+                    await self.edit_markup(uid, cb_msg["message_id"],
+                                           _ui.alert_markup(h, link_url=item.get("link", ""),
+                                                            expanded=True))
+                return
             if is_owner and data.startswith(("act:", "rej:")):
                 cid = data.split(":", 1)[1]
                 if data.startswith("act:"):
@@ -1387,7 +1520,7 @@ class SimpleBot:
                     save_clients(self.store)
                     await self.send("<b>تم تفعيل اشتراكك 30 يومًا</b>\nاضغط «ربط حسابي» لبدء المراقبة.",
                                     client_menu(r), chat_id=cid)
-                    await self.send(f"تم تفعيل العميل {cid} لمدة 30 يومًا.", menu_markup(self.paused))
+                    await self.send("تم تفعيل العميل لمدة 30 يومًا.", back_markup("clients"))
                 else:
                     await self.send("تم رفض طلب التفعيل.", client_menu(self.rec(cid)), chat_id=cid)
                 return
@@ -1400,8 +1533,9 @@ class SimpleBot:
                          else {"ts": int(time.time()), "uid": uid, "verdict": verdict,
                                "label": item.get("label"), "service": item.get("service")})
                 _append_jsonl(FEEDBACK_FILE, entry)
-                await self.send("سُجّل تقييمك، شكرًا. يُراجع قبل أي تعلّم." ,
-                                menu_markup(self.paused) if is_owner else client_menu(rec), chat_id=uid)
+                await self.answer_callback(cb.get("id", ""), "سُجّل تقييمك، شكرًا ✓")
+                if _ui is not None and cb_msg.get("message_id"):
+                    await self.edit_markup(uid, cb_msg["message_id"], _ui.evaluated_markup())
                 return
             if data == "review" and is_owner:
                 ok = no = cand = 0; wrong = []
@@ -1417,7 +1551,7 @@ class SimpleBot:
                 txt = (f"<b>مراجعة التعلم</b>\nمناسبة: {ok}\nليست طلبًا: {no}\n"
                        f"عبارات محتملة للمراجعة: {cand}")
                 if wrong: txt += "\n\nأحدث الخاطئة:\n" + "\n".join("• " + html.escape(x) for x in wrong[-5:])
-                await self.send(txt, menu_markup(self.paused))
+                await self.send(txt, back_markup("admin"))
                 return
             if is_owner and data.startswith("set:"):
                 st = self.settings
@@ -1430,19 +1564,25 @@ class SimpleBot:
                 elif data == "set:report":
                     st["daily_report"] = not st["daily_report"]
                 save_settings(st)
-                await self.send(settings_text(st), settings_markup(st))
+                adv = data.startswith("set:min:") or data == "set:dedup"
+                await self.send(settings_text(st, adv), settings_markup(st, adv))
                 return
             if data == "settings" and is_owner:
                 await self.send(settings_text(self.settings), settings_markup(self.settings))
                 return
-            if data == "report" and is_owner:
-                await self.send(report_text(self.stats, 1) + "\n\n" + report_text(self.stats, 7),
-                                menu_markup(self.paused))
+            if data == "settings_adv" and is_owner:
+                await self.send(settings_text(self.settings, True),
+                                settings_markup(self.settings, True))
+                return
+            if data in ("report", "report7") and is_owner:
+                days = 7 if data == "report7" else 1
+                await self.send(report_text(self.stats, days),
+                                _ui.report_markup(days) if _ui else back_markup("admin"))
                 return
             if data == "categories":
                 cats = "\n".join("• " + c for c in _LEGIT_CATS)
-                await self.send("<b>تصنيفات الخدمات المشروعة</b>\n" + cats,
-                                menu_markup(self.paused) if is_owner else client_menu(rec), chat_id=uid)
+                await self.send("<b>🏷 التصنيفات</b>\n" + cats,
+                                back_markup("admin" if is_owner else "home"), chat_id=uid)
                 return
             if data == "testmsg" and (is_owner or is_active(rec)):
                 self.flow[uid] = {"step": "testmsg"}
@@ -1451,20 +1591,22 @@ class SimpleBot:
             if data == "reqact" and not is_owner:
                 name = html.escape(rec.get("name", "عميل"))
                 await self.send("وصل طلبك، بانتظار تفعيل المالك.", client_menu(rec), chat_id=uid)
-                await self.send(f"<b>طلب تفعيل جديد</b>\n{name} ({uid})",
+                await self.send(f"<b>طلب تفعيل جديد</b>\n{name}",
                                 {"inline_keyboard": [[
-                                    {"text": "تفعيل 30 يوم", "callback_data": f"act:{uid}"},
-                                    {"text": "رفض", "callback_data": f"rej:{uid}"}]]})
+                                    {"text": "✓ تفعيل 30 يوم", "callback_data": f"act:{uid}", "style": "success"},
+                                    {"text": "✕ رفض", "callback_data": f"rej:{uid}", "style": "danger"}]]})
                 return
             if data == "clients" and is_owner:
-                lines = []
+                clients = []
                 for cid, r in self.store.items():
                     if cid == str(self.owner_id):
                         continue
                     left = max(0, int((r.get("expires", 0) - time.time()) // 86400))
-                    lines.append(f"{html.escape(r.get('name','عميل'))} ({cid}): {'مفعّل، باقي '+str(left)+' يوم' if is_active(r) else 'غير مفعّل'}")
-                await self.send("<b>العملاء</b>\n" + ("\n".join(lines) or "لا عملاء بعد."),
-                                menu_markup(self.paused))
+                    clients.append((r.get("name", "عميل"), is_active(r), left,
+                                    cid in self.by_user))
+                txt = (_ui.format_accounts(str(self.owner_id) in self.by_user, clients)
+                       if _ui else "<b>الحسابات</b>")
+                await self.send(txt, _ui.account_markup() if _ui else back_markup())
                 return
             if data == "addphrase" and (is_owner or is_active(rec)):
                 self.flow[uid] = {"step": "phrase"}
@@ -1473,8 +1615,9 @@ class SimpleBot:
                 return
             if data == "myphrases":
                 ph = self.phrases_for(uid)
-                await self.send("<b>جملي</b>\n" + ("\n".join("• " + html.escape(x) for x in ph) or "لا جمل بعد."),
-                                menu_markup(self.paused) if is_owner else client_menu(rec), chat_id=uid)
+                await self.send("<b>✍️ جملي</b>\n" + ("\n".join("• " + html.escape(x) for x in ph)
+                                or "لا جمل بعد. أضف جملة طلب كاملة وسننبّهك عند مشابهتها."),
+                                _ui.phrases_markup() if _ui else back_markup(), chat_id=uid)
                 return
             if data == "link" and (is_owner or is_active(rec)):
                 self.flow[uid] = {"step": "phone"}
@@ -1483,8 +1626,41 @@ class SimpleBot:
             if data == "mute" and is_active(rec):
                 rec["muted_until"] = 0 if rec.get("muted_until", 0) > time.time() else int(time.time()) + 3600
                 save_clients(self.store)
-                await self.send("تم الكتم ساعة." if rec["muted_until"] else "تم إلغاء الكتم.",
-                                client_menu(rec), chat_id=uid)
+                await self.send(self.client_status(uid), self.home_markup(uid, False), chat_id=uid)
+                return
+            if data == "admin" and is_owner:
+                await self.send("<b>🛠 الإدارة</b>\nالتقارير والإعدادات والأدوات التقنية.",
+                                _ui.admin_markup() if _ui else back_markup())
+                return
+            if data == "account" and not is_owner:
+                left = max(0, int((rec.get("expires", 0) - time.time()) // 86400))
+                txt = (_ui.format_account(is_active(rec), left, uid in self.by_user)
+                       if _ui else "<b>حسابي</b>")
+                await self.send(txt, _ui.account_markup() if _ui else back_markup(), chat_id=uid)
+                return
+            if data == "csettings" and not is_owner:
+                muted = rec.get("muted_until", 0) > time.time()
+                await self.send("<b>⚙️ الإعدادات</b>",
+                                _ui.client_settings_markup(muted) if _ui else back_markup(),
+                                chat_id=uid)
+                return
+            if data == "recent" and (is_owner or is_active(rec)):
+                items = self.recent_items(uid, is_owner)
+                txt = _ui.format_recent(items) if _ui else "<b>آخر الفرص</b>"
+                await self.send(txt, back_markup(), chat_id=uid)
+                return
+            if data == "health" and is_owner:
+                up = int((time.time() - self.started_at) // 60)
+                await self.send(f"<b>📡 صحة النظام</b>\nالحسابات: {self.connected}/{max(len(self.by_user),1)}\n"
+                                f"المراقبة: {'متوقفة' if self.paused else 'تعمل'}\nمدة التشغيل: {up} دقيقة\n"
+                                f"صندوق الصادر: {len(self.outbox)} | حد الإرسال: {self.settings['min_score']}/100\n"
+                                f"المعالجة المعلقة: {len(self.ledger.pending()) if self.ledger else 0} | "
+                                f"فشل نهائي: {len(self.ledger.dead()) if self.ledger else 0}",
+                                back_markup("admin"))
+                return
+            if data == "toggle_confirm" and is_owner:
+                await self.send("<b>إيقاف المراقبة؟</b>\nلن تصلك فرص جديدة حتى تشغّلها.",
+                                _ui.confirm_pause_markup() if _ui else back_markup())
                 return
             if data == "toggle" and is_owner:
                 self.paused = not self.paused
@@ -1492,29 +1668,23 @@ class SimpleBot:
                 write_status(self.connected, len(self.clients), self.paused)
             if data == "test" and (is_owner or is_active(rec)):
                 await self.send("<b>تنبيه تجريبي</b>\nالبوت يرسل التنبيهات بشكل صحيح.",
-                                menu_markup(self.paused) if is_owner else client_menu(rec), chat_id=uid)
+                                back_markup(), chat_id=uid)
                 return
-            # الحالة
-            if is_owner:
-                await self.send(status_text(self.connected, len(self.clients), self.paused),
-                                menu_markup(self.paused))
-            else:
-                await self.send(self.client_status(uid), client_menu(rec), chat_id=uid)
+            # الرئيسية (home/status وأي زر قديم)
+            self.flow.pop(uid, None)
+            await self.send(self.home_text(uid, is_owner),
+                            self.home_markup(uid, is_owner), chat_id=uid)
         elif text.startswith("/") or text in ("القائمة",):
             cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else "/start"
             arg = text[len(text.split()[0]):].strip() if text.startswith("/") else ""
             menu = menu_markup(self.paused) if is_owner else client_menu(rec)
-            if cmd in ("/start", "/menu"):
-                await self.send(status_text(self.connected, len(self.clients), self.paused) if is_owner
-                                else self.client_status(uid), menu, chat_id=uid)
+            if cmd in ("/start", "/menu", "/status"):
+                await self.send(self.home_text(uid, is_owner),
+                                self.home_markup(uid, is_owner), chat_id=uid)
             elif cmd == "/help":
-                await self.send("<b>الأوامر</b>\n/status الحالة\n/test نص — اختبار تصنيف\n"
-                                "/stats و/report التقارير\n/settings الإعدادات\n/categories التصنيفات\n"
-                                "/threshold 60 حد الإرسال\n/pause و/resume المراقبة\n/recent آخر التنبيهات\n/health صحة النظام",
-                                menu, chat_id=uid)
-            elif cmd == "/status":
-                await self.send(status_text(self.connected, len(self.clients), self.paused) if is_owner
-                                else self.client_status(uid), menu, chat_id=uid)
+                await self.send("<b>المساعدة</b>\nمن القائمة: آخر الفرص، حسابك، جملي، والإعدادات.\n"
+                                "الأوامر القديمة ما زالت تعمل لمن يعرفها.",
+                                back_markup(), chat_id=uid)
             elif cmd == "/test" and (is_owner or is_active(rec)):
                 if arg:
                     await self.send(format_test(classify_message(arg)), menu, chat_id=uid)
@@ -1522,48 +1692,47 @@ class SimpleBot:
                     self.flow[uid] = {"step": "testmsg"}
                     await self.send("اكتب الرسالة بعد الأمر، مثال:\n/test أبي أحد يسوي لي عرض بوربوينت", chat_id=uid)
             elif cmd in ("/stats", "/report") and is_owner:
-                await self.send(report_text(self.stats, 1) + "\n\n" + report_text(self.stats, 7), menu)
+                await self.send(report_text(self.stats, 1),
+                                _ui.report_markup(1) if _ui else back_markup("admin"))
             elif cmd == "/settings" and is_owner:
                 await self.send(settings_text(self.settings), settings_markup(self.settings))
             elif cmd == "/categories":
-                await self.send("<b>تصنيفات الخدمات المشروعة</b>\n" + "\n".join("• " + c for c in _LEGIT_CATS), menu, chat_id=uid)
+                await self.send("<b>🏷 التصنيفات</b>\n" + "\n".join("• " + c for c in _LEGIT_CATS),
+                                back_markup("admin" if is_owner else "home"), chat_id=uid)
             elif cmd in ("/threshold", "/sensitivity") and is_owner:
                 try:
                     self.settings["min_score"] = max(30, min(95, int(arg)))
                     save_settings(self.settings)
-                    await self.send(settings_text(self.settings), settings_markup(self.settings))
+                    await self.send(settings_text(self.settings, True),
+                                    settings_markup(self.settings, True))
                 except Exception:
-                    await self.send("اكتب رقمًا، مثال: /threshold 60", menu)
+                    await self.send("اكتب رقمًا، مثال: /threshold 60", back_markup("admin"))
             elif cmd == "/pause" and is_owner:
                 self.paused = True; save_paused(True)
                 write_status(self.connected, len(self.clients), self.paused)
-                await self.send("تم إيقاف المراقبة.", menu_markup(self.paused))
+                await self.send(self.home_text(uid, True), self.home_markup(uid, True))
             elif cmd == "/resume" and is_owner:
                 self.paused = False; save_paused(False)
                 write_status(self.connected, len(self.clients), self.paused)
-                await self.send("تم تشغيل المراقبة.", menu_markup(self.paused))
-            elif cmd == "/recent" and is_owner:
-                lines = []
-                try:
-                    for line in RECENT_FILE.read_text(encoding="utf-8").splitlines()[-10:]:
-                        d = json.loads(line)
-                        lines.append(f"• {d.get('service','')} ({d.get('score',0)}/100) — {html.escape(str(d.get('text',''))[:80])}")
-                except Exception:
-                    pass
-                await self.send("<b>آخر التنبيهات</b>\n" + ("\n".join(reversed(lines)) or "لا تنبيهات بعد."), menu)
+                await self.send(self.home_text(uid, True), self.home_markup(uid, True))
+            elif cmd == "/recent" and (is_owner or is_active(rec)):
+                items = self.recent_items(uid, is_owner)
+                await self.send(_ui.format_recent(items) if _ui else "<b>آخر الفرص</b>",
+                                back_markup(), chat_id=uid)
             elif cmd == "/health" and is_owner:
                 up = int((time.time() - self.started_at) // 60)
                 await self.send(f"<b>صحة النظام</b>\nالحسابات: {self.connected}/{max(len(self.by_user),1)}\n"
                                 f"المراقبة: {'متوقفة' if self.paused else 'تعمل'}\nمدة التشغيل: {up} دقيقة\n"
                                 f"صندوق الصادر: {len(self.outbox)} | حد الإرسال: {self.settings['min_score']}/100\n"
                                 f"المعالجة المعلقة: {len(self.ledger.pending()) if self.ledger else 0} | "
-                                f"فشل نهائي: {len(self.ledger.dead()) if self.ledger else 0}", menu)
+                                f"فشل نهائي: {len(self.ledger.dead()) if self.ledger else 0}",
+                                back_markup("admin"))
             elif cmd == "/feedback" and is_owner:
-                await self.send("قيّم كل تنبيه بأزراره: مناسب / ليس طلبًا / إعلان / تصنيف خاطئ / مهم جدًا. تُراجع قبل أي تعلّم.", menu)
+                await self.send("قيّم كل تنبيه بأزراره: مناسبة / ليست طلبًا، والبقية في «خيارات التقييم». تُراجع قبل أي تعلّم.", back_markup("admin"))
             elif cmd == "/groups" and is_owner:
-                await self.send("المراقبة تشمل مجموعات الحسابات المرتبطة المتاحة. التفاصيل في «الحالة».", menu)
+                await self.send("المراقبة تشمل مجموعات الحسابات المرتبطة المتاحة.", back_markup("admin"))
             else:
-                await self.send("أمر غير معروف أو غير متاح لك. اكتب /help", menu, chat_id=uid)
+                await self.send("أمر غير معروف أو غير متاح لك. اكتب /help", back_markup(), chat_id=uid)
 
     def client_status(self, uid: str) -> str:
         rec = self.rec(uid)
@@ -1571,7 +1740,8 @@ class SimpleBot:
             left = max(0, int((rec.get("expires", 0) - time.time()) // 86400))
             today = rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0
             return _ui.safe(lambda: _ui.format_client_status(
-                is_active(rec), left, uid in self.by_user, today))
+                is_active(rec), left, uid in self.by_user, today,
+                rec.get("muted_until", 0) > time.time()))
         return "<b>مراقبة المجموعات</b>"
 
     async def handle_flow(self, uid: str, text: str, msg: dict, is_owner: bool) -> None:
@@ -1580,13 +1750,14 @@ class SimpleBot:
         menu = menu_markup(self.paused) if is_owner else client_menu(rec)
         if flow["step"] == "testmsg":
             self.flow.pop(uid, None)
-            await self.send(format_test(classify_message(text)), menu, chat_id=uid); return
+            await self.send(format_test(classify_message(text)),
+                            back_markup("admin" if is_owner else "home"), chat_id=uid); return
         if flow["step"] == "phrase":
             if len(text.split()) < 3:
                 await self.send("اكتب جملة كاملة من 3 كلمات على الأقل.", chat_id=uid); return
             rec.setdefault("phrases", []).append(text[:200])
             save_clients(self.store); self.flow.pop(uid, None)
-            await self.send("تمت إضافة الجملة ✅", menu, chat_id=uid); return
+            await self.send("تمت إضافة الجملة ✅", back_markup(), chat_id=uid); return
         if flow["step"] == "phone":
             phone = re.sub(r"[^+0-9]", "", text)
             if len(phone) < 9:
@@ -1836,18 +2007,20 @@ class SimpleBot:
         rec["alerts"] = rec.get("alerts", 0) + 1
         save_clients(self.store)
         h = hashlib.sha1((uid + str(event.chat_id) + str(event.id)).encode()).hexdigest()[:12]
-        self.pending_fb[h] = {"text": text[:300], "label": result["label"], "service": result["service"]}
+        self.pending_fb[h] = {"text": text[:300], "label": result["label"],
+                              "service": result["service"], "link": link_url}
         if len(self.pending_fb) > 300:
             self.pending_fb = dict(list(self.pending_fb.items())[-300:])
         try: atomic_write(PENDING_FB_FILE, json.dumps(self.pending_fb, ensure_ascii=False))
         except Exception: pass
-        markup = (_ui.alert_markup(h, copy_text=text, link_url=link_url) if _ui is not None
-                  else {"inline_keyboard": [[{"text": "نسخ الطلب",
-                                               "copy_text": {"text": text[:256]}}]]})
+        markup = (_ui.alert_markup(h, link_url=link_url) if _ui is not None
+                  else {"inline_keyboard": [[
+                      {"text": "✓ مناسبة", "callback_data": f"fb:ok:{h}"},
+                      {"text": "✕ ليست طلبًا", "callback_data": f"fb:no:{h}"}]]})
         self.dedup = dedup_record(self.dedup, uid, text, int(self.settings.get("dedup_hours", 48)))
         save_dedup(self.dedup)
         record_stat(self.stats, result, ms, alerted=True); save_stats(self.stats)
-        _append_jsonl(RECENT_FILE, {"ts": int(time.time()), "service": result.get("service"),
+        _append_jsonl(RECENT_FILE, {"ts": int(time.time()), "uid": uid, "service": result.get("service"),
                                     "score": result.get("score"), "text": text[:200]})
         # لا نعطّل استقبال الرسائل التالية بانتظار الإرسال
         asyncio.create_task(self.send(alert, markup, chat_id=uid, queue=True))
@@ -1892,7 +2065,8 @@ class SimpleBot:
             if (self.settings.get("daily_report") and self._last_report_day != today
                     and int(time.strftime("%H")) >= int(self.settings.get("report_hour", 21))):
                 self._last_report_day = today
-                await self.send(report_text(self.stats, 1), menu_markup(self.paused))
+                await self.send(report_text(self.stats, 1),
+                                _ui.report_markup(1) if _ui else back_markup("admin"))
             await self.check_subscriptions()
 
     async def check_subscriptions(self) -> None:
@@ -1937,6 +2111,15 @@ class SimpleBot:
                 timeout=15)
         except Exception:
             pass
+        if self.miniapp_url.startswith("https://"):
+            try:
+                await self._http.post(
+                    f"https://api.telegram.org/bot{self.bot_token}/setChatMenuButton",
+                    json={"menu_button": {"type": "web_app", "text": "التطبيق",
+                                          "web_app": {"url": self.miniapp_url}}},
+                    timeout=15)
+            except Exception:
+                pass
         await self.connect_accounts()
         log.info("البوت يعمل: %s حساب", self.connected)
         if _stab:
@@ -1979,15 +2162,15 @@ def selftest() -> int:
     assert classify_message("عندي مشروع حلو وعمل ممتاز من يبي يدخل خاص @o_5s10")["label"] == "ad"
     assert classify_message("تنبيه مهم مشكلة الكاميرا الثانية تواصل مع الدعم الفني ورفع تذكرة")["label"] == "irrelevant"
     assert classify_message("نوفر حل واجبات ومشاريع وتكاليف باسعار منافسة للتواصل واتساب")["label"] == "ad"
-    assert "الحالة" in status_text(2, 2, False)
-    assert menu_markup(False)["inline_keyboard"][0][1]["text"] == "إيقاف المراقبة"
-    assert menu_markup(True)["inline_keyboard"][3][0]["callback_data"] == "test"
+    assert "خدمتك تعمل الآن" in status_text(2, 2, False)
+    assert menu_markup(False)["inline_keyboard"][1][0]["callback_data"] == "toggle_confirm"
+    assert menu_markup(True)["inline_keyboard"][1][0]["callback_data"] == "toggle"
     assert phrase_match("ابغى أحد يسوي لي بحث تخرج ضروري", ["ابغى أحد يسوي لي بحث تخرج"])
     assert not phrase_match("سلام عليكم كيف الحال اليوم", ["ابغى أحد يسوي لي بحث تخرج"])
     assert is_active({"expires": time.time() + 100})
     assert not is_active({"expires": time.time() - 100})
     assert client_menu({"expires": 0})["inline_keyboard"][0][0]["callback_data"] == "reqact"
-    assert client_menu({"expires": time.time()+9999})["inline_keyboard"][0][1]["callback_data"] == "link"
+    assert client_menu({"expires": time.time()+9999})["inline_keyboard"][0][1]["callback_data"] == "account"
     assert len(_STAGE_PHRASES) >= 640 and len(_LEGIT_CATS) >= 24 and len(_LEGIT_PHRASES) >= 50
     # منع التكرار والإعدادات والتقارير والتنبيه
     store = dedup_record([], "u1", "ابي احد يصمم لي عرض بوربوينت", 48)
@@ -1999,7 +2182,7 @@ def selftest() -> int:
     assert "تقرير اليوم" in report_text(stats, 1)
     alert = format_alert(r, "نص <b>خطر</b>", "مجموعة", "طالب")
     assert "/100" in alert and "&lt;b&gt;" in alert
-    assert "درجة الفرصة" in format_test(r)
+    assert "الدرجة" in format_test(r)
     print("selftest ok")
     return 0
 

@@ -67,7 +67,7 @@ def test_page_interactive_no_copy():
     for rel in ("docs/index.html", "miniapp/index.html"):
         html = (ROOT / rel).read_text(encoding="utf-8")
         for needle in ("حفظ التعديلات", "phrInput", "saveBtn", "unlink",
-                       "pauseTrack", "minScore", "sendData", "النسخة الثامنة"):
+                       "pauseTrack", "minScore", "sendData", "النسخة التاسعة"):
             assert needle in html, (rel, needle)
         assert "نسخ الطلب" not in html and "966568197943" not in html
 
@@ -80,7 +80,7 @@ def test_keyboard_launch_and_payload():
         "https://example.github.io/app/?d=")
     d = btn["web_app"]["url"].split("d=", 1)[1]
     payload = json.loads(base64.urlsafe_b64decode(d + "=" * (-len(d) % 4)))
-    assert payload["v"] == 8 and payload["phrases_list"] == ["أبي مصمم عروض تقديمية"]
+    assert payload["v"] == 9 and payload["phrases_list"] == ["أبي مصمم عروض تقديمية"]
     assert payload["admin_settings"] is None and payload["clients_summary"] is None
     assert "966" not in json.dumps(payload["accounts_list"]).replace("•••", "x") or True
     admin = bot.miniapp_payload("222", True)

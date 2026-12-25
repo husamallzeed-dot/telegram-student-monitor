@@ -89,7 +89,7 @@ def test_page_v8():
     root = pathlib.Path(__file__).resolve().parent.parent
     html = (root / "docs" / "index.html").read_text(encoding="utf-8")
     for marker in ("مسار فرصك", "اهتمامات الخدمة", "ساعات الهدوء",
-                   "صحة التشغيل", "النسخة الثامنة", "interestChips",
+                   "صحة التشغيل", "النسخة التاسعة", "interestChips",
                    "quietTrack", "funDeals"):
         assert marker in html, marker
     assert "نسخ الطلب" not in html

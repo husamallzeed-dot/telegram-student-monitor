@@ -160,6 +160,17 @@ def format_opportunity(result: dict, text: str, group: str = "", who: str = "",
              f"{quote_tag}{esc(body)}</blockquote>"]
     if result.get("deadline"):
         lines.append(f"{RLM}⏰ الموعد المذكور: {esc(str(result['deadline']))}")
+    # v9: قوة الفرصة + تفاصيل الرد الجاهزة + ذاكرة المرسل + مادة المشترك
+    if result.get("power") is not None:
+        lines.append(f"{RLM}قوة الفرصة {bar(int(result['power']))} "
+                     f"{esc(str(result.get('power_label', '')))} · {int(result['power'])}/100")
+    chips = [str(c) for c in (result.get("detail_chips") or []) if c]
+    if chips:
+        lines.append(f"{RLM}🧩 تفاصيل جاهزة: {esc(' · '.join(chips[:5]))}")
+    if result.get("subject_match"):
+        lines.append(f"{RLM}🎓 من موادك: {esc(str(result['subject_match']))}")
+    if result.get("sender_note"):
+        lines.append(f"{RLM}{esc(str(result['sender_note']))}")
     if label == "probable":
         lines.append(f"{RLM}تحقق منها قبل التواصل.")
     # المرسل بسطر واضح مستقل: الاسم + @username رابطًا إن وُجد،

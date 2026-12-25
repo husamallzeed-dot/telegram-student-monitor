@@ -33,6 +33,10 @@ try:
     import v8 as _v8  # النسخة الثامنة: مواعيد/اهتمامات/هدوء/مسار فرص/صحة
 except Exception:
     _v8 = None
+try:
+    import v9 as _v9  # النسخة التاسعة: قوة فرصة/ذاكرة مرسل/متابعة/ضبط ذاتي
+except Exception:
+    _v9 = None
 STATE_FILE = ROOT / "simple_state.json"
 CLIENTS_FILE = ROOT / "clients.json"
 OUTBOX_FILE = ROOT / "outbox.json"
@@ -45,6 +49,7 @@ DEDUP_FILE = ROOT / "dedup.json"
 RECENT_FILE = ROOT / "recent.jsonl"
 AUDIT_FILE = ROOT / "audit.jsonl"
 HELD_FILE = ROOT / "held_alerts.json"
+SENDER_FILE = ROOT / "sender_memory.json"
 LEDGER_FILE = ROOT / "processing_ledger.json"
 ERRORS_FILE = ROOT / "classification_errors.jsonl"
 STATUS_FILE = ROOT / "logs" / "status.json"
@@ -1307,7 +1312,7 @@ def write_status(connected: int, total: int, paused: bool) -> None:
 
 # --- المرحلة الثانية: إعدادات وإحصائيات ومنع تكرار وتقارير (ملفات محلية، بلا أسرار) ---
 _DEFAULT_SETTINGS = {"min_score": 50, "probable_alerts": True, "dedup_hours": 48,
-                     "daily_report": True, "report_hour": 21}
+                     "daily_report": True, "report_hour": 21, "autotune": True}
 
 def load_settings() -> dict:
     out = dict(_DEFAULT_SETTINGS)
@@ -1393,7 +1398,9 @@ def _report_text_fallback(stats: dict, days: int = 1) -> str:
             f"متوسط درجة الفرصة: {avg_score}/100 | متوسط المعالجة: {avg_ms}ms\n"
             f"أكثر التصنيفات: {html.escape(top)}\n"
             f"مسار الفرص: تواصل {fun['contacted']} · اتفاق {fun['deals']} "
-            f"(نسبة اتفاق {fun['conv']}٪)")
+            f"(نسبة اتفاق {fun['conv']}٪)"
+            + (f"\n💡 {_v9.weekly_insight(stats, max(days, 7))['tip']}"
+               if _v9 else ""))
 
 def _tokens(t: str) -> set:
     return {w for w in t.split() if len(w) > 2}
@@ -1559,10 +1566,124 @@ class SimpleBot:
         self.started_at = time.time()
         self.last_seen: dict = {}
         self.held: list = load_held()
+        try: self.sender_mem: dict = json.loads(SENDER_FILE.read_text(encoding="utf-8"))
+        except Exception: self.sender_mem = {}
+        self._precision_cache: tuple = (0.0, {})
 
     def _save_outbox(self) -> None:
         try: atomic_write(OUTBOX_FILE, json.dumps(self.outbox, ensure_ascii=False))
         except Exception: log.warning("تعذّر حفظ صندوق الصادر")
+
+    def _save_sender(self) -> None:
+        try: atomic_write(SENDER_FILE, json.dumps(self.sender_mem, ensure_ascii=False))
+        except Exception: pass
+
+    def _save_pending(self) -> None:
+        try: atomic_write(PENDING_FB_FILE, json.dumps(self.pending_fb, ensure_ascii=False))
+        except Exception: pass
+
+    def _precision_map(self) -> dict:
+        """دقة كل خدمة من التقييمات الحقيقية (ذاكرة 10 دقائق، لا قراءة لكل رسالة)."""
+        ts, cached = self._precision_cache
+        if time.time() - ts < 600:
+            return cached
+        rows = []
+        try:
+            for line in FEEDBACK_FILE.read_text(encoding="utf-8").splitlines()[-3000:]:
+                try: rows.append(json.loads(line))
+                except Exception: pass
+        except Exception:
+            pass
+        result = _v9.service_precision_map(rows) if _v9 else {}
+        self._precision_cache = (time.time(), result)
+        return result
+
+    def _effective_min(self, service: str) -> int:
+        """حد الإرسال مع ضبط ذاتي آمن لكل خدمة (v9): تعديل محدود بعينة كافية."""
+        base = int(self.settings.get("min_score", 50))
+        if _v9 is None or not self.settings.get("autotune", True):
+            return base
+        row = self._precision_map().get(service or "", {"ok": 0, "no": 0})
+        return max(30, min(95, base + _v9.threshold_adjustment(row["ok"], row["no"])))
+
+    async def _deliver_alert(self, alert: str, markup, uid: str, event,
+                             result: dict, text: str, group: str, name: str,
+                             link_url: str, when: str, sender_id: str) -> None:
+        """v9 سرعة: التنبيه يُرسل فورًا، واسم المستخدم يُجلب ويُحرَّر لاحقًا
+        بدل انتظار الشبكة حتى 4 ثوانٍ قبل الإرسال."""
+        msg_id = await self.send(alert, markup, chat_id=uid, queue=True,
+                                 return_id=True)
+        if not isinstance(msg_id, int):
+            return
+        try:
+            fetched = await asyncio.wait_for(event.get_sender(), timeout=6)
+        except Exception:
+            return
+        if fetched is None:
+            return
+        username = getattr(fetched, "username", None) or ""
+        if not username:
+            for extra in getattr(fetched, "usernames", None) or []:
+                username = getattr(extra, "username", "") or ""
+                if username:
+                    break
+        full_name = " ".join(filter(None, [getattr(fetched, "first_name", ""),
+                                           getattr(fetched, "last_name", "")])) or name
+        if not username and full_name == name:
+            return
+        new_alert = format_alert(result, text, group, full_name, link_url,
+                                 when=when, username=username,
+                                 sender_id=sender_id)
+        try:
+            await self._http.post(
+                f"https://api.telegram.org/bot{self.bot_token}/editMessageText",
+                json={"chat_id": uid, "message_id": msg_id, "text": new_alert,
+                      "parse_mode": "HTML", "disable_web_page_preview": True,
+                      "reply_markup": markup}, timeout=15)
+        except Exception:
+            pass
+
+    def _report_with_insight(self, days: int) -> str:
+        txt = report_text(self.stats, days)
+        if _v9 is not None and "💡" not in txt:
+            ins = _v9.weekly_insight(self.stats, 7)
+            txt += (f"\n💡 {html.escape(ins['tip'])}"
+                    f"\nتواصل {ins['contact_rate']}٪ · اتفاق {ins['conv']}٪"
+                    + (f" · أفضل وقت {ins['best_window']}" if ins["best_window"] else ""))
+        return txt
+
+    async def _followup_tick(self) -> None:
+        """متابعة ذكية (v9): ساخنة بلا تواصل بعد 30د، وتواصل بلا اتفاق بعد 6س."""
+        if _v9 is None:
+            return
+        changed = False
+        for kind, h in _v9.due_followups(self.pending_fb)[:5]:
+            item = self.pending_fb.get(h) or {}
+            uid = str(item.get("uid", ""))
+            if not uid or not self.rec(uid).get("followups", True):
+                item["reminded_hot" if kind == "hot" else "reminded_deal"] = True
+                changed = True
+                continue
+            svc = html.escape(str(item.get("service", "فرصة")))
+            snippet = html.escape(str(item.get("text", ""))[:160])
+            if kind == "hot":
+                txt = (f"🔥 <b>فرصة ساخنة لم تُتابَع بعد</b> · {svc}\n"
+                       f"قوتها {int(item.get('power', 0))}/100 ومرّت 30 دقيقة.\n"
+                       f"<blockquote>{snippet}</blockquote>")
+                item["reminded_hot"] = True
+            else:
+                txt = (f"📩 <b>تواصلت ولم يُسجَّل اتفاق بعد</b> · {svc}\n"
+                       f"مرّت 6 ساعات؛ رسالة متابعة قصيرة قد تحسمها.\n"
+                       f"<blockquote>{snippet}</blockquote>")
+                item["reminded_deal"] = True
+            changed = True
+            markup = (_ui.pipeline_markup(h, "contact") if kind == "deal" and _ui
+                      else _ui.alert_markup(h, link_url=item.get("link", "")) if _ui
+                      else None)
+            await self.send(txt, markup, chat_id=uid, queue=True)
+            audit(uid, self.role(uid), "تذكير متابعة", kind)
+        if changed:
+            self._save_pending()
 
     async def flush_outbox(self) -> None:
         while True:
@@ -1588,7 +1709,7 @@ class SimpleBot:
                     item["next_try"] = now + min(1800, 60 * 2 ** min(item["tries"], 5))
                     self._save_outbox()
 
-    async def send(self, text: str, markup: dict | None = None, chat_id=None, queue: bool = False) -> bool:
+    async def send(self, text: str, markup: dict | None = None, chat_id=None, queue: bool = False, return_id: bool = False):
         target = chat_id or self.owner_id
         if not self.bot_token or not target:
             log.warning("لا يوجد بوت تنبيهات/مالك بعد")
@@ -1608,7 +1729,7 @@ class SimpleBot:
                     f"https://api.telegram.org/bot{self.bot_token}/editMessageText",
                     json=ep, timeout=20)
                 if r.status_code == 200:
-                    return True
+                    return ctx[1] if return_id else True
             except Exception:
                 pass
         payload = {"chat_id": target, "text": text, "parse_mode": "HTML",
@@ -1621,6 +1742,8 @@ class SimpleBot:
                     f"https://api.telegram.org/bot{self.bot_token}/sendMessage",
                     json=payload, timeout=20)
                 if r.status_code == 200:
+                    if return_id:
+                        return (r.json().get("result") or {}).get("message_id") or True
                     return True
             except Exception as exc:
                 log.warning("فشل إرسال (محاولة %s): %s", attempt + 1, type(exc).__name__)
@@ -1677,14 +1800,14 @@ class SimpleBot:
         return self.store.setdefault(uid, {"phrases": [], "expires": 0})
 
     def role(self, uid) -> str:
-        return role_for(uid, self.owner_id, self.deputy_ids)
+        return role_for(uid, getattr(self, 'owner_id', None), getattr(self, 'deputy_ids', set()))
 
     def is_admin(self, uid) -> bool:
         return self.role(uid) in ("owner", "deputy")
 
     def admin_ids(self) -> list[str]:
         ids = [str(self.owner_id)] if self.owner_id else []
-        return ids + [x for x in sorted(self.deputy_ids) if x not in ids]
+        return ids + [x for x in sorted(getattr(self, 'deputy_ids', set())) if x not in ids]
 
     def sync_admin_phrases(self) -> bool:
         """قائمة واحدة مشتركة للمالك ونائبه فقط؛ المشتركون يبقون معزولين."""
@@ -1840,7 +1963,7 @@ class SimpleBot:
                 "alerts": self.stats.get(time.strftime("%F"), {}).get("alerts", 0)
                 if is_owner else (rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0),
                 "recent": [[a, b, str(c)[:80]] for a, b, c in self.recent_items(uid, is_owner)],
-                "v": 8, "role": self.role(uid), "bot": self.bot_username,
+                "v": 9, "role": self.role(uid), "bot": self.bot_username,
                 "alert_mode": rec.get("alert_mode", "all"),
                 "phrases": len(rec.get("phrases", []) or []),
                 "phrases_list": [str(x)[:200] for x in (rec.get("phrases", []) or [])[:30]],
@@ -1875,7 +1998,26 @@ class SimpleBot:
                 "top_services": (_v8.top_services(self.stats, 7)
                                  if _v8 and is_owner else []),
                 "health": self.health_payload() if is_owner else None,
-                "audit": self.audit_tail() if is_owner else []}
+                "audit": self.audit_tail() if is_owner else [],
+                # v9: متابعة/مواد/ضبط ذاتي/ذروة/رؤى/مخاطر عملاء
+                "subjects": (_v9.clean_subjects(rec.get("subjects"))
+                             if _v9 else []),
+                "followups_on": bool(rec.get("followups", True)),
+                "followups_pending": (_v9.pending_followup_count(
+                    self.pending_fb, uid) if _v9 else 0),
+                "returning_senders": (sum(
+                    1 for r in self.sender_mem.values()
+                    if int(r.get("n", 0)) > 1) if is_owner and _v9 else 0),
+                "autotune_on": bool(self.settings.get("autotune", True)),
+                "autotune_rows": (_v9.autotune_rows(self._precision_map())
+                                  if is_owner and _v9 else []),
+                "heatmap": (_v9.hour_heatmap(self.stats, 7)
+                            if is_owner and _v9 else []),
+                "insight": (_v9.weekly_insight(self.stats, 7)
+                            if is_owner and _v9 else None),
+                "client_risks": (_v9.client_risks(
+                    self.store, set(self.admin_ids()))
+                    if is_owner and _v9 else [])}
 
     def miniapp_url_for(self, uid: str, is_owner: bool) -> str:
         url = self.miniapp_url
@@ -1956,6 +2098,8 @@ class SimpleBot:
                     cur["dedup_hours"] = st["dedup_hours"]
                 if isinstance(st.get("daily_report"), bool):
                     cur["daily_report"] = st["daily_report"]
+                if isinstance(st.get("autotune"), bool):
+                    cur["autotune"] = st["autotune"]
                 save_settings(cur)
                 done.append(f"إعدادات الإدارة: حد الإرسال {cur['min_score']}/100، "
                             f"منع التكرار {cur['dedup_hours']} ساعة")
@@ -1974,6 +2118,19 @@ class SimpleBot:
                 rec["quiet"] = new_q
                 done.append(f"ساعات الهدوء: {'مفعّلة' if new_q['on'] else 'مغلقة'} "
                             f"{new_q['start']}:00–{new_q['end']}:00")
+        if can_edit and _v9 is not None and isinstance(changes.get("subjects"), list):
+            new_s = _v9.clean_subjects(changes["subjects"])
+            if new_s != _v9.clean_subjects(rec.get("subjects")):
+                rec["subjects"] = new_s
+                if self.is_admin(uid):  # مواد المالك/النائب متزامنة
+                    for other in self.admin_ids():
+                        self.rec(other)["subjects"] = list(new_s)
+                done.append("موادي: " + ("، ".join(new_s) if new_s else "لا مواد"))
+        if can_edit and isinstance(changes.get("followups"), bool):
+            if bool(rec.get("followups", True)) != changes["followups"]:
+                rec["followups"] = changes["followups"]
+                done.append("تذكير المتابعة الذكي: "
+                            + ("مفعّل 🔥" if changes["followups"] else "مغلق"))
         if done:
             save_clients(self.store)
             audit(uid, self.role(uid), "تعديل من التطبيق", "؛ ".join(done)[:60])
@@ -2095,7 +2252,14 @@ class SimpleBot:
                     stage = "📩 تم التواصل" if verdict == "contact" else "🤝 تم الاتفاق"
                     if item.get("stage") != verdict:
                         item["stage"] = verdict
+                        item["stage_ts"] = int(time.time())
+                        item.setdefault("uid", uid)
                         self.pending_fb[h] = item
+                        if _v9 is not None and item.get("sender_key"):
+                            _v9.sender_outcome(
+                                self.sender_mem, item["sender_key"],
+                                "contacted" if verdict == "contact" else "deals")
+                            self._save_sender()
                         try: atomic_write(PENDING_FB_FILE, json.dumps(
                             self.pending_fb, ensure_ascii=False))
                         except Exception: pass
@@ -2103,6 +2267,11 @@ class SimpleBot:
                         day["contacted" if verdict == "contact" else "deals"] = \
                             int(day.get("contacted" if verdict == "contact"
                                         else "deals", 0)) + 1
+                        svc_key = ("by_service_contacted" if verdict == "contact"
+                                   else "by_service_deals")
+                        svc_map = day.setdefault(svc_key, {})
+                        svc_name = str(item.get("service", "طلب جامعي"))
+                        svc_map[svc_name] = int(svc_map.get(svc_name, 0)) + 1
                         save_stats(self.stats)
                         rec[verdict + "ed" if verdict == "contact" else "deals"] = \
                             int(rec.get("contacted" if verdict == "contact"
@@ -2115,9 +2284,26 @@ class SimpleBot:
                         await self.edit_markup(uid, cb_msg["message_id"],
                                                _ui.pipeline_markup(h, verdict))
                     return
-                item = self.pending_fb.pop(h, {})
-                try: atomic_write(PENDING_FB_FILE, json.dumps(self.pending_fb, ensure_ascii=False))
-                except Exception: pass
+                # v9: التقييم الإيجابي يبقي الفرصة في مسار المتابعة،
+                # والسلبي يغلقها ويُسجَّل في ذاكرة المرسل.
+                if verdict in ("ok", "important"):
+                    item = self.pending_fb.get(h, {})
+                    item["rated"] = verdict
+                    item.setdefault("uid", uid)
+                    if h in self.pending_fb:
+                        self.pending_fb[h] = item
+                    if _v9 is not None and item.get("sender_key"):
+                        _v9.sender_outcome(self.sender_mem,
+                                           item["sender_key"], "ok")
+                        self._save_sender()
+                else:
+                    item = self.pending_fb.pop(h, {})
+                    if _v9 is not None and item.get("sender_key"):
+                        _v9.sender_outcome(self.sender_mem,
+                                           item["sender_key"], "no")
+                        self._save_sender()
+                self._precision_cache = (0.0, {})  # ضبط ذاتي يتحدث فورًا
+                self._save_pending()
                 entry = (_p3.review_entry(uid, verdict, item) if _p3 and verdict in _p3.REVIEW_VERDICTS
                          else {"ts": int(time.time()), "uid": uid, "verdict": verdict,
                                "label": item.get("label"), "service": item.get("service")})
@@ -2166,7 +2352,7 @@ class SimpleBot:
                 return
             if data in ("report", "report7") and is_owner:
                 days = 7 if data == "report7" else 1
-                await self.send(report_text(self.stats, days),
+                await self.send(self._report_with_insight(days),
                                 _ui.report_markup(days) if _ui else back_markup("admin"))
                 return
             if data == "categories":
@@ -2336,7 +2522,7 @@ class SimpleBot:
                     self.flow[uid] = {"step": "testmsg"}
                     await self.send("اكتب الرسالة بعد الأمر، مثال:\n/test أبي أحد يسوي لي عرض بوربوينت", chat_id=uid)
             elif cmd in ("/stats", "/report") and is_owner:
-                await self.send(report_text(self.stats, 1),
+                await self.send(self._report_with_insight(1),
                                 _ui.report_markup(1) if _ui else back_markup("admin"))
             elif cmd == "/settings" and is_owner:
                 await self.send(settings_text(self.settings), settings_markup(self.settings))
@@ -2757,7 +2943,8 @@ class SimpleBot:
             record_stat(self.stats, result, ms); self._stats_dirty += 1
             if self.health: self.health.done()
             return
-        if int(result.get("score", 0)) < int(self.settings.get("min_score", 50)):
+        # v9: حد لكل خدمة مضبوط ذاتيًا من التقييمات (الجملة المخصصة تتجاوزه)
+        if not custom and int(result.get("score", 0)) < self._effective_min(result.get("service", "")):
             record_candidate(text, result)
             record_stat(self.stats, result, ms); self._stats_dirty += 1
             if self.health: self.health.done()
@@ -2792,18 +2979,10 @@ class SimpleBot:
         self._seen.add(key)
         if len(self._seen) > 5000:
             self._seen.clear()
-        # من الذاكرة المؤقتة فقط: لا ننتظر الشبكة قبل التنبيه
+        # v9 سرعة: من الذاكرة المؤقتة فقط قبل الإرسال؛ اسم المستخدم يُجلب
+        # بعد الإرسال ويُحرَّر في البطاقة، فلا انتظار شبكة قبل التنبيه.
         chat = getattr(event, "chat", None)
         sender = getattr(event, "sender", None)
-        if sender is None or not getattr(sender, "username", None):
-            # المرسل غير موجود في الذاكرة المؤقتة غالبًا: اجلبه فعليًا
-            # بمهلة قصيرة حتى يظهر @username، دون تعطيل طويل للتنبيه.
-            try:
-                fetched = await asyncio.wait_for(event.get_sender(), timeout=4)
-                if fetched is not None:
-                    sender = fetched
-            except Exception:
-                pass
         group = getattr(chat, "title", "") or "مجموعة"
         name = " ".join(filter(None, [
             getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])) or "طالب"
@@ -2825,6 +3004,23 @@ class SimpleBot:
             when = event.date.astimezone().strftime("%H:%M")
         except Exception:
             pass
+        # v9 إثراء: تفاصيل رد جاهزة + ذاكرة مرسل + مادة المشترك + قوة فرصة
+        skey = ""
+        if _v9 is not None:
+            details = _v9.extract_details(normalize(text))
+            skey = _v9.sender_key(uid, sender_id)
+            hist = _v9.sender_record(self.sender_mem, skey) if skey else {}
+            subj = _v9.subject_match(normalize(text),
+                                     _v9.clean_subjects(rec.get("subjects")),
+                                     normalize)
+            result = {**result, "detail_chips": details.get("chips", []),
+                      "subject_match": subj,
+                      "sender_note": _v9.sender_note(hist)}
+            result["power"] = _v9.deal_power(result, details, hist, bool(subj))
+            result["power_label"] = _v9.power_label(result["power"])
+            if skey:
+                _v9.sender_touch(self.sender_mem, skey, result.get("service", ""))
+                self._save_sender()
         alert = format_alert(result, text, group, who, link_url, when=when,
                              username=username, sender_id=sender_id)
         day = time.strftime("%F")
@@ -2834,7 +3030,11 @@ class SimpleBot:
         save_clients(self.store)
         h = hashlib.sha1((uid + str(event.chat_id) + str(event.id)).encode()).hexdigest()[:12]
         self.pending_fb[h] = {"text": text[:300], "label": result["label"],
-                              "service": result["service"], "link": link_url}
+                              "service": result["service"], "link": link_url,
+                              "ts": int(time.time()), "uid": uid,
+                              "score": int(result.get("score", 0)),
+                              "power": int(result.get("power", 0)),
+                              "sender_key": skey}
         if len(self.pending_fb) > 300:
             self.pending_fb = dict(list(self.pending_fb.items())[-300:])
         try: atomic_write(PENDING_FB_FILE, json.dumps(self.pending_fb, ensure_ascii=False))
@@ -2855,9 +3055,13 @@ class SimpleBot:
                               "release": _v8.quiet_release_ts(rec)})
             self.held = self.held[-300:]; save_held(self.held)
             log.info("تنبيه محفوظ لساعات الهدوء")
-        else:
-            # لا نعطّل استقبال الرسائل التالية بانتظار الإرسال
+        elif username:
             asyncio.create_task(self.send(alert, markup, chat_id=uid, queue=True))
+        else:
+            # إرسال فوري ثم تحرير اسم المستخدم عند جلبه (v9)
+            asyncio.create_task(self._deliver_alert(
+                alert, markup, uid, event, result, text, group, who,
+                link_url, when, sender_id))
         if self.ledger: self.ledger.transition(ledger_key, "notified")
         if self.health: self.health.done(alerted=True)
 
@@ -2899,11 +3103,12 @@ class SimpleBot:
             write_status(alive, max(self.total_accounts(),1), self.paused)
             if self._stats_dirty:
                 save_stats(self.stats); self._stats_dirty = 0
+            await self._followup_tick()
             today = time.strftime("%F")
             if (self.settings.get("daily_report") and self._last_report_day != today
                     and int(time.strftime("%H")) >= int(self.settings.get("report_hour", 21))):
                 self._last_report_day = today
-                await self.send(report_text(self.stats, 1),
+                await self.send(self._report_with_insight(1),
                                 _ui.report_markup(1) if _ui else back_markup("admin"))
             await self.check_subscriptions()
 
@@ -3020,6 +3225,23 @@ def selftest() -> int:
     alert = format_alert(r, "نص <b>خطر</b>", "مجموعة", "طالب")
     assert "/100" in alert and "&lt;b&gt;" in alert
     assert "الدرجة" in format_test(r)
+    # v9: قوة/تفاصيل/ذاكرة مرسل/ضبط ذاتي/متابعة
+    if _v9 is not None:
+        d = _v9.extract_details(normalize("ابي عرض ٢٠ سلايد بكم ميزانيتي 150 اليوم"))
+        assert d["price_ask"] and d["budget"] == 150 and d["pages"] == 20, d
+        hot = _v9.deal_power({**r, "deadline": "اليوم"}, d, {"n": 3, "deals": 1})
+        cold = _v9.deal_power(r, {"chips": [], "price_ask": False}, {})
+        assert hot > cold and hot >= 80, (hot, cold)
+        assert _v9.threshold_adjustment(1, 0) == 0
+        assert _v9.threshold_adjustment(9, 1) == -5
+        assert _v9.threshold_adjustment(1, 9) == 10
+        pend = {"a": {"ts": 1000, "power": 90, "uid": "u"},
+                "b": {"ts": 1000, "stage": "contact", "stage_ts": 1000, "uid": "u"},
+                "c": {"ts": 1000, "stage": "deal", "uid": "u"}}
+        due = dict((h, k) for k, h in _v9.due_followups(pend, now=1000 + 7 * 3600))
+        assert due == {"a": "hot", "b": "deal"}, due
+        assert _v9.sender_note({"n": 3, "deals": 1}).startswith("🤝")
+        assert _v9.subject_match(normalize("ابي شرح احصاء"), ["إحصاء"], normalize)
     print("selftest ok")
     return 0
 

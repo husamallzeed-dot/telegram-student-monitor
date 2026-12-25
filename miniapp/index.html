@@ -136,6 +136,11 @@
   .trend i{display:block;width:100%;border-radius:7px 7px 3px 3px;min-height:4px;
     background:linear-gradient(180deg,var(--green),var(--deep))}
   .trend span{font-size:10px;color:var(--hint)}
+  .heat{display:flex;align-items:flex-end;gap:2px;height:56px;margin-top:10px;direction:ltr}
+  .heat i{flex:1;background:linear-gradient(180deg,#f59e0b,#ef4444);border-radius:3px 3px 1px 1px;min-height:3px}
+  .heatlab{display:flex;justify-content:space-between;font-size:10px;color:var(--hint);direction:ltr;margin-top:3px}
+  .tune{display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);font-size:13px}
+  .tune b{color:var(--deep)} .risk{color:#b45309;font-weight:700}
 </style>
 </head>
 <body>
@@ -175,6 +180,12 @@
         <div class="trend" id="trend"></div>
         <p class="muted" id="trendHint"></p>
       </div>
+    </div>
+    <div class="card">
+      <h2>🔥 متابعة ذكية <span id="fuPill" class="pill">—</span></h2>
+      <div class="row"><span>فرص بانتظار تواصل/اتفاق</span><b id="fuPending">—</b></div>
+      <div class="row"><span>طلاب عائدون رصدناهم</span><b id="fuReturning">—</b></div>
+      <p class="muted" id="insightTip">نذكّرك بالفرصة الساخنة بعد 30 دقيقة، وبالتواصل بلا اتفاق بعد 6 ساعات.</p>
     </div>
     <div class="card">
       <h2>🎯 آخر الفرص</h2>
@@ -240,6 +251,18 @@
         <b id="qEnd">7:00</b><button id="qEndPlus">＋</button></span></div>
       <p class="muted">العاجل جدًا وطلبات اليوم تصلك فورًا حتى في الهدوء، والباقي يصلك عند انتهاء النافذة.</p>
     </div>
+    <div class="card">
+      <h2>🎓 موادي</h2>
+      <div id="subjList"></div>
+      <div class="addrow">
+        <input id="subjInput" type="text" maxlength="40"
+          placeholder="مادة تتقنها، مثال: إحصاء">
+        <button id="subjAdd">إضافة</button>
+      </div>
+      <p class="muted">طلب يذكر مادتك تُرفع قوته ويُعلَّم في بطاقته «من موادك».</p>
+      <div class="switch"><span>🔥 تذكير المتابعة الذكي</span>
+        <span id="fuTrack" class="track" role="switch" aria-checked="true"></span></div>
+    </div>
     <div class="card" id="phrasesCard">
       <h2>✍️ جمل الطلب الخاصة <span id="phrPill" class="pill">0</span></h2>
       <div id="phrList"></div>
@@ -284,6 +307,17 @@
       <div id="auditList"></div>
     </div>
     <div class="card">
+      <h2>🎯 الضبط الذاتي للدقة <span id="tunePill" class="pill">—</span></h2>
+      <div id="tuneList"><p class="muted">يظهر بعد 3 تقييمات على الأقل لكل خدمة؛ التعديل لا يبدأ قبل 8 تقييمات وبحدود ‎-5 إلى ‎+10.</p></div>
+      <div class="switch"><span>تفعيل الضبط الذاتي</span>
+        <span id="tuneTrack" class="track" role="switch" aria-checked="true"></span></div>
+      <h2 style="margin-top:14px">🕐 خريطة ذروة الطلبات</h2>
+      <div class="heat" id="heat"></div>
+      <div class="heatlab"><span>0</span><span>6</span><span>12</span><span>18</span><span>23</span></div>
+      <p class="muted" id="heatHint"></p>
+      <div id="riskList"></div>
+    </div>
+    <div class="card">
       <h2>⚙️ إعدادات الإدارة</h2>
       <div class="switch"><span>📡 المراقبة تعمل</span>
         <span id="pauseTrack" class="track" role="switch" aria-checked="true"></span></div>
@@ -306,7 +340,7 @@
     </div>
   </section>
 
-  <p class="ver">النسخة الثامنة · مسار فرص واهتمامات وساعات هدوء</p>
+  <p class="ver">النسخة التاسعة · قوة فرصة ومتابعة ذكية وضبط ذاتي</p>
   <div class="toast" id="toast"></div>
   <div class="savebar" id="saveBar"><button id="saveBtn">💾 حفظ التعديلات</button></div>
 
@@ -633,6 +667,96 @@
       var l = document.createElement("span"); l.textContent = a[2];
       var r = document.createElement("b"); r.textContent = a[0] + " · " + a[1];
       row.append(l, r); $("auditList").appendChild(row);
+    });
+  }
+
+  // v9: متابعة/مواد/ضبط ذاتي/ذروة/رؤى
+  $("fuPending").textContent = s.followups_pending != null ? s.followups_pending : "—";
+  $("fuReturning").textContent = s.returning_senders != null ? s.returning_senders : "—";
+  $("fuPill").textContent = s.followups_on === false ? "مغلق" : "مفعّل";
+  if (s.insight && s.insight.tip)
+    $("insightTip").textContent = "💡 " + s.insight.tip;
+  var fuOn = s.followups_on !== false;
+  setTrack($("fuTrack"), fuOn);
+  $("fuTrack").addEventListener("click", function(){
+    fuOn = !fuOn; setTrack($("fuTrack"), fuOn);
+    changes.followups = fuOn; markDirty();
+    $("fuPill").textContent = fuOn ? "مفعّل" : "مغلق";
+    toast(fuOn ? "تذكير المتابعة سيُفعّل عند الحفظ" : "سيُغلق عند الحفظ");
+  });
+  var subjects = Array.isArray(s.subjects) ? s.subjects.slice() : [];
+  function renderSubjects(){
+    var box = $("subjList"); box.textContent = "";
+    if (!subjects.length){
+      var e = document.createElement("div"); e.className = "empty";
+      e.textContent = "لا مواد بعد. أضف مادة تتقنها لتُرفع قوة طلباتها.";
+      box.appendChild(e);
+    }
+    subjects.forEach(function(sub, idx){
+      var row = document.createElement("div"); row.className = "phr";
+      var t = document.createElement("span"); t.textContent = "🎓 " + sub;
+      var del = document.createElement("button"); del.className = "del";
+      del.textContent = "حذف";
+      del.addEventListener("click", function(){
+        subjects.splice(idx, 1);
+        changes.subjects = subjects.slice();
+        renderSubjects(); markDirty(); toast("ستُحذف المادة عند الحفظ");
+      });
+      row.append(t, del); box.appendChild(row);
+    });
+  }
+  renderSubjects();
+  function addSubject(){
+    var v = $("subjInput").value.trim();
+    if (v.length < 3){ toast("اكتب اسم مادة واضحًا"); return; }
+    if (subjects.indexOf(v) >= 0){ toast("المادة موجودة من قبل"); return; }
+    subjects.push(v); changes.subjects = subjects.slice();
+    $("subjInput").value = ""; renderSubjects(); markDirty();
+    toast("ستُضاف المادة عند الحفظ");
+  }
+  $("subjAdd").addEventListener("click", addSubject);
+  $("subjInput").addEventListener("keydown", function(e){ if (e.key === "Enter") addSubject(); });
+  if (isAdmin){
+    var tuneOn = s.autotune_on !== false;
+    setTrack($("tuneTrack"), tuneOn);
+    $("tunePill").textContent = tuneOn ? "مفعّل" : "مغلق";
+    $("tuneTrack").addEventListener("click", function(){
+      tuneOn = !tuneOn; setTrack($("tuneTrack"), tuneOn);
+      changes.admin_settings = changes.admin_settings || {};
+      changes.admin_settings.autotune = tuneOn; markDirty();
+      $("tunePill").textContent = tuneOn ? "مفعّل" : "مغلق";
+    });
+    if (Array.isArray(s.autotune_rows) && s.autotune_rows.length){
+      var tl = $("tuneList"); tl.textContent = "";
+      s.autotune_rows.forEach(function(r){
+        var row = document.createElement("div"); row.className = "tune";
+        var a = document.createElement("span");
+        a.textContent = r[0] + " · دقة " + r[1] + "٪ (" + r[2] + " تقييم)";
+        var b = document.createElement("b");
+        b.textContent = r[3] === 0 ? "بلا تعديل"
+          : "الحد " + (r[3] > 0 ? "+" : "") + r[3];
+        row.append(a, b); tl.appendChild(row);
+      });
+    }
+    if (Array.isArray(s.heatmap) && s.heatmap.length){
+      var maxH = Math.max.apply(null, s.heatmap.concat([1]));
+      s.heatmap.forEach(function(n){
+        var bar = document.createElement("i");
+        bar.style.height = Math.max(3, n / maxH * 52) + "px";
+        bar.title = n;
+        $("heat").appendChild(bar);
+      });
+      if (s.insight && s.insight.best_window)
+        $("heatHint").textContent = "أفضل وقت حضور: " + s.insight.best_window +
+          " · تواصل " + s.insight.contact_rate + "٪ · اتفاق " + s.insight.conv + "٪";
+    }
+    (s.client_risks || []).forEach(function(r){
+      var row = document.createElement("div"); row.className = "row";
+      var a = document.createElement("span");
+      a.textContent = "⚠️ مشترك " + r[0] + " ينتهي قريبًا";
+      var b = document.createElement("b"); b.className = "risk";
+      b.textContent = r[1] + " يوم · اتفاقات " + r[2];
+      row.append(a, b); $("riskList").appendChild(row);
     });
   }
 

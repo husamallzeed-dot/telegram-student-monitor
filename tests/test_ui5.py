@@ -153,8 +153,8 @@ def test_navigation_simulation():
         assert last_markup["inline_keyboard"][0][0].get("disabled") == {}
         # Mini App: زر web_app عند ضبط رابط HTTPS + بيانات إجراء
         bot.miniapp_url = "https://example.github.io/app/"
-        home = bot.home_markup("111", True)
-        assert home["inline_keyboard"][0][0]["web_app"]["url"].startswith(
+        home = bot.app_keyboard("111", True)
+        assert home["keyboard"][0][0]["web_app"]["url"].startswith(
             "https://example.github.io/app/?d=")
         bot._http.calls.clear()
         await bot.handle_update({"message": {

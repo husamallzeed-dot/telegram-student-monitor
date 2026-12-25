@@ -1463,6 +1463,7 @@ class SimpleBot:
         # جلسة المراقبة الأصلية تبقى لصاحبها (النائب بعد انتقال الملكية)
         self.owner_session_uid = os.getenv("OWNER_SESSION_UID", "").strip() or self.owner_id
         self.miniapp_url = os.getenv("MINIAPP_URL", "").strip()
+        self.bot_username = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
         self.paused = load_paused()
         self.clients: list = []
         self.by_user: dict[str, dict[int, object]] = {}  # uid -> {slot: client} حتى 5
@@ -1709,39 +1710,119 @@ class SimpleBot:
         except Exception: pass
         return {"ok": ok, "no": no, "candidates": cand}
 
+    def miniapp_payload(self, uid: str, is_owner: bool) -> dict:
+        rec = self.rec(uid)
+        clients = [r for cid, r in self.store.items() if cid not in self.admin_ids()]
+        return {"known": True, "active": True if is_owner else is_active(rec),
+                "days": 30 if is_owner else max(0, int((rec.get("expires", 0) - time.time()) // 86400)),
+                "linked": self.has_linked(uid), "accounts": self.linked_count(uid),
+                "accounts_max": MAX_ACCOUNTS_PER_CLIENT, "paused": self.paused,
+                "muted": rec.get("muted_until", 0) > time.time(),
+                "alerts": self.stats.get(time.strftime("%F"), {}).get("alerts", 0)
+                if is_owner else (rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0),
+                "recent": [[a, b, str(c)[:80]] for a, b, c in self.recent_items(uid, is_owner)],
+                "v": 7, "role": self.role(uid), "bot": self.bot_username,
+                "alert_mode": rec.get("alert_mode", "all"),
+                "phrases": len(rec.get("phrases", []) or []),
+                "phrases_list": [str(x)[:200] for x in (rec.get("phrases", []) or [])[:30]],
+                "accounts_list": [[slot, label, bool(conn)]
+                                  for slot, label, conn in self.accounts_view(uid)],
+                "connected": self.connected if is_owner else None,
+                "total": max(self.total_accounts(), 1) if is_owner else None,
+                "learning": self.learning_summary() if is_owner else None,
+                "admin_settings": ({"min_score": int(self.settings.get("min_score", 60)),
+                                    "probable_alerts": bool(self.settings.get("probable_alerts")),
+                                    "dedup_hours": int(self.settings.get("dedup_hours", 48)),
+                                    "daily_report": bool(self.settings.get("daily_report"))}
+                                   if is_owner else None),
+                "clients_summary": ({"total": len(clients),
+                                     "active": sum(1 for r in clients if is_active(r))}
+                                    if is_owner else None),
+                "owner_pending": bool(self.owner_claim_hash)}
+
+    def miniapp_url_for(self, uid: str, is_owner: bool) -> str:
+        url = self.miniapp_url
+        if not url.startswith("https://"):
+            return ""
+        d = base64.urlsafe_b64encode(json.dumps(
+            self.miniapp_payload(uid, is_owner), ensure_ascii=False).encode()).decode().rstrip("=")
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}d={d}"
+
+    def app_keyboard(self, uid: str, is_owner: bool) -> dict | None:
+        """زر لوحة مفاتيح: الإطلاق الوحيد الذي يسمح بـ sendData من الصفحة إلى البوت."""
+        url = self.miniapp_url_for(uid, is_owner)
+        if not url:
+            return None
+        return {"keyboard": [[{"text": "📱 التطبيق", "web_app": {"url": url}}],
+                             [{"text": "القائمة"}]],
+                "resize_keyboard": True, "is_persistent": True}
+
+    async def send_app_keyboard(self, uid: str, is_owner: bool, text: str) -> None:
+        kb = self.app_keyboard(uid, is_owner)
+        if kb:
+            await self.send(text, kb, chat_id=uid)
+
     def home_markup(self, uid: str, is_owner: bool) -> dict:
         base = menu_markup(self.paused) if is_owner else client_menu(self.rec(uid))
         if self.owner_claim_hash and self.role(uid) != "owner":
             base = {"inline_keyboard": base["inline_keyboard"] + [[
                 {"text": "🔐 تفعيل ملكية البوت", "callback_data": "owner_claim",
                  "style": "success"}]]}
-        url = self.miniapp_url
-        if not url.startswith("https://"):
-            return base
+        return base
+
+    def apply_miniapp_save(self, uid: str, is_owner: bool, changes: dict) -> list:
+        """تطبيق تعديلات الصفحة دفعة واحدة مع تحقق صلاحية لكل حقل. يرجع أسطر التأكيد."""
         rec = self.rec(uid)
-        payload = {"known": True, "active": True if is_owner else is_active(rec),
-                   "days": 30 if is_owner else max(0, int((rec.get("expires", 0) - time.time()) // 86400)),
-                   "linked": self.has_linked(uid), "accounts": self.linked_count(uid),
-                   "accounts_max": MAX_ACCOUNTS_PER_CLIENT, "paused": self.paused,
-                   "muted": rec.get("muted_until", 0) > time.time(),
-                   "alerts": self.stats.get(time.strftime("%F"), {}).get("alerts", 0)
-                   if is_owner else (rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0),
-                   "recent": [[a, b, str(c)[:80]] for a, b, c in self.recent_items(uid, is_owner)],
-                   "v": 6, "role": self.role(uid),
-                   "alert_mode": rec.get("alert_mode", "all"),
-                   "phrases": len(rec.get("phrases", []) or []),
-                   "accounts_list": [[slot, label, bool(conn)]
-                                     for slot, label, conn in self.accounts_view(uid)],
-                   "connected": self.connected if is_owner else None,
-                   "total": max(self.total_accounts(), 1) if is_owner else None,
-                   "learning": self.learning_summary() if is_owner else None,
-                   "owner_pending": bool(self.owner_claim_hash)}
-        d = base64.urlsafe_b64encode(
-            json.dumps(payload, ensure_ascii=False).encode()).decode().rstrip("=")
-        sep = "&" if "?" in url else "?"
-        row = [{"text": "📱 فتح التطبيق", "style": "success",
-                "web_app": {"url": f"{url}{sep}d={d}"}}]
-        return {"inline_keyboard": [row] + base["inline_keyboard"]}
+        done, can_edit = [], is_owner or is_active(rec)
+        if not isinstance(changes, dict):
+            return done
+        mode = changes.get("alert_mode")
+        if can_edit and mode in ALERT_MODES and rec.get("alert_mode", "all") != mode:
+            rec["alert_mode"] = mode
+            done.append(f"وضع التنبيه: {ALERT_MODE_LABELS[mode]}")
+        if can_edit and isinstance(changes.get("muted"), bool):
+            muted_now = rec.get("muted_until", 0) > time.time()
+            if changes["muted"] and not muted_now:
+                rec["muted_until"] = int(time.time()) + 3600
+                done.append("كتم التنبيهات ساعة 🔕")
+            elif not changes["muted"] and muted_now:
+                rec["muted_until"] = 0
+                done.append("إلغاء الكتم 🔔")
+        if can_edit:
+            phrases = rec.setdefault("phrases", [])
+            for ph in (changes.get("del_phrases") or [])[:30]:
+                if isinstance(ph, str) and ph in phrases:
+                    phrases.remove(ph)
+                    done.append(f"حذف جملة: {ph[:60]}")
+            for ph in (changes.get("add_phrases") or [])[:10]:
+                ph = str(ph).strip()[:200]
+                if len(ph.split()) >= 3 and ph not in phrases and len(phrases) < 50:
+                    phrases.append(ph)
+                    done.append(f"إضافة جملة: {ph[:60]}")
+        if is_owner:
+            if isinstance(changes.get("paused"), bool) and changes["paused"] != self.paused:
+                self.paused = changes["paused"]
+                save_paused(self.paused)
+                write_status(self.connected, max(self.total_accounts(), 1), self.paused)
+                done.append("إيقاف المراقبة ⏸" if self.paused else "تشغيل المراقبة ▶")
+            st = changes.get("admin_settings")
+            if isinstance(st, dict):
+                cur = self.settings
+                if isinstance(st.get("min_score"), (int, float)):
+                    cur["min_score"] = max(30, min(95, int(st["min_score"])))
+                if isinstance(st.get("probable_alerts"), bool):
+                    cur["probable_alerts"] = st["probable_alerts"]
+                if st.get("dedup_hours") in (24, 48, 72):
+                    cur["dedup_hours"] = st["dedup_hours"]
+                if isinstance(st.get("daily_report"), bool):
+                    cur["daily_report"] = st["daily_report"]
+                save_settings(cur)
+                done.append(f"إعدادات الإدارة: حد الإرسال {cur['min_score']}/100، "
+                            f"منع التكرار {cur['dedup_hours']} ساعة")
+        if done:
+            save_clients(self.store)
+        return done
 
     async def handle_update(self, upd: dict) -> None:
         msg = upd.get("message") or {}
@@ -1761,20 +1842,55 @@ class SimpleBot:
         wad = (msg.get("web_app_data") or {}).get("data", "")
         if wad:
             try:
-                action = str(json.loads(wad).get("action", ""))
+                payload = json.loads(wad)
+                action = str(payload.get("action", ""))
             except Exception:
-                action = ""
+                payload, action = {}, ""
+            if action == "save":
+                done = self.apply_miniapp_save(uid, is_owner, payload.get("changes") or {})
+                txt = ("<b>تم حفظ تعديلاتك ✅</b>\n" + "\n".join("• " + html.escape(x) for x in done)
+                       if done else "لا تغييرات جديدة لحفظها.")
+                await self.send_app_keyboard(uid, is_owner, txt)
+                await self.send(self.home_text(uid, is_owner),
+                                self.home_markup(uid, is_owner), chat_id=uid)
+                return
+            if action == "alertmode" and payload.get("mode") in ALERT_MODES and (is_owner or is_active(rec)):
+                rec["alert_mode"] = payload["mode"]; save_clients(self.store)
+                await self.send_app_keyboard(
+                    uid, is_owner,
+                    f"<b>تم ✅</b> وضع التنبيه: {ALERT_MODE_LABELS[payload['mode']]}")
+                return
+            if action == "mute" and isinstance(payload.get("muted"), bool) and is_active(rec):
+                rec["muted_until"] = int(time.time()) + 3600 if payload["muted"] else 0
+                save_clients(self.store)
+                await self.send_app_keyboard(uid, is_owner,
+                    "<b>تم ✅</b> " + ("كتم التنبيهات ساعة 🔕" if payload["muted"] else "إلغاء الكتم 🔔"))
+                return
+            if action == "unlink" and isinstance(payload.get("slot"), int):
+                action = f"unlinkc:{payload['slot']}"
             action = {"settings": "settings" if is_owner else "csettings",
                       "phrases": "myphrases"}.get(action, action)
-            if action in ("recent", "account", "csettings", "settings", "myphrases",
-                          "mute", "link", "reqact", "admin", "report", "home",
-                          "alertmode", "review", "health", "clients"):
+            if action in ("recent", "account", "csettings", "settings", "settings_adv",
+                          "myphrases", "addphrase", "mute", "link", "reqact", "admin",
+                          "report", "report7", "home", "alertmode", "review", "health",
+                          "clients", "categories", "testmsg", "owner_claim", "toggle") \
+                    or action.startswith("unlinkc:"):
                 cb = {"data": action, "id": "", "from": frm, "message": msg}
                 upd = {**upd, "callback_query": cb}
                 msg = {}
                 text = ""
             else:
                 return
+        # رابط عميق من الصفحة عند فتحها بغير زر لوحة المفاتيح: /start app_<action>
+        if text.startswith("/start app_"):
+            deep = text.split()[1][4:]
+            if deep in ("recent", "account", "link", "reqact", "admin", "report",
+                        "review", "health", "clients", "categories", "testmsg",
+                        "owner_claim", "myphrases", "home"):
+                cb = {"data": deep, "id": "", "from": frm, "message": msg}
+                upd = {**upd, "callback_query": cb}
+                msg = {}
+                text = ""
         # خطوات إدخال: جملة / هاتف / رمز / كلمة تحقق
         if text and uid in self.flow:
             await self.handle_flow(uid, text, msg, is_owner)
@@ -2027,6 +2143,8 @@ class SimpleBot:
             elif cmd in ("/start", "/menu", "/status"):
                 await self.send(self.home_text(uid, is_owner),
                                 self.home_markup(uid, is_owner), chat_id=uid)
+                await self.send_app_keyboard(
+                    uid, is_owner, "📱 افتح «التطبيق» من الزر أسفل الشاشة وعدّل كل شيء من داخله.")
             elif cmd == "/help":
                 await self.send("<b>المساعدة</b>\nمن القائمة: آخر الفرص، حسابك، جملي، والإعدادات.\n"
                                 "الأوامر القديمة ما زالت تعمل لمن يعرفها.",
@@ -2629,15 +2747,17 @@ class SimpleBot:
                 timeout=15)
         except Exception:
             pass
-        if self.miniapp_url.startswith("https://"):
-            try:
-                await self._http.post(
-                    f"https://api.telegram.org/bot{self.bot_token}/setChatMenuButton",
-                    json={"menu_button": {"type": "web_app", "text": "التطبيق",
-                                          "web_app": {"url": self.miniapp_url}}},
-                    timeout=15)
-            except Exception:
-                pass
+        try:
+            r = await self._http.post(
+                f"https://api.telegram.org/bot{self.bot_token}/getMe", timeout=15)
+            if r.status_code == 200:
+                self.bot_username = (r.json().get("result") or {}).get("username", "") or self.bot_username
+            # زر القائمة web_app لا يسمح بإرسال بيانات للبوت؛ التطبيق من زر لوحة المفاتيح
+            await self._http.post(
+                f"https://api.telegram.org/bot{self.bot_token}/setChatMenuButton",
+                json={"menu_button": {"type": "commands"}}, timeout=15)
+        except Exception:
+            pass
         await self.connect_accounts()
         log.info("البوت يعمل: %s حساب", self.connected)
         if _stab:

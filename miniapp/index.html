@@ -96,6 +96,31 @@
   section{display:none}section.active{display:block;animation:rise .35s ease both}
   .empty{text-align:center;padding:20px 8px;color:var(--hint);line-height:1.85}
   .ver{text-align:center;color:var(--hint);font-size:11px;margin-top:16px}
+  .banner{display:none;background:rgba(245,158,11,.16);border:1px solid rgba(245,158,11,.5);
+    color:#92400e;border-radius:15px;padding:11px 13px;margin-top:13px;font-size:13px;line-height:1.75}
+  .savebar{position:fixed;inset-inline:14px;bottom:calc(86px + env(safe-area-inset-bottom));
+    display:none;z-index:5}
+  .savebar button{width:100%;border:0;border-radius:17px;padding:15px;font-size:15.5px;
+    font-weight:900;color:#fff;cursor:pointer;background:linear-gradient(135deg,var(--deep),var(--green));
+    box-shadow:0 12px 28px rgba(4,120,87,.4)}
+  .toast{position:fixed;inset-inline:14px;bottom:calc(150px + env(safe-area-inset-bottom));
+    display:none;z-index:6;background:#122019;color:#fff;border-radius:14px;padding:11px 14px;
+    font-size:13.5px;text-align:center;box-shadow:0 10px 26px rgba(0,0,0,.3)}
+  .phr{display:flex;justify-content:space-between;align-items:center;gap:10px;
+    padding:9px 0;border-top:1px solid var(--line);font-size:13.5px}
+  .phr:first-of-type{border-top:0}
+  .del{border:0;background:rgba(239,68,68,.13);color:#991b1b;border-radius:10px;
+    padding:6px 11px;font-weight:800;cursor:pointer;flex:none}
+  .addrow{display:flex;gap:8px;margin-top:11px}
+  .addrow input{flex:1;min-width:0;border:1.5px solid var(--line);border-radius:13px;
+    padding:11px 12px;font-size:14px;background:var(--card);color:var(--text)}
+  .addrow button{border:0;border-radius:13px;padding:11px 17px;font-weight:900;color:#fff;
+    background:var(--deep);cursor:pointer}
+  .stepper{display:flex;align-items:center;gap:10px}
+  .stepper button{width:36px;height:36px;border-radius:12px;border:1px solid var(--line);
+    background:var(--card);color:var(--deep);font-size:18px;font-weight:900;cursor:pointer}
+  .unlink{border:0;background:rgba(239,68,68,.13);color:#991b1b;border-radius:10px;
+    padding:6px 11px;font-weight:800;cursor:pointer}
 </style>
 </head>
 <body>
@@ -106,6 +131,9 @@
       <span class="badge" id="modeBadge">🔔 كل الفرص</span>
       <span class="badge" id="accBadge">الحسابات 0/5</span></div>
   </div>
+
+  <div class="banner" id="launchBanner">للتعديل والحفظ من داخل الصفحة، افتحها من زر
+    «📱 التطبيق» أسفل محادثة البوت.</div>
 
   <section id="tab-home" class="active">
     <div class="chips">
@@ -125,8 +153,11 @@
       <div id="recent"><div class="empty">لا فرص معروضة بعد.<br>أول فرصة مناسبة ستصلك في المحادثة فورًا.</div></div>
     </div>
     <div class="grid">
-      <button class="act primary" data-action="recent">🎯 آخر الفرص</button>
-      <button class="act" data-action="phrases">✍️ جملي</button>
+      <button class="act primary" id="goRecent">🎯 آخر الفرص</button>
+      <button class="act" id="goPhrases">✍️ جملي</button>
+    </div>
+    <div class="grid" id="reqRow" hidden>
+      <button class="act primary" data-action="reqact">طلب تفعيل الاشتراك</button>
     </div>
   </section>
 
@@ -144,9 +175,9 @@
     </div>
     <div class="grid">
       <button class="act primary" data-action="link">🔗 ربط رقم جديد</button>
-      <button class="act" data-action="account">إدارة الحسابات</button>
+      <button class="act" data-action="account">حالة الحسابات في البوت</button>
     </div>
-    <p class="muted">الربط والفصل يكتملان داخل محادثة البوت حفاظًا على حسابك.</p>
+    <p class="muted">الفصل من هنا مباشرة، والربط يبدأ من هنا ويكتمل برقمك ورمزك داخل محادثة البوت حفاظًا على حسابك.</p>
   </section>
 
   <section id="tab-settings">
@@ -157,16 +188,24 @@
         <button data-mode="strong">القوية فقط</button>
         <button data-mode="urgent">العاجلة فقط</button>
       </div>
-      <p class="muted">الضغط يبدّل الوضع في البوت ويُطبق على حسابك وحساباتك الخمسة فقط.</p>
+      <p class="muted">اختر الوضع ثم اضغط «حفظ التعديلات» أسفل الصفحة، ويُطبق على حسابك وحساباتك الخمسة فقط.</p>
     </div>
     <div class="card">
       <h2>⚙️ الإعدادات</h2>
       <div class="switch"><span>🔕 كتم التنبيهات ساعة</span>
         <span id="muteTrack" class="track" role="switch" aria-checked="false"></span></div>
-      <div class="switch"><span>✍️ جمل الطلب الخاصة</span>
-        <button class="act" data-action="phrases" style="padding:8px 16px;box-shadow:none">فتح</button></div>
     </div>
-    <p class="muted">أي تغيير يُرسل إلى البوت ويُطبق على حسابك فقط بعد التحقق منه.</p>
+    <div class="card" id="phrasesCard">
+      <h2>✍️ جمل الطلب الخاصة <span id="phrPill" class="pill">0</span></h2>
+      <div id="phrList"></div>
+      <div class="addrow">
+        <input id="phrInput" type="text" maxlength="200"
+          placeholder="جملة طلب كاملة، مثال: ابغى أحد يسوي لي بحث تخرج">
+        <button id="phrAdd">إضافة</button>
+      </div>
+      <p class="muted">ننبّهك عند مشابهتها في مجموعاتك. الإضافة والحذف يُحفظان بزر «حفظ التعديلات».</p>
+    </div>
+    <p class="muted">كل تعديل هنا يُحفظ في البوت على حسابك فقط بعد التحقق منه، ويصلك تأكيد في المحادثة.</p>
   </section>
 
   <section id="tab-admin">
@@ -189,13 +228,32 @@
         <button class="act" data-action="health">📡 صحة النظام</button>
       </div>
     </div>
+    <div class="card">
+      <h2>⚙️ إعدادات الإدارة</h2>
+      <div class="switch"><span>📡 المراقبة تعمل</span>
+        <span id="pauseTrack" class="track" role="switch" aria-checked="true"></span></div>
+      <div class="switch"><span>حد الإرسال</span>
+        <span class="stepper"><button id="minMinus">−</button>
+        <b id="minScore">—</b><button id="minPlus">＋</button></span></div>
+      <div class="switch"><span>🟡 تنبيهات الفرص المحتملة</span>
+        <span id="probTrack" class="track" role="switch" aria-checked="false"></span></div>
+      <div class="switch"><span>♻️ منع التكرار</span>
+        <button class="act" id="dedupBtn" style="padding:8px 16px;box-shadow:none">—</button></div>
+      <div class="switch"><span>📋 التقرير اليومي</span>
+        <span id="repTrack" class="track" role="switch" aria-checked="false"></span></div>
+      <p class="muted" id="clientsSummary"></p>
+    </div>
     <div class="grid">
       <button class="act" data-action="clients">المشتركون</button>
       <button class="act" data-action="report">التقارير</button>
+      <button class="act" data-action="testmsg">🧪 اختبار رسالة</button>
+      <button class="act" data-action="categories">🏷 التصنيفات</button>
     </div>
   </section>
 
-  <p class="ver">النسخة السادسة · واجهة خفيفة داخل تيليجرام</p>
+  <p class="ver">النسخة السابعة · عدّل كل شيء من داخل الصفحة</p>
+  <div class="toast" id="toast"></div>
+  <div class="savebar" id="saveBar"><button id="saveBtn">💾 حفظ التعديلات</button></div>
 
   <nav id="nav">
     <button data-tab="home" class="active"><i>🏠</i>الرئيسية</button>
@@ -262,7 +320,20 @@
       var st = document.createElement("span");
       st.className = "pill" + (a[2] ? "" : " warn");
       st.textContent = a[2] ? "متصل" : "غير متصل";
-      row.append(name, st); list.appendChild(row);
+      var un = document.createElement("button"); un.className = "unlink";
+      un.textContent = "فصل";
+      (function(slot){
+        un.addEventListener("click", function(){
+          var ask = "فصل الحساب " + slot + "؟ ستتوقف مراقبة هذا الرقم فقط.";
+          if (tg && tg.showConfirm) tg.showConfirm(ask, function(ok){
+            if (ok) act("unlink", {slot: slot}); });
+          else if (window.confirm(ask)) act("unlink", {slot: slot});
+        });
+      })(+a[0]);
+      var right = document.createElement("span");
+      right.style.display = "flex"; right.style.gap = "7px"; right.style.alignItems = "center";
+      right.append(st, un);
+      row.append(name, right); list.appendChild(row);
     }
   }
   $("accPill").textContent = accCount + "/" + accMax;
@@ -273,14 +344,95 @@
   $("accSub").textContent = active ? "مفعّل" : "غير مفعّل";
   $("accDays").textContent = active ? days + " يومًا" : "—";
 
+  // حالة التعديل المحلية: تُحفظ دفعة واحدة بزر الحفظ
+  var changes = {}, dirty = false;
+  var canSend = !!(tg && typeof tg.sendData === "function" &&
+                   !(tg.initDataUnsafe && tg.initDataUnsafe.query_id));
+  if (!canSend) $("launchBanner").style.display = "block";
+  function toast(msg){
+    var t = $("toast"); t.textContent = msg; t.style.display = "block";
+    clearTimeout(t._h); t._h = setTimeout(function(){ t.style.display = "none"; }, 2600);
+  }
+  function markDirty(){
+    dirty = true; $("saveBar").style.display = "block";
+    if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
+  }
+  function setTrack(el, on){
+    el.className = "track" + (on ? " on" : "");
+    el.setAttribute("aria-checked", on ? "true" : "false");
+  }
   document.querySelectorAll("#modeSeg button").forEach(function(btn){
     if (btn.dataset.mode === mode) btn.classList.add("sel");
-    btn.addEventListener("click", function(){ act("alertmode"); });
+    btn.addEventListener("click", function(){
+      document.querySelectorAll("#modeSeg button").forEach(function(x){x.classList.remove("sel")});
+      btn.classList.add("sel"); mode = btn.dataset.mode;
+      $("modeBadge").textContent = modes[mode];
+      changes.alert_mode = mode; markDirty(); toast("وضع التنبيه: " + modes[mode]);
+    });
   });
-  var mute = $("muteTrack");
-  mute.className = "track" + (s.muted ? " on" : "");
-  mute.setAttribute("aria-checked", s.muted ? "true" : "false");
-  mute.addEventListener("click", function(){ act("mute"); });
+  var muted = !!s.muted, mute = $("muteTrack");
+  setTrack(mute, muted);
+  mute.addEventListener("click", function(){
+    muted = !muted; setTrack(mute, muted);
+    changes.muted = muted; markDirty();
+    toast(muted ? "سيُكتم التنبيه ساعة عند الحفظ" : "سيُلغى الكتم عند الحفظ");
+  });
+
+  // جمل الطلب: إضافة/حذف من داخل الصفحة
+  var phrases = Array.isArray(s.phrases_list) ? s.phrases_list.slice() : [];
+  var addPhrases = [], delPhrases = [];
+  function renderPhrases(){
+    var box = $("phrList"); box.textContent = "";
+    if (!phrases.length){
+      var e = document.createElement("div"); e.className = "empty";
+      e.textContent = "لا جمل بعد. أضف جملة طلب كاملة وسننبّهك عند مشابهتها.";
+      box.appendChild(e);
+    }
+    phrases.forEach(function(ph, idx){
+      var row = document.createElement("div"); row.className = "phr";
+      var t = document.createElement("span"); t.textContent = ph;
+      var del = document.createElement("button"); del.className = "del";
+      del.textContent = "حذف";
+      del.addEventListener("click", function(){
+        phrases.splice(idx, 1);
+        var ai = addPhrases.indexOf(ph);
+        if (ai >= 0) addPhrases.splice(ai, 1); else delPhrases.push(ph);
+        changes.add_phrases = addPhrases; changes.del_phrases = delPhrases;
+        renderPhrases(); markDirty(); toast("ستُحذف الجملة عند الحفظ");
+      });
+      row.append(t, del); box.appendChild(row);
+    });
+    $("phrPill").textContent = phrases.length;
+    $("phrasesCount").textContent = phrases.length;
+  }
+  renderPhrases();
+  function addPhrase(){
+    var v = $("phrInput").value.trim();
+    if (v.split(/\s+/).filter(Boolean).length < 3){
+      toast("اكتب جملة كاملة من 3 كلمات على الأقل"); return;
+    }
+    if (phrases.indexOf(v) >= 0){ toast("الجملة موجودة من قبل"); return; }
+    phrases.push(v); addPhrases.push(v);
+    changes.add_phrases = addPhrases; changes.del_phrases = delPhrases;
+    $("phrInput").value = ""; renderPhrases(); markDirty();
+    toast("ستُضاف الجملة عند الحفظ");
+  }
+  $("phrAdd").addEventListener("click", addPhrase);
+  $("phrInput").addEventListener("keydown", function(e){ if (e.key === "Enter") addPhrase(); });
+
+  if (!active && !isAdmin && s.known) $("reqRow").hidden = false;
+  function goTab(name){
+    document.querySelectorAll("nav button").forEach(function(x){
+      x.classList.toggle("active", x.dataset.tab === name); });
+    document.querySelectorAll("section").forEach(function(x){
+      x.classList.toggle("active", x.id === "tab-" + name); });
+    window.scrollTo({top:0,behavior:"smooth"});
+  }
+  $("goRecent").addEventListener("click", function(){ goTab("home"); });
+  $("goPhrases").addEventListener("click", function(){
+    goTab("settings");
+    setTimeout(function(){ $("phrasesCard").scrollIntoView({behavior:"smooth"}); }, 60);
+  });
 
   if (Array.isArray(s.recent) && s.recent.length){
     var box = $("recent"); box.textContent = "";
@@ -303,6 +455,47 @@
     $("learnOk").textContent = L.ok != null ? L.ok : "—";
     $("learnNo").textContent = L.no != null ? L.no : "—";
     $("learnCand").textContent = L.candidates != null ? L.candidates : "—";
+    var cs = s.clients_summary || {};
+    $("clientsSummary").textContent = "المشتركون: " + (cs.active || 0) +
+      " مفعّل من " + (cs.total || 0) + ". التفعيل والرفض من زر «المشتركون».";
+    var adm = s.admin_settings || {};
+    var pausedNow = !!s.paused;
+    setTrack($("pauseTrack"), !pausedNow);
+    $("pauseTrack").addEventListener("click", function(){
+      pausedNow = !pausedNow; setTrack($("pauseTrack"), !pausedNow);
+      changes.paused = pausedNow; markDirty();
+      toast(pausedNow ? "ستتوقف المراقبة عند الحفظ" : "ستعمل المراقبة عند الحفظ");
+    });
+    var minScore = +adm.min_score || 60;
+    function showMin(){ $("minScore").textContent = minScore + "/100"; }
+    showMin();
+    function bumpMin(d){
+      minScore = Math.max(30, Math.min(95, minScore + d)); showMin();
+      changes.admin_settings = changes.admin_settings || {};
+      changes.admin_settings.min_score = minScore; markDirty();
+    }
+    $("minMinus").addEventListener("click", function(){ bumpMin(-5); });
+    $("minPlus").addEventListener("click", function(){ bumpMin(5); });
+    var prob = !!adm.probable_alerts, daily = !!adm.daily_report;
+    setTrack($("probTrack"), prob); setTrack($("repTrack"), daily);
+    $("probTrack").addEventListener("click", function(){
+      prob = !prob; setTrack($("probTrack"), prob);
+      changes.admin_settings = changes.admin_settings || {};
+      changes.admin_settings.probable_alerts = prob; markDirty();
+    });
+    $("repTrack").addEventListener("click", function(){
+      daily = !daily; setTrack($("repTrack"), daily);
+      changes.admin_settings = changes.admin_settings || {};
+      changes.admin_settings.daily_report = daily; markDirty();
+    });
+    var dedup = +adm.dedup_hours || 48;
+    function showDedup(){ $("dedupBtn").textContent = dedup + " ساعة"; }
+    showDedup();
+    $("dedupBtn").addEventListener("click", function(){
+      dedup = dedup === 24 ? 48 : dedup === 48 ? 72 : 24; showDedup();
+      changes.admin_settings = changes.admin_settings || {};
+      changes.admin_settings.dedup_hours = dedup; markDirty();
+    });
   }
 
   document.querySelectorAll("nav button").forEach(function(btn){
@@ -315,15 +508,29 @@
       if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
     });
   });
-  function act(action){
+  function act(action, extra){
     if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("light");
-    // sendData يعمل عند الإطلاق من زر لوحة مفاتيح؛ البوت يتحقق من المرسل في التحديث.
-    if (tg && typeof tg.sendData === "function" && !(tg.initDataUnsafe && tg.initDataUnsafe.query_id)) {
-      tg.sendData(JSON.stringify({action: action}));
+    var payload = {action: action};
+    if (extra) for (var k in extra) payload[k] = extra[k];
+    // sendData يعمل عند الإطلاق من زر لوحة المفاتيح؛ البوت يتحقق من المرسل في التحديث.
+    if (canSend) { tg.sendData(JSON.stringify(payload)); return; }
+    // فتح بغير زر لوحة المفاتيح: رابط عميق يحوّل الإجراء لأمر في المحادثة
+    if (tg && tg.openTelegramLink && s.bot && !extra) {
+      tg.openTelegramLink("https://t.me/" + s.bot + "?start=app_" + action);
     } else if (tg && tg.showAlert) {
-      tg.showAlert("أكمل هذا الإجراء من أزرار محادثة البوت.");
+      tg.showAlert("افتح الصفحة من زر «📱 التطبيق» أسفل محادثة البوت لتنفيذ هذا الإجراء.");
     }
   }
+  $("saveBtn").addEventListener("click", function(){
+    if (!dirty) return;
+    if (!canSend){
+      if (tg && tg.showAlert) tg.showAlert(
+        "الحفظ يعمل عند فتح الصفحة من زر «📱 التطبيق» أسفل محادثة البوت.");
+      return;
+    }
+    if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
+    tg.sendData(JSON.stringify({action: "save", changes: changes}));
+  });
   document.querySelectorAll("[data-action]").forEach(function(btn){
     btn.addEventListener("click", function(){ act(btn.dataset.action); });
   });

@@ -6,7 +6,8 @@
 الرسمية، ويحفظ للمراجعة دون تنبيه طلبات الانتحال وأداء الاختبارات والواجبات
 نيابة عن الطالب والأعذار الطبية والحضور عنه.
 
-التفاصيل والقياسات وخطة الرجوع: [docs/PHASE2.md](docs/PHASE2.md)
+التفاصيل والقياسات وخطة الرجوع: [docs/PHASE2.md](docs/PHASE2.md) و[docs/PHASE3.md](docs/PHASE3.md).
+المرحلة الرابعة (UI/UX) مجهزة غير منشورة: [docs/PHASE4.md](docs/PHASE4.md)
 
 ## الأوامر
 `/start` القائمة · `/status` الحالة · `/test نص` اختبار تصنيف ·
@@ -19,6 +20,8 @@
 python3 main.py --selftest
 python3 tests/test_classifier.py
 python3 tests/test_phase2.py
+python3 tests/test_phase3.py
+python3 tests/test_phase4.py
 ```
 
 ## التشغيل

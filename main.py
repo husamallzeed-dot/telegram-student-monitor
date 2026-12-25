@@ -18,6 +18,10 @@ try:
     import phase3 as _p3
 except Exception:  # غياب الوحدة لا يكسر البوت
     _p3 = None
+try:
+    import ui_format as _ui  # المرحلة الرابعة: طبقة عرض مركزية
+except Exception:  # غيابها لا يكسر البوت؛ تُستخدم القوالب الاحتياطية أدناه
+    _ui = None
 STATE_FILE = ROOT / "simple_state.json"
 CLIENTS_FILE = ROOT / "clients.json"
 OUTBOX_FILE = ROOT / "outbox.json"
@@ -1133,6 +1137,11 @@ def save_stats(stats: dict) -> None:
     except Exception: pass
 
 def report_text(stats: dict, days: int = 1) -> str:
+    if _ui is not None:
+        return _ui.safe(lambda: _ui.format_report(stats, days))
+    return _report_text_fallback(stats, days)
+
+def _report_text_fallback(stats: dict, days: int = 1) -> str:
     keys = sorted(stats)[-days:] if stats else []
     agg = {"processed": 0, "confirmed": 0, "probable": 0, "weak": 0, "review": 0,
            "ad": 0, "irrelevant": 0, "duplicate": 0, "alerts": 0, "score_sum": 0, "ms_sum": 0.0}
@@ -1190,86 +1199,52 @@ def save_dedup(store: list) -> None:
     except Exception: pass
 
 def format_alert(result: dict, text: str, group: str, who: str, link: str = "") -> str:
+    """بطاقة موحدة عبر ui_format؛ link قد يكون URL أو HTML قديمًا فيُستخرج منه الرابط فقط."""
+    if _ui is not None:
+        m = re.search(r'https://t\.me/[^"\'\s<>]+', link or "")
+        return _ui.safe(lambda: _ui.format_opportunity(
+            result, text, group=html.unescape(group or ""), who=html.unescape(who or ""),
+            link_url=m.group(0) if m else ""))
     kind = "فرصة طلابية جديدة" if result.get("label") == "confirmed" else "فرصة محتملة — تحتاج تحقق"
     reasons = "، ".join(result.get("reasons", [])[:4]) or "طلب خدمة"
-    when = time.strftime("%Y-%m-%d %H:%M")
-    return ("━━━━━━━━━━━━━━━━━━\n"
-            f"<b>🎯 {kind}</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"📌 التصنيف: {html.escape(str(result.get('service','طلب جامعي')) )}"
-            + (f" (+ {html.escape('، '.join(result.get('services',[])[1:3]))})" if len(result.get("services",[]))>1 else "") + "\n"
-            f"🔥 الأولوية: {result.get('priority','متوسطة')}\n"
-            f"📊 درجة الفرصة: {result.get('score',0)}/100\n"
-            f"🧠 ثقة التصنيف: {result.get('confidence',0)}% | احتمال إعلان: {result.get('ad_probability',0)}%\n"
-            f"🔎 التحليل: {html.escape(reasons)}\n"
-            f"👥 المجموعة: {group}\n"
-            f"👤 المرسل: {who}\n"
-            f"🕒 {when}\n\n"
-            f"💬 {html.escape(text[:800])}{link}")
+    return (f"<b>🎯 {kind}</b>\n"
+            f"الخدمة: {html.escape(str(result.get('service','طلب جامعي')) )}\n"
+            f"الأولوية: {result.get('priority','متوسطة')} | درجة الفرصة: {result.get('score',0)}/100\n"
+            f"سبب الالتقاط: {html.escape(reasons)}\n"
+            f"المصدر: {group}\nالمرسل: {who}\n\n«{html.escape(text[:700])}»")
 
 def format_test(result: dict) -> str:
-    labels = {"confirmed": "طلب مؤكد", "probable": "طلب محتمل", "weak": "طلب ضعيف",
-              "review": "مستبعد للمراجعة", "ad": "إعلان", "irrelevant": "غير ذات صلة"}
-    decisions = {"send": "إرسال تنبيه", "review": "مراجعة دون تنبيه", "ad": "استبعاد إعلان", "ignore": "تجاهل"}
-    return (f"<b>🧪 نتيجة الاختبار</b>\n"
-            f"التصنيف: {labels.get(result.get('label'), result.get('label'))} — {html.escape(str(result.get('service','')) )}\n"
-            f"درجة الفرصة: {result.get('score',0)}/100 | الأولوية: {result.get('priority','-')}\n"
-            f"الثقة: {result.get('confidence',0)}% | احتمال إعلان: {result.get('ad_probability',0)}%\n"
-            f"القرار: {decisions.get(result.get('decision'), result.get('decision'))}\n"
-            f"السبب: {html.escape('، '.join(result.get('reasons', [])) or '-') }")
+    if _ui is not None:
+        return _ui.safe(lambda: _ui.format_test_result(result))
+    return f"<b>🧪 نتيجة الاختبار</b>\nدرجة الفرصة: {result.get('score',0)}/100"
 
 def settings_text(st: dict) -> str:
-    return ("<b>⚙️ الإعدادات</b>\n"
-            f"حد الإرسال: {st['min_score']}/100\n"
-            f"تنبيهات المحتمل: {'مفعلة' if st['probable_alerts'] else 'موقفة'}\n"
-            f"منع التكرار: {st['dedup_hours']} ساعة\n"
-            f"التقرير اليومي: {'مفعل' if st['daily_report'] else 'موقف'} الساعة {st['report_hour']}:00")
+    if _ui is not None:
+        return _ui.safe(lambda: _ui.format_settings(st))
+    return f"<b>⚙️ الإعدادات</b>\nحد الإرسال: {st['min_score']}/100"
 
 def settings_markup(st: dict) -> dict:
-    return {"inline_keyboard": [
-        [{"text": "الحد -5", "callback_data": "set:min:-5"},
-         {"text": "الحد +5", "callback_data": "set:min:5"}],
-        [{"text": "المحتمل: " + ("مفعل" if st["probable_alerts"] else "موقف"), "callback_data": "set:probable"},
-         {"text": f"التكرار: {st['dedup_hours']}س", "callback_data": "set:dedup"}],
-        [{"text": "التقرير اليومي: " + ("مفعل" if st["daily_report"] else "موقف"), "callback_data": "set:report"},
-         {"text": "رجوع", "callback_data": "status"}]]}
+    if _ui is not None:
+        return _ui.settings_markup(st)
+    return {"inline_keyboard": [[{"text": "رجوع", "callback_data": "status"}]]}
 
 
 def menu_markup(paused: bool) -> dict:
-    toggle = "تشغيل المراقبة" if paused else "إيقاف المراقبة"
-    return {"inline_keyboard": [
-        [{"text": "الحالة", "callback_data": "status"},
-         {"text": toggle, "callback_data": "toggle"}],
-        [{"text": "إضافة جملة", "callback_data": "addphrase"},
-         {"text": "جملي", "callback_data": "myphrases"}],
-        [{"text": "العملاء", "callback_data": "clients"},
-         {"text": "ربط حسابي", "callback_data": "link"}],
-        [{"text": "تجربة تنبيه", "callback_data": "test"},
-         {"text": "مراجعة التعلم", "callback_data": "review"}],
-        [{"text": "📊 تقرير اليوم", "callback_data": "report"},
-         {"text": "⚙️ الإعدادات", "callback_data": "settings"}],
-        [{"text": "🧪 اختبر رسالة", "callback_data": "testmsg"},
-         {"text": "التصنيفات", "callback_data": "categories"}]]}
+    if _ui is not None:
+        return _ui.menu_markup(paused)
+    return {"inline_keyboard": [[{"text": "الحالة", "callback_data": "status"}]]}
+
 
 def client_menu(rec: dict) -> dict:
-    if not is_active(rec):
-        return {"inline_keyboard": [[{"text": "طلب تفعيل الاشتراك", "callback_data": "reqact"}]]}
-    mute = "إلغاء الكتم" if rec.get("muted_until",0) > time.time() else "كتم ساعة"
-    return {"inline_keyboard": [
-        [{"text": "الحالة", "callback_data": "status"},
-         {"text": "ربط حسابي", "callback_data": "link"}],
-        [{"text": "إضافة جملة", "callback_data": "addphrase"},
-         {"text": "جملي", "callback_data": "myphrases"}],
-        [{"text": mute, "callback_data": "mute"},
-         {"text": "تجربة تنبيه", "callback_data": "test"}]]}
+    if _ui is not None:
+        return _ui.client_menu(is_active(rec), rec.get("muted_until", 0) > time.time())
+    return {"inline_keyboard": [[{"text": "الحالة", "callback_data": "status"}]]}
 
 
 def status_text(connected: int, total: int, paused: bool) -> str:
-    state = "متوقفة" if paused else "تعمل"
-    return (f"<b>📡 مراقبة المجموعات</b>\n"
-            f"الحالة: {state}\n"
-            f"الحسابات المتصلة: {connected} من {total}\n"
-            f"التنبيه: عند وصول طلب كامل فقط")
+    if _ui is not None:
+        return _ui.safe(lambda: _ui.format_status(connected, total, paused))
+    return f"<b>📡 مراقبة المجموعات</b>\nالحالة: {'متوقفة' if paused else 'تعمل'}"
 
 
 class SimpleBot:
@@ -1321,6 +1296,8 @@ class SimpleBot:
         if not self.bot_token or not target:
             log.warning("لا يوجد بوت تنبيهات/مالك بعد")
             return False
+        if _ui is not None:
+            text = _ui.clamp_message(text)
         payload = {"chat_id": target, "text": text, "parse_mode": "HTML",
                    "disable_web_page_preview": True}
         if markup:
@@ -1584,13 +1561,12 @@ class SimpleBot:
 
     def client_status(self, uid: str) -> str:
         rec = self.rec(uid)
-        if not is_active(rec):
-            return "<b>مراقبة المجموعات</b>\nاشتراكك غير مفعّل بعد. اضغط «طلب تفعيل الاشتراك»."
-        left = max(0, int((rec["expires"] - time.time()) // 86400))
-        linked = "مربوط" if uid in self.by_user else "غير مربوط"
-        today = rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0
-        return (f"<b>مراقبة المجموعات</b>\nالاشتراك: مفعّل، باقي {left} يوم\n"
-                f"حسابك: {linked}\nتنبيهات اليوم: {today}")
+        if _ui is not None:
+            left = max(0, int((rec.get("expires", 0) - time.time()) // 86400))
+            today = rec.get("alerts", 0) if rec.get("day") == time.strftime("%F") else 0
+            return _ui.safe(lambda: _ui.format_client_status(
+                is_active(rec), left, uid in self.by_user, today))
+        return "<b>مراقبة المجموعات</b>"
 
     async def handle_flow(self, uid: str, text: str, msg: dict, is_owner: bool) -> None:
         flow = self.flow[uid]
@@ -1814,16 +1790,16 @@ class SimpleBot:
         # من الذاكرة المؤقتة فقط: لا ننتظر الشبكة قبل التنبيه
         chat = getattr(event, "chat", None)
         sender = getattr(event, "sender", None)
-        group = html.escape(getattr(chat, "title", "") or "مجموعة")
-        name = html.escape(" ".join(filter(None, [
-            getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])) or "طالب")
+        group = getattr(chat, "title", "") or "مجموعة"
+        name = " ".join(filter(None, [
+            getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])) or "طالب"
         username = getattr(sender, "username", None)
         who = f"{name} (@{username})" if username else name
-        link = ""
+        link_url = ""
         cid = str(event.chat_id)
         if cid.startswith("-100"):
-            link = f'\n\n<a href="https://t.me/c/{cid[4:]}/{event.id}">فتح الرسالة</a>'
-        alert = format_alert(result, text, group, who, link)
+            link_url = f"https://t.me/c/{cid[4:]}/{event.id}"
+        alert = format_alert(result, text, group, who, link_url)
         day = time.strftime("%F")
         if rec.get("day") != day:
             rec["day"], rec["alerts"] = day, 0
@@ -1835,16 +1811,9 @@ class SimpleBot:
             self.pending_fb = dict(list(self.pending_fb.items())[-300:])
         try: atomic_write(PENDING_FB_FILE, json.dumps(self.pending_fb, ensure_ascii=False))
         except Exception: pass
-        markup = {"inline_keyboard": [
-            [{"text": "نسخ الطلب", "copy_text": {"text": text[:256]}}],
-            [{"text": "✅ فرصة حقيقية", "callback_data": f"fb:ok:{h}"},
-             {"text": "🚫 ليست فرصة", "callback_data": f"fb:no:{h}"}],
-            [{"text": "📢 إعلان", "callback_data": f"fb:ad:{h}"},
-             {"text": "🏷 تصنيف خاطئ", "callback_data": f"fb:wrong:{h}"},
-             {"text": "⭐ مهم جدًا", "callback_data": f"fb:important:{h}"}],
-            [{"text": "غير مرتبط", "callback_data": f"fb:unrelated:{h}"},
-             {"text": "مكرر خطأً", "callback_data": f"fb:wrong_duplicate:{h}"},
-             {"text": "مراجعة لاحقًا", "callback_data": f"fb:later:{h}"}]]}
+        markup = (_ui.alert_markup(h, copy_text=text, link_url=link_url) if _ui is not None
+                  else {"inline_keyboard": [[{"text": "نسخ الطلب",
+                                               "copy_text": {"text": text[:256]}}]]})
         self.dedup = dedup_record(self.dedup, uid, text, int(self.settings.get("dedup_hours", 48)))
         save_dedup(self.dedup)
         record_stat(self.stats, result, ms, alerted=True); save_stats(self.stats)

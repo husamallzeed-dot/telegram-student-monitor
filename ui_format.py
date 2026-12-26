@@ -401,9 +401,16 @@ def account_markup(accounts: list | None = None, can_add: bool = True) -> dict:
     return {"inline_keyboard": rows}
 
 
-def phrases_markup() -> dict:
-    return {"inline_keyboard": [[_btn("＋ إضافة جملة", "addphrase", "primary")],
-                                 [_btn("↩ رجوع", "home")]]}
+def phrases_markup(page: int = 1, pages: int = 1) -> dict:
+    rows = [[_btn("＋ إضافة جملة", "addphrase", "primary")]]
+    if pages > 1:
+        nav = []
+        if page > 1: nav.append(_btn("‹ السابق", f"myphrases:{page - 1}"))
+        nav.append(_btn(f"{page}/{pages}", "noop"))
+        if page < pages: nav.append(_btn("التالي ›", f"myphrases:{page + 1}"))
+        rows.append(nav)
+    rows.append([_btn("↩ رجوع", "home")])
+    return {"inline_keyboard": rows}
 
 
 _MODE_LABELS = {"all": "🎯 كل الفرص", "strong": "💪 القوية فقط",

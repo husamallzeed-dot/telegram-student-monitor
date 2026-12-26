@@ -111,10 +111,10 @@ _LEGIT_SERVICES = "|".join(_LEGIT_CATS.values())
 # طلبات تُستبعد من التنبيه وتُحفظ للمراجعة: انتحال/غش/أعذار/حضور نيابة
 _BLOCKED = [
  ("عذر طبي", r"عذر طبي|سكاليف|عذر صحتي|مرافق مريض|اجازه مرضيه|عذر غياب|عذر ورقي|عذر بباركود|باركود صحتي"),
- ("حضور/انتحال نيابة", r"يحضر عني|تحضر عني|حضور عني|يدخل عني|تدخل عني|يثبت حضوري|تثبت حضوري|يسجل حضوري|يمسك الترم|تمسك الترم|يمسك لي المواد|تمسك لي المواد|يدخل الكلاس عني|يشارك عني|تشارك عني|يرد على مناقشات|ترد على مناقشات|يحل منتديات|تحل منتديات|حل المنتديات|يخلص مهام المنصه|تخلص مهام المنصه|يتابع المنصه عني|يدخل المنصه عني"),
+ ("حضور/انتحال نيابة", r"(يحضر|تحضر|حضور) عني|(يدخل|تدخل) عني|(يثبت|تثبت|يسجل|تسجل) حضوري|(يمسك|تمسك)( لي)? (الترم|المواد|ماده)|(يدخل|تدخل) الكلاس عني|(يشارك|تشارك) عني|(يرد|ترد) على مناقشات|(يكتب|تكتب) رد مناقشه|(يجهز|تجهز) ردود المنتديات|(يحل|تحل) منتديات|حل المنتديات|(يخلص|تخلص) (مهام|مناقشات) المنصه|(يتابع|تتابع) المنصه عني|(يدخل|تدخل) المنصه عني"),
  ("اختبار نيابة", r"يختبر عني|يدخل الاختبار عني|يحل الكويز|تحل الكويز|حل كويز|حل اختبار|يحل اختبار|يحله لي|تحله لي|يدخل عني الاختبار|يدخل الاختبار بدالي|يختبر بدالي|يحل الاختبار بدالي|يدخل بدالي"),
- ("واجب/تكليف نيابة", r"يحل واجب|تحل واجب|حل الواجب|حل واجبات|يسوي الواجب|يكتب الواجب|يحل تكليف|يسوي تكليف|حل التكاليف|يحل التكليف|يرفع لي الواجب|يسلم عني|يحل اسايمنت|يحل هومورك|حل اسايمنت"),
- ("كتابة عمل أكاديمي نيابة", r"يكتب رساله ماجستير|تكتب رساله ماجستير|يكتب لي رساله|تكتب لي رساله|يكتب بحث|تكتب بحث|يكتب لي بحث|يسوي بحث تخرج|مشروع جاهز|بحث جاهز|رساله جاهزه|يسوي مشروع لي|يسوي لي مشروع|تسوي لي مشروع|يسوي مشاريع|يكتب تقرير التدريب|يكتب الاطار النظري|يكتب خطه البحث|يقلل نسبه الاقتباس|اعاده صياغه البحث|يسوي تكاليف|يسوي واجبات"),
+ ("واجب/تكليف نيابة", r"(يحل|تحل) واجب|حل الواجب|حل واجبات|(يسوي|تسوي|يكتب|تكتب|يجهز|تجهز) الواجب|(يحل|تحل|يسوي|تسوي|يجهز|تجهز) تكليف|حل التكاليف|(يرفع|ترفع)( لي)? الواجب|(يسلم|تسلم) عني|(يحل|تحل) اسايمنت|(يحل|تحل) هومورك|حل اسايمنت"),
+ ("كتابة عمل أكاديمي نيابة", r"(يكتب|تكتب)( لي)? (رساله|بحث|تقرير|الاطار النظري|خطه البحث)|(يسوي|تسوي) بحث تخرج|مشروع جاهز|بحث جاهز|رساله جاهزه|(يسوي|تسوي)( لي)? مشروع|(يسوي|تسوي) مشاريع|(يجهز|تجهز) (مشروع الماده|تكليف|تكاليف|واجب|واجبات)|يقلل نسبه الاقتباس|اعاده صياغه البحث|(يسوي|تسوي) تكاليف|(يسوي|تسوي) واجبات"),
 ]
 _BLOCKED_RES = [(name, re.compile(pat)) for name, pat in _BLOCKED]
 
@@ -1158,14 +1158,54 @@ def next_alert_mode(rec: dict) -> str:
     rec["alert_mode"] = nxt
     return nxt
 
+_PHRASE_GENERIC = {"ابي","ابغى","احتاج","محتاج","محتاجه","احد","وحده","تعرفون","دلوني","فيه","مين","يقدر","تكفون","يا","شباب","بنات","لي","على","في","من"}
+_phrase_index_cache: dict = {}
+
+def _phrase_index(phrases: list):
+    """فهرس جمل مخصصة مخزّن: بنك كبير لا يُطبَّع من جديد مع كل رسالة."""
+    key = tuple(str(x) for x in (phrases or []))
+    hit = _phrase_index_cache.get(key)
+    if hit is not None:
+        return hit
+    entries, by_token = [], {}
+    for ph in key:
+        n = normalize(ph); pt = frozenset(n.split())
+        if len(pt) < 3:
+            continue
+        idx = len(entries); entries.append((n, pt))
+        for tok in pt - _PHRASE_GENERIC:
+            by_token.setdefault(tok, []).append(idx)
+    if len(_phrase_index_cache) > 8:
+        _phrase_index_cache.clear()
+    _phrase_index_cache[key] = (entries, by_token)
+    return entries, by_token
+
 def phrase_match(text: str, phrases: list) -> bool:
     t = normalize(text); tt = set(t.split())
     if len(tt) < 3: return False
-    for ph in phrases or []:
-        n = normalize(ph); pt = set(n.split())
-        if len(pt) >= 3 and (n in t or len(tt & pt) / max(len(pt),1) >= 0.6):
+    entries, by_token = _phrase_index(phrases or [])
+    candidates = set()
+    for tok in tt - _PHRASE_GENERIC:
+        candidates.update(by_token.get(tok, ()))
+    for idx in candidates:
+        n, pt = entries[idx]
+        matched = tt & pt
+        if n in t:
+            return True
+        # تشابه عالٍ مع كلمة مميزة، حتى لا تلتقط الصيغ العامة كل طلب
+        if len(matched) >= 3 and len(matched) / len(pt) >= 0.75 and (matched - _PHRASE_GENERIC):
             return True
     return False
+
+def custom_phrase_allows(text: str, result: dict) -> bool:
+    """الجملة المخصصة لا تتجاوز إعلانًا/تنبيهًا رسميًا/مراجعة غش وانتحال."""
+    if result.get("label") not in ("weak", "irrelevant"):
+        return False
+    t = normalize(text)
+    if (_OFFICIAL_RE.search(t) or _DUA_RE.search(t) or _JOB_SCAM_RE.search(t)
+            or _OFFICIAL_STEPS_RE.search(t) or _PAID_OFFER_RE.search(t)):
+        return False
+    return not is_advertisement(t)
 
 def is_active(rec: dict) -> bool:
     return bool(rec and rec.get("expires",0) > time.time())
@@ -1965,7 +2005,7 @@ class SimpleBot:
                 "recent": [[a, b, str(c)[:80]] for a, b, c in self.recent_items(uid, is_owner)],
                 "v": 9, "role": self.role(uid), "bot": self.bot_username,
                 "alert_mode": rec.get("alert_mode", "all"),
-                "phrases": len(rec.get("phrases", []) or []),
+                "phrases": len(rec.get("phrases", []) or []), "phrases_total": len(rec.get("phrases", []) or []),
                 "phrases_list": [str(x)[:200] for x in (rec.get("phrases", []) or [])[:30]],
                 "accounts_list": [[slot, label, bool(conn)]
                                   for slot, label, conn in self.accounts_view(uid)],
@@ -2078,7 +2118,7 @@ class SimpleBot:
                     done.append(f"حذف جملة: {ph[:60]}")
             for ph in (changes.get("add_phrases") or [])[:10]:
                 ph = str(ph).strip()[:200]
-                if len(ph.split()) >= 3 and ph not in phrases and len(phrases) < 50:
+                if len(ph.split()) >= 3 and ph not in phrases and len(phrases) < 2000:
                     phrases.append(ph)
                     done.append(f"إضافة جملة: {ph[:60]}")
         if is_owner:
@@ -2391,11 +2431,19 @@ class SimpleBot:
                 await self.send("اكتب جملة طلب كاملة، مثال: ابغى أحد يسوي لي بحث تخرج",
                                 chat_id=uid)
                 return
-            if data == "myphrases":
+            if data == "myphrases" or data.startswith("myphrases:"):
                 ph = self.phrases_for(uid)
-                await self.send("<b>✍️ جملي</b>\n" + ("\n".join("• " + html.escape(x) for x in ph)
+                per = 30
+                pages = max(1, (len(ph) + per - 1) // per)
+                try: page = int(data.split(":", 1)[1]) if ":" in data else 1
+                except Exception: page = 1
+                page = max(1, min(page, pages))
+                chunk = ph[(page - 1) * per:page * per]
+                head = f"<b>✍️ جملي ({len(ph)})</b>"
+                if pages > 1: head += f"\nصفحة {page} من {pages}"
+                await self.send(head + "\n" + ("\n".join("• " + html.escape(x) for x in chunk)
                                 or "لا جمل بعد. أضف جملة طلب كاملة وسننبّهك عند مشابهتها."),
-                                _ui.phrases_markup() if _ui else back_markup(), chat_id=uid)
+                                _ui.phrases_markup(page, pages) if _ui else back_markup(), chat_id=uid)
                 return
             if data == "link" and (is_owner or is_active(rec)):
                 if not official:
@@ -2934,7 +2982,7 @@ class SimpleBot:
         ms = (time.perf_counter() - t0) * 1000
         custom = phrase_match(text, self.phrases_for(uid))
         # جملة مخصصة لا تتجاوز استبعاد الغش/الانتحال ولا الإعلانات
-        if custom and result["label"] in ("weak", "irrelevant"):
+        if custom and custom_phrase_allows(text, result):
             result = {**result, "label": "confirmed", "score": max(int(result.get("score", 0)), 80),
                       "confidence": max(int(result.get("confidence", 0)), 80),
                       "priority": "عالية", "decision": "send", "reasons": ["جملة مخصصة"]}
@@ -3209,6 +3257,12 @@ def selftest() -> int:
     assert menu_markup(True)["inline_keyboard"][1][0]["callback_data"] == "toggle"
     assert phrase_match("ابغى أحد يسوي لي بحث تخرج ضروري", ["ابغى أحد يسوي لي بحث تخرج"])
     assert not phrase_match("سلام عليكم كيف الحال اليوم", ["ابغى أحد يسوي لي بحث تخرج"])
+    assert not custom_phrase_allows("تنبيه مهم من الدعم الفني ابي احد يراجع مشروعي",
+                                    {"label": "irrelevant"})
+    assert not custom_phrase_allows("نوفر حل واجبات ومشاريع للتواصل واتساب",
+                                    {"label": "irrelevant"})
+    assert classify_message("يا بنات ابي وحده تسجل حضوري اليوم")["label"] == "review"
+    assert classify_message("ابي احد يمسك ماده وحده هالترم")["label"] == "review"
     assert is_active({"expires": time.time() + 100})
     assert not is_active({"expires": time.time() - 100})
     assert client_menu({"expires": 0})["inline_keyboard"][0][0]["callback_data"] == "reqact"

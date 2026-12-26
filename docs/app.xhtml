@@ -469,6 +469,7 @@
 
   // جمل الطلب: إضافة/حذف من داخل الصفحة
   var phrases = Array.isArray(s.phrases_list) ? s.phrases_list.slice() : [];
+  var phrasesTotal = (+s.phrases_total || +s.phrases || phrases.length);
   var addPhrases = [], delPhrases = [];
   function renderPhrases(){
     var box = $("phrList"); box.textContent = "";
@@ -491,8 +492,14 @@
       });
       row.append(t, del); box.appendChild(row);
     });
-    $("phrPill").textContent = phrases.length;
-    $("phrasesCount").textContent = phrases.length;
+    var totalNow = Math.max(0, phrasesTotal + addPhrases.length - delPhrases.length);
+    if (phrasesTotal > 30){
+      var note = document.createElement("div"); note.className = "empty";
+      note.textContent = "يعرض أول 30 من " + totalNow + " جملة، والبنك كامل يعمل في المراقبة.";
+      box.appendChild(note);
+    }
+    $("phrPill").textContent = totalNow;
+    $("phrasesCount").textContent = totalNow;
   }
   renderPhrases();
   function addPhrase(){

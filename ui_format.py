@@ -206,14 +206,104 @@ def format_opportunity(result: dict, text: str, group: str = "", who: str = "",
     return clamp_message("\n".join(lines))
 
 
+def rich_opportunity_message(result: dict, text: str, group: str = "",
+                             who: str = "", link_url: str = "",
+                             when: str = "", username: str = "",
+                             sender_id: str = "") -> dict:
+    """بطاقة Rich Message (Bot API 10.2+): عنوان، تمييز، اقتباس قابل
+    للتوسيع، جدول مدمج، تفاصيل قابلة للطي، وزر فتح داخلي ملوّن.
+    ترجع InputRichMessage جاهزًا لـsendRichMessage/editMessageText.
+    بلا زر نسخ طلب، والمرسل واسم مستخدمه ظاهران دائمًا إن وُجدا."""
+    label = result.get("label")
+    priority = str(result.get("priority") or "متوسطة")
+    score = int(result.get("score") or 0)
+    urgent = label == "confirmed" and (priority == "عالية جدًا" or score >= 90)
+    if label == "probable":
+        head = "🟡👀 فرصة محتملة"
+    elif urgent:
+        head = "🚨🔴 فرصة عاجلة"
+    else:
+        head = "✨🟢 فرصة جديدة"
+    services = [s for s in (result.get("services") or []) if s]
+    service = result.get("service") or (services[0] if services else "طلب جامعي")
+    extra = "، ".join(services[1:3])
+    body = clip(text, 3000)
+    expandable = len(body) > 180 or body.count("\n") > 3
+    quote = (f"<blockquote expandable>{esc(body)}"
+             f"<cite>طلب الطالب</cite></blockquote>" if expandable
+             else f"<blockquote>{esc(body)}</blockquote>")
+    parts = [f"<h2>{head}</h2>",
+             f"<p><mark>🎯 {esc(service)}</mark>"
+             + (f" <i>+ {esc(extra)}</i>" if extra else "") + "</p>",
+             quote]
+    rows = []
+    if result.get("power") is not None:
+        power = int(result["power"])
+        rows.append(("🔥 قوة الفرصة",
+                     f"{bar(power)} {power}/100"
+                     + (f" {result['power_label']}"
+                        if result.get("power_label") else "")))
+    else:
+        rows.append(("⭐ الأولوية", f"{bar(score)} {priority} · {score}/100"))
+    if result.get("deadline"):
+        rows.append(("⏰ الموعد", str(result["deadline"])))
+    chips = [str(c) for c in (result.get("detail_chips") or []) if c]
+    if chips:
+        rows.append(("🧩 التفاصيل", " · ".join(chips[:5])))
+    if result.get("subject_match"):
+        rows.append(("🎓 من موادك", str(result["subject_match"])))
+    if result.get("sender_note"):
+        rows.append(("🤝 المرسل", str(result["sender_note"])))
+    uname = re.sub(r"[^A-Za-z0-9_]", "", str(username or "").lstrip("@"))[:32]
+    name = str(who or "").strip()
+    if uname and f"(@{uname})" in name:
+        name = name.replace(f"(@{uname})", "").strip()
+    if uname:
+        who_html = (f"{_bdi(name)} " if name else "") + \
+            f'<a href="https://t.me/{uname}">@{uname}</a>'
+    elif name and str(sender_id or "").isdigit():
+        who_html = f'<a href="tg://user?id={sender_id}">{_bdi(name)}</a>'
+    else:
+        who_html = _bdi(name) if name else ""
+    if who_html:
+        rows.append(("👤 المرسل", None))  # قيمة HTML جاهزة أدناه
+    if group:
+        rows.append(("👥 المجموعة", clip(group, 80)))
+    if when:
+        rows.append(("🕐 الوقت", when))
+    trs = []
+    for key, value in rows:
+        cell = who_html if value is None else esc(clip(value, 120))
+        trs.append(f"<tr><td><b>{esc(key)}</b></td><td>{cell}</td></tr>")
+    if trs:
+        parts.append("<table bordered striped compact>"
+                     + "".join(trs) + "</table>")
+    if label == "probable":
+        parts.append("<p>⚠️ <b>تحقق قبل التواصل</b></p>")
+    reasons = "، ".join(str(r) for r in (result.get("reasons") or [])[:4])
+    if reasons:
+        parts.append(
+            "<details><summary>🔎 لماذا التقطناها؟</summary>"
+            f"<p>{esc(clip(reasons, 300))} · الدرجة {score}/100 · "
+            f"الثقة {confidence_label(result.get('confidence'))}</p></details>")
+    if _valid_link(link_url):
+        parts.append(
+            '<tg-button-row align="center">'
+            f'<tg-button type="url" style="primary" url="{link_url}">'
+            "↗ فتح الرسالة</tg-button></tg-button-row>")
+    return {"html": "".join(parts), "is_rtl": True,
+            "skip_entity_detection": True}
+
+
 def alert_markup(feedback_hash: str, copy_text: str = "", link_url: str = "",
-                 expanded: bool = False) -> dict:
+                 expanded: bool = False, include_open: bool = True) -> dict:
     """أزرار ملونة رسمية (Bot API 9.4+) مع أيقونات كبديل بصري.
-    callback_data القديمة كما هي؛ التقييمات الثانوية خلف «خيارات التقييم»."""
+    callback_data القديمة كما هي؛ التقييمات الثانوية خلف «خيارات التقييم».
+    include_open=False حين يكون زر الفتح داخل بطاقة Rich نفسها."""
     h = feedback_hash
     rows = []
     # بطلب المستخدم: لا زر «نسخ الطلب» في إشعار الفرصة.
-    if _valid_link(link_url):
+    if include_open and _valid_link(link_url):
         rows.append([_btn("↗ فتح الرسالة", url=link_url, style="primary")])
     rows.append([_btn("📩 تم التواصل", f"fb:contact:{h}", "primary"),
                  _btn("🤝 تم الاتفاق", f"fb:deal:{h}", "success")])

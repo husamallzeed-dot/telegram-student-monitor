@@ -1499,6 +1499,21 @@ def format_alert(result: dict, text: str, group: str, who: str, link: str = "",
             f"سبب الالتقاط: {html.escape(reasons)}\n"
             f"المصدر: {group}\nالمرسل: {who}\n\n«{html.escape(text[:700])}»")
 
+def format_rich_alert(result: dict, text: str, group: str, who: str,
+                      link_url: str = "", when: str = "",
+                      username: str = "", sender_id: str = "") -> dict | None:
+    """بطاقة Rich Message الأحدث؛ None عند غياب ui_format فيُستخدم الكلاسيكي."""
+    if _ui is None or not hasattr(_ui, "rich_opportunity_message"):
+        return None
+    try:
+        return _ui.rich_opportunity_message(
+            result, text, group=html.unescape(group or ""),
+            who=html.unescape(who or ""), link_url=link_url, when=when,
+            username=username, sender_id=sender_id)
+    except Exception:
+        return None
+
+
 def format_test(result: dict) -> str:
     if _ui is not None:
         return _ui.safe(lambda: _ui.format_test_result(result))
@@ -1651,13 +1666,42 @@ class SimpleBot:
         row = self._precision_map().get(service or "", {"ok": 0, "no": 0})
         return max(30, min(95, base + _v9.threshold_adjustment(row["ok"], row["no"])))
 
+    async def send_rich(self, rich: dict, markup, chat_id,
+                        fallback_text: str, fallback_markup):
+        """إرسال Rich Message (Bot API 10.2+) بمحاولة واحدة؛ عند أي رفض
+        أو فشل يرجع فورًا للبطاقة الكلاسيكية حتى لا يضيع التنبيه."""
+        if not self.bot_token or not chat_id or not rich:
+            return await self.send(fallback_text, fallback_markup,
+                                   chat_id=chat_id, queue=True, return_id=True)
+        payload = {"chat_id": chat_id, "rich_message": rich}
+        if markup:
+            payload["reply_markup"] = markup
+        try:
+            r = await self._http.post(
+                f"https://api.telegram.org/bot{self.bot_token}/sendRichMessage",
+                json=payload, timeout=15)
+            if r.status_code == 200:
+                return (r.json().get("result") or {}).get("message_id") or True
+            log.warning("رفض Rich Message (%s)، رجوع للكلاسيكي", r.status_code)
+        except Exception as exc:
+            log.warning("فشل Rich Message (%s)، رجوع للكلاسيكي",
+                        type(exc).__name__)
+        return await self.send(fallback_text, fallback_markup,
+                               chat_id=chat_id, queue=True, return_id=True)
+
     async def _deliver_alert(self, alert: str, markup, uid: str, event,
                              result: dict, text: str, group: str, name: str,
-                             link_url: str, when: str, sender_id: str) -> None:
+                             link_url: str, when: str, sender_id: str,
+                             rich: dict | None = None,
+                             fallback_markup=None) -> None:
         """v9 سرعة: التنبيه يُرسل فورًا، واسم المستخدم يُجلب ويُحرَّر لاحقًا
         بدل انتظار الشبكة حتى 4 ثوانٍ قبل الإرسال."""
-        msg_id = await self.send(alert, markup, chat_id=uid, queue=True,
-                                 return_id=True)
+        if rich:
+            msg_id = await self.send_rich(rich, markup, uid, alert,
+                                          fallback_markup or markup)
+        else:
+            msg_id = await self.send(alert, markup, chat_id=uid, queue=True,
+                                     return_id=True)
         if not isinstance(msg_id, int):
             return
         try:
@@ -1679,12 +1723,24 @@ class SimpleBot:
         new_alert = format_alert(result, text, group, full_name, link_url,
                                  when=when, username=username,
                                  sender_id=sender_id)
+        new_rich = format_rich_alert(result, text, group, full_name,
+                                     link_url, when=when,
+                                     username=username,
+                                     sender_id=sender_id) if rich else None
         try:
+            if new_rich:
+                r = await self._http.post(
+                    f"https://api.telegram.org/bot{self.bot_token}/editMessageText",
+                    json={"chat_id": uid, "message_id": msg_id,
+                          "rich_message": new_rich,
+                          "reply_markup": markup}, timeout=15)
+                if r.status_code == 200:
+                    return
             await self._http.post(
                 f"https://api.telegram.org/bot{self.bot_token}/editMessageText",
                 json={"chat_id": uid, "message_id": msg_id, "text": new_alert,
                       "parse_mode": "HTML", "disable_web_page_preview": True,
-                      "reply_markup": markup}, timeout=15)
+                      "reply_markup": fallback_markup or markup}, timeout=15)
         except Exception:
             pass
 
@@ -1740,9 +1796,19 @@ class SimpleBot:
             for item in list(self.held):
                 if item.get("release", 0) <= now:
                     self.held.remove(item); save_held(self.held)
-                    await self.send("🌙 <b>تنبيه محفوظ من ساعات الهدوء</b>\n"
-                                    + item.get("text", ""), item.get("markup"),
-                                    chat_id=item.get("chat_id"), queue=True)
+                    if item.get("rich"):
+                        rich = dict(item["rich"])
+                        rich["html"] = ("<p>🌙 <b>تنبيه محفوظ من ساعات "
+                                        "الهدوء</b></p>" + rich.get("html", ""))
+                        await self.send_rich(
+                            rich, item.get("markup"), item.get("chat_id"),
+                            "🌙 <b>تنبيه محفوظ من ساعات الهدوء</b>\n"
+                            + item.get("text", ""),
+                            item.get("fallback_markup") or item.get("markup"))
+                    else:
+                        await self.send("🌙 <b>تنبيه محفوظ من ساعات الهدوء</b>\n"
+                                        + item.get("text", ""), item.get("markup"),
+                                        chat_id=item.get("chat_id"), queue=True)
             for item in list(self.outbox):
                 if item.get("next_try", 0) > now:
                     continue  # تراجع تدريجي بدل الطرق كل 30 ثانية
@@ -3111,6 +3177,13 @@ class SimpleBot:
                   else {"inline_keyboard": [[
                       {"text": "✓ مناسبة", "callback_data": f"fb:ok:{h}"},
                       {"text": "✕ ليست طلبًا", "callback_data": f"fb:no:{h}"}]]})
+        # بطاقة Rich الأحدث (زر الفتح داخلها) مع بقاء الكلاسيكية بديلًا فوريًا
+        rich = format_rich_alert(result, text, group, who, link_url,
+                                 when=when, username=username,
+                                 sender_id=sender_id)
+        markup_rich = (_ui.alert_markup(h, link_url=link_url,
+                                        include_open=False)
+                       if _ui is not None and rich else markup)
         self.dedup = dedup_record(self.dedup, dedup_uid, text, int(self.settings.get("dedup_hours", 48)))
         save_dedup(self.dedup)
         record_stat(self.stats, result, ms, alerted=True); save_stats(self.stats)
@@ -3118,18 +3191,26 @@ class SimpleBot:
                                     "score": result.get("score"), "text": text[:200]})
         # ساعات الهدوء: غير العاجل يُحفظ ويُرسل عند انتهاء النافذة (v8)
         if _v8 is not None and not _v8.quiet_allows(rec, result, custom):
-            self.held.append({"chat_id": uid, "text": alert, "markup": markup,
+            self.held.append({"chat_id": uid, "text": alert,
+                              "markup": markup_rich, "rich": rich,
+                              "fallback_markup": markup,
                               "ts": time.time(),
                               "release": _v8.quiet_release_ts(rec)})
             self.held = self.held[-300:]; save_held(self.held)
             log.info("تنبيه محفوظ لساعات الهدوء")
         elif username:
-            asyncio.create_task(self.send(alert, markup, chat_id=uid, queue=True))
+            if rich:
+                asyncio.create_task(self.send_rich(
+                    rich, markup_rich, uid, alert, markup))
+            else:
+                asyncio.create_task(self.send(alert, markup, chat_id=uid,
+                                              queue=True))
         else:
             # إرسال فوري ثم تحرير اسم المستخدم عند جلبه (v9)
             asyncio.create_task(self._deliver_alert(
-                alert, markup, uid, event, result, text, group, who,
-                link_url, when, sender_id))
+                alert, markup_rich, uid, event, result, text, group, who,
+                link_url, when, sender_id, rich=rich,
+                fallback_markup=markup))
         if self.ledger: self.ledger.transition(ledger_key, "notified")
         if self.health: self.health.done(alerted=True)
 

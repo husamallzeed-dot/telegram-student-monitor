@@ -37,6 +37,10 @@ try:
     import v9 as _v9  # النسخة التاسعة: قوة فرصة/ذاكرة مرسل/متابعة/ضبط ذاتي
 except Exception:
     _v9 = None
+try:
+    import coverage as _cov  # تغطية المجموعات ومنع تكرار حسابي الإدارة
+except Exception:
+    _cov = None
 STATE_FILE = ROOT / "simple_state.json"
 CLIENTS_FILE = ROOT / "clients.json"
 OUTBOX_FILE = ROOT / "outbox.json"
@@ -50,6 +54,7 @@ RECENT_FILE = ROOT / "recent.jsonl"
 AUDIT_FILE = ROOT / "audit.jsonl"
 HELD_FILE = ROOT / "held_alerts.json"
 SENDER_FILE = ROOT / "sender_memory.json"
+COVERAGE_FILE = ROOT / "coverage.json"
 LEDGER_FILE = ROOT / "processing_ledger.json"
 ERRORS_FILE = ROOT / "classification_errors.jsonl"
 STATUS_FILE = ROOT / "logs" / "status.json"
@@ -2870,7 +2875,20 @@ class SimpleBot:
             f"client-{uid}-{slot}", _run_client)
         async def _catch_up():
             try:
-                await client.get_dialogs(limit=300)
+                dialogs = await client.get_dialogs()  # كل المجموعات المؤهلة
+                if _cov is not None:
+                    try:
+                        data = {}
+                        if COVERAGE_FILE.exists():
+                            data = json.loads(COVERAGE_FILE.read_text(encoding="utf-8"))
+                        data[uid] = {**_cov.audit_dialogs(dialogs),
+                                     "ts": int(time.time())}
+                        atomic_write(COVERAGE_FILE,
+                                     json.dumps(data, ensure_ascii=False))
+                        log.info("تغطية %s: %s مجموعة/قناة مؤهلة",
+                                 uid, data[uid]["eligible"])
+                    except Exception:
+                        pass
                 await client.catch_up()
             except Exception as exc:
                 log.warning("catch_up فشل: %s", type(exc).__name__)
@@ -2968,7 +2986,9 @@ class SimpleBot:
             reply_id = getattr(event, "reply_to_msg_id", None)
             context_text = self.context.referenced(event.chat_id, reply_id)
             self.context.add(event.chat_id, event.id, text)
-        ledger_key, is_new = (self.ledger.begin(uid, event.chat_id, event.id)
+        dedup_uid = (_cov.dedup_recipient(uid, self.is_admin(uid))
+                     if _cov else uid)
+        ledger_key, is_new = (self.ledger.begin(dedup_uid, event.chat_id, event.id)
                               if self.ledger else ("", True))
         if self.ledger and (not is_new or self.ledger.already_notified(ledger_key)):
             return  # idempotency: حدث مكرر/إعادة تشغيل لا يعيد التنبيه
@@ -3010,18 +3030,18 @@ class SimpleBot:
             record_stat(self.stats, result, ms); self._stats_dirty += 1
             if self.health: self.health.done()
             return
-        dup = (_p3.dedup_decision(self.dedup, uid, normalize(text), result.get("service",""),
+        dup = (_p3.dedup_decision(self.dedup, dedup_uid, normalize(text), result.get("service",""),
                                    int(self.settings.get("dedup_hours", 48)),
                                    chat_id=event.chat_id, msg_id=event.id) if _p3 else None)
         dup_reason = dup["reason"] if dup and dup["duplicate"] else dedup_check(
-            self.dedup, uid, text, int(self.settings.get("dedup_hours", 48)))
+            self.dedup, dedup_uid, text, int(self.settings.get("dedup_hours", 48)))
         if dup_reason:
             record_stat(self.stats, result, ms, duplicate=True); self._stats_dirty += 1
             log.info("تنبيه مكرر مُنع: %s", dup_reason)
             if self.health: self.health.done()
             return
         record_candidate(text, result)
-        key = (uid, event.chat_id, event.id)
+        key = (dedup_uid, event.chat_id, event.id)
         if key in self._seen:
             return
         self._seen.add(key)
@@ -3091,7 +3111,7 @@ class SimpleBot:
                   else {"inline_keyboard": [[
                       {"text": "✓ مناسبة", "callback_data": f"fb:ok:{h}"},
                       {"text": "✕ ليست طلبًا", "callback_data": f"fb:no:{h}"}]]})
-        self.dedup = dedup_record(self.dedup, uid, text, int(self.settings.get("dedup_hours", 48)))
+        self.dedup = dedup_record(self.dedup, dedup_uid, text, int(self.settings.get("dedup_hours", 48)))
         save_dedup(self.dedup)
         record_stat(self.stats, result, ms, alerted=True); save_stats(self.stats)
         _append_jsonl(RECENT_FILE, {"ts": int(time.time()), "uid": uid, "service": result.get("service"),

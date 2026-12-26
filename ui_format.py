@@ -109,6 +109,20 @@ def bar(value, maximum=100, segments=5) -> str:
     return "▰" * filled + "▱" * (segments - filled)
 
 
+def color_bar(value, maximum=100, segments=5) -> str:
+    """شريط قوة ملوّن بمربعات: أخضر قوي، أصفر متوسط، برتقالي/أحمر ضعيف.
+    Rich HTML لا يقبل ألوانًا حرة، فالمربعات و<mark> و<code> والروابط
+    وأزرار primary/success/danger هي أدوات التلوين الفعلية في تيليجرام."""
+    try:
+        ratio = max(0.0, min(1.0, float(value) / float(maximum or 1)))
+    except Exception:
+        ratio = 0.0
+    filled = max(1, int(round(ratio * segments))) if ratio > 0 else 0
+    square = ("🟩" if ratio >= 0.75 else "🟨" if ratio >= 0.5
+              else "🟧" if ratio >= 0.3 else "🟥")
+    return square * filled + "⬜" * (segments - filled)
+
+
 def _bdi(value) -> str:
     """عزل اتجاه الأسماء المختلطة عربي/إنجليزي داخل سطر عربي."""
     return "\u2068" + esc(clip(value, 80)) + "\u2069"
@@ -160,14 +174,16 @@ def format_opportunity(result: dict, text: str, group: str = "", who: str = "",
     # سطر قوة واحد يجمع القوة/الأولوية والموعد دون إطالة
     strength = []
     if result.get("power") is not None:
-        strength.append(f"🔥 قوة الفرصة {bar(int(result['power']))} "
+        strength.append(f"🔥 قوة الفرصة {color_bar(int(result['power']))} "
                         f"{int(result['power'])}/100"
                         + (f" {esc(str(result['power_label']))}"
                            if result.get("power_label") else ""))
     else:
-        strength.append(f"⭐ الأولوية {bar(score)} {esc(priority)} · {score}/100")
+        strength.append(f"⭐ الأولوية {color_bar(score)} {esc(priority)} · {score}/100")
     if result.get("deadline"):
-        strength.append(f"⏰ {esc(str(result['deadline']))}")
+        dl = str(result["deadline"])
+        dot = "🔴" if any(w in dl for w in ("اليوم", "الآن", "ضروري", "قبل التسليم")) else "🟠"
+        strength.append(f"⏰ {dot} {esc(dl)}")
     lines.append(RLM + "  ·  ".join(strength))
     chips = [str(c) for c in (result.get("detail_chips") or []) if c]
     if chips:
@@ -219,11 +235,11 @@ def rich_opportunity_message(result: dict, text: str, group: str = "",
     score = int(result.get("score") or 0)
     urgent = label == "confirmed" and (priority == "عالية جدًا" or score >= 90)
     if label == "probable":
-        head = "🟡👀 فرصة محتملة"
+        head, banner, btn_style = "🟡👀 فرصة محتملة", "🟨" * 8, "primary"
     elif urgent:
-        head = "🚨🔴 فرصة عاجلة"
+        head, banner, btn_style = "🚨🔴 فرصة عاجلة", "🟥" * 8, "danger"
     else:
-        head = "✨🟢 فرصة جديدة"
+        head, banner, btn_style = "✨🟢 فرصة جديدة", "🟩" * 8, "success"
     services = [s for s in (result.get("services") or []) if s]
     service = result.get("service") or (services[0] if services else "طلب جامعي")
     extra = "، ".join(services[1:3])
@@ -232,28 +248,36 @@ def rich_opportunity_message(result: dict, text: str, group: str = "",
     quote = (f"<blockquote expandable>{esc(body)}"
              f"<cite>طلب الطالب</cite></blockquote>" if expandable
              else f"<blockquote>{esc(body)}</blockquote>")
-    parts = [f"<h2>{head}</h2>",
+    parts = [f"<p>{banner}</p>",
+             f"<h2><mark>{head}</mark></h2>",
              f"<p><mark>🎯 {esc(service)}</mark>"
-             + (f" <i>+ {esc(extra)}</i>" if extra else "") + "</p>",
+             + (f" <code>+ {esc(extra)}</code>" if extra else "") + "</p>",
              quote]
-    rows = []
+    rows = []  # (المفتاح، قيمة HTML جاهزة ملوّنة ومهربّة)
     if result.get("power") is not None:
         power = int(result["power"])
         rows.append(("🔥 قوة الفرصة",
-                     f"{bar(power)} {power}/100"
-                     + (f" {result['power_label']}"
-                        if result.get("power_label") else "")))
+                     f"<mark>{color_bar(power)} {power}/100"
+                     + (f" {esc(str(result['power_label']))}"
+                        if result.get("power_label") else "") + "</mark>"))
     else:
-        rows.append(("⭐ الأولوية", f"{bar(score)} {priority} · {score}/100"))
+        rows.append(("⭐ الأولوية",
+                     f"<mark>{color_bar(score)} {esc(priority)}"
+                     f" · {score}/100</mark>"))
     if result.get("deadline"):
-        rows.append(("⏰ الموعد", str(result["deadline"])))
+        dl = str(result["deadline"])
+        dot = "🔴" if any(w in dl for w in
+                          ("اليوم", "الآن", "ضروري", "قبل التسليم")) else "🟠"
+        rows.append(("⏰ الموعد", f"<mark>{dot} {esc(clip(dl, 80))}</mark>"))
     chips = [str(c) for c in (result.get("detail_chips") or []) if c]
     if chips:
-        rows.append(("🧩 التفاصيل", " · ".join(chips[:5])))
+        rows.append(("🧩 التفاصيل", " ".join(
+            f"<code>{esc(clip(c, 40))}</code>" for c in chips[:5])))
     if result.get("subject_match"):
-        rows.append(("🎓 من موادك", str(result["subject_match"])))
+        rows.append(("🎓 من موادك",
+                     f"<code>{esc(clip(str(result['subject_match']), 60))}</code>"))
     if result.get("sender_note"):
-        rows.append(("🤝 المرسل", str(result["sender_note"])))
+        rows.append(("🤝 المرسل", esc(clip(str(result["sender_note"]), 80))))
     uname = re.sub(r"[^A-Za-z0-9_]", "", str(username or "").lstrip("@"))[:32]
     name = str(who or "").strip()
     if uname and f"(@{uname})" in name:
@@ -266,20 +290,19 @@ def rich_opportunity_message(result: dict, text: str, group: str = "",
     else:
         who_html = _bdi(name) if name else ""
     if who_html:
-        rows.append(("👤 المرسل", None))  # قيمة HTML جاهزة أدناه
+        rows.append(("👤 المرسل", "🔵 " + who_html))
     if group:
-        rows.append(("👥 المجموعة", clip(group, 80)))
+        rows.append(("👥 المجموعة", "🟣 " + _bdi(clip(group, 80))))
     if when:
-        rows.append(("🕐 الوقت", when))
-    trs = []
-    for key, value in rows:
-        cell = who_html if value is None else esc(clip(value, 120))
-        trs.append(f"<tr><td><b>{esc(key)}</b></td><td>{cell}</td></tr>")
+        rows.append(("🕐 الوقت", f"<code>{esc(clip(when, 30))}</code>"))
+    trs = [f"<tr><td><b>{esc(key)}</b></td><td>{value}</td></tr>"
+           for key, value in rows]
     if trs:
         parts.append("<table bordered striped compact>"
+                     "<caption>🎨 تفاصيل الفرصة</caption>"
                      + "".join(trs) + "</table>")
     if label == "probable":
-        parts.append("<p>⚠️ <b>تحقق قبل التواصل</b></p>")
+        parts.append("<aside>🟡 <b>تحقق قبل التواصل</b></aside>")
     reasons = "، ".join(str(r) for r in (result.get("reasons") or [])[:4])
     if reasons:
         parts.append(
@@ -289,7 +312,7 @@ def rich_opportunity_message(result: dict, text: str, group: str = "",
     if _valid_link(link_url):
         parts.append(
             '<tg-button-row align="center">'
-            f'<tg-button type="url" style="primary" url="{link_url}">'
+            f'<tg-button type="url" style="{btn_style}" url="{link_url}">'
             "↗ فتح الرسالة</tg-button></tg-button-row>")
     return {"html": "".join(parts), "is_rtl": True,
             "skip_entity_detection": True}
@@ -310,16 +333,16 @@ def alert_markup(feedback_hash: str, copy_text: str = "", link_url: str = "",
     rating = [_btn("✓ مناسبة", f"fb:ok:{h}", "success"),
               _btn("✕ ليست طلبًا", f"fb:no:{h}", "danger")]
     if not expanded:
-        rating.append(_btn("••• تقييم", f"fbmore:{h}"))
+        rating.append(_btn("••• تقييم", f"fbmore:{h}", "primary"))
     rows.append(rating)
     if expanded:
         rows += [
-            [_btn("📢 إعلان", f"fb:ad:{h}"),
-             _btn("🏷 تصنيف خاطئ", f"fb:wrong:{h}"),
-             _btn("⭐ مهمة جدًا", f"fb:important:{h}", "primary")],
-            [_btn("غير مرتبطة", f"fb:unrelated:{h}"),
-             _btn("مكررة خطأً", f"fb:wrong_duplicate:{h}"),
-             _btn("مراجعة لاحقًا", f"fb:later:{h}")],
+            [_btn("📢 إعلان", f"fb:ad:{h}", "danger"),
+             _btn("🏷 تصنيف خاطئ", f"fb:wrong:{h}", "primary"),
+             _btn("⭐ مهمة جدًا", f"fb:important:{h}", "success")],
+            [_btn("غير مرتبطة", f"fb:unrelated:{h}", "danger"),
+             _btn("مكررة خطأً", f"fb:wrong_duplicate:{h}", "primary"),
+             _btn("مراجعة لاحقًا", f"fb:later:{h}", "primary")],
         ]
     return {"inline_keyboard": rows}
 

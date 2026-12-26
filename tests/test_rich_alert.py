@@ -23,10 +23,16 @@ class TestRichAlert(unittest.TestCase):
             username="ahmad_99", sender_id="777")
         h = rich["html"]
         self.assertTrue(rich["is_rtl"])
-        for needle in ("<h2>🚨🔴 فرصة عاجلة</h2>", "<mark>", "<blockquote>",
-                       "<table bordered striped compact>", "@ahmad_99",
-                       "https://t.me/ahmad_99", "tg-button",
-                       'style="primary"', "<details>", "&lt;b&gt;خطر"):
+        for needle in ("🟥" * 8, "<h2><mark>🚨🔴 فرصة عاجلة</mark></h2>",
+                       "<mark>🎯 تصميم عروض تقديمية</mark>",
+                       "<code>+ تنسيق بحث</code>", "<blockquote>",
+                       "<table bordered striped compact>",
+                       "<caption>🎨 تفاصيل الفرصة</caption>",
+                       "<mark>🟩🟩🟩🟩⬜ 88/100 قوية</mark>",
+                       "<mark>🔴 اليوم قبل التسليم</mark>",
+                       "<code>15 شريحة</code>", "🔵", "@ahmad_99",
+                       "https://t.me/ahmad_99", "🟣", "tg-button",
+                       'style="danger"', "<details>", "&lt;b&gt;خطر"):
             self.assertIn(needle, h)
         self.assertNotIn("copy", h.lower())
         self.assertNotIn("نسخ", h)
@@ -39,9 +45,39 @@ class TestRichAlert(unittest.TestCase):
 
     def test_probable_warns(self):
         rich = ui.rich_opportunity_message(
-            {**R, "label": "probable", "score": 60}, "يمكن احتاج عرض")
-        self.assertIn("فرصة محتملة", rich["html"])
-        self.assertIn("تحقق قبل التواصل", rich["html"])
+            {**R, "label": "probable", "score": 60, "power": 45,
+             "deadline": "بعد أسبوع"}, "يمكن احتاج عرض",
+            link_url="https://t.me/c/1/2")
+        h = rich["html"]
+        self.assertIn("🟨" * 8, h)
+        self.assertIn("فرصة محتملة", h)
+        self.assertIn("🟧🟧⬜⬜⬜ 45/100", h)
+        self.assertIn("<mark>🟠 بعد أسبوع</mark>", h)
+        self.assertIn("<aside>🟡 <b>تحقق قبل التواصل</b></aside>", h)
+        self.assertIn('style="primary"', h)
+
+    def test_new_is_green(self):
+        rich = ui.rich_opportunity_message(
+            {**R, "priority": "متوسطة", "score": 70, "power": 62},
+            "ابي عرض", link_url="https://t.me/c/1/2")
+        h = rich["html"]
+        self.assertIn("🟩" * 8, h)
+        self.assertIn("✨🟢 فرصة جديدة", h)
+        self.assertIn("🟨🟨🟨⬜⬜ 62/100", h)
+        self.assertIn('style="success"', h)
+        self.assertNotIn("نسخ", h)
+
+    def test_color_bar_levels(self):
+        self.assertEqual(ui.color_bar(100), "🟩" * 5)
+        self.assertEqual(ui.color_bar(60), "🟨🟨🟨⬜⬜")
+        self.assertEqual(ui.color_bar(40), "🟧🟧⬜⬜⬜")
+        self.assertEqual(ui.color_bar(10), "🟥⬜⬜⬜⬜")
+
+    def test_all_alert_buttons_colored(self):
+        m = ui.alert_markup("abc", expanded=True)
+        styles = [b.get("style") for row in m["inline_keyboard"] for b in row]
+        self.assertTrue(all(st in ("primary", "success", "danger")
+                            for st in styles))
 
     def test_markup_without_open_or_copy(self):
         m = ui.alert_markup("abc", link_url="https://t.me/c/1/2",

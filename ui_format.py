@@ -439,7 +439,8 @@ def format_account(active: bool, days_left: int = 0, linked: bool = False,
         return f"{RLM}👤 <b>حساباتي</b>\n{RLM}الاشتراك غير مفعّل بعد."
     rows = accounts or ([(1, "حساب مربوط", True)] if linked else [])
     lines = [f"{RLM}👤 <b>حساباتي</b> · {len(rows)} من 5",
-             f"{RLM}الاشتراك مفعّل · المدة {bar(days_left, 30)} باقي {days_left} يومًا", ""]
+             (f"{RLM}الاشتراك مفعّل دائمًا" if days_left > 365 else
+              f"{RLM}الاشتراك مفعّل · المدة {bar(days_left, 30)} باقي {days_left} يومًا"), ""]
     if rows:
         for slot, label, connected in rows[:5]:
             lines.append(f"{RLM}{'🟢' if connected else '🟡'} {slot}. {_bdi(label)}"
@@ -484,8 +485,9 @@ def menu_markup(paused: bool) -> dict:
     toggle = (_btn("▶ تشغيل المراقبة", "toggle", "success") if paused
               else _btn("⏸ إيقاف المراقبة", "toggle_confirm", "danger"))
     return {"inline_keyboard": [
-        [_btn("🎯 آخر الفرص", "recent", "primary"), _btn("👥 الحسابات", "clients")],
-        [toggle, _btn("🛠 الإدارة", "admin")]]}
+        [_btn("🎯 آخر الفرص", "recent", "primary"), _btn("👤 حسابي", "account")],
+        [_btn("👥 العملاء", "clients"), _btn("🛠 الإدارة", "admin")],
+        [toggle]]}
 
 
 def client_menu(active: bool, muted: bool = False) -> dict:

@@ -13,7 +13,7 @@ def test_deadline_extraction_and_card():
     assert r["label"] == "confirmed" and r.get("deadline") == "اليوم"
     card = ui_format.format_opportunity(r, "نص", group="قروب", who="أحمد",
                                         username="ahmad")
-    assert "⏰ الموعد المذكور: اليوم" in card and "@ahmad" in card
+    assert "⏰ اليوم" in card and "@ahmad" in card
     r2 = main.classify_message("احتاج مدقق لغوي للرسالة بكره")
     assert r2.get("deadline") == "غدًا"
     r3 = main.classify_message("احتاج مدقق لغوي للرسالة")

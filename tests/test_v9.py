@@ -93,7 +93,7 @@ def test_card_v9_no_copy():
     card = ui_format.format_opportunity(r, "نص", group="قروب", who="أحمد",
                                         username="ahmad")
     assert "قوة الفرصة" in card and "88/100" in card
-    assert "تفاصيل جاهزة" in card and "من موادك: إحصاء" in card
+    assert "يسأل عن السعر" in card and "من موادك: إحصاء" in card
     assert "طالب عائد" in card and "@ahmad" in card
     m = ui_format.alert_markup("abc", link_url="https://t.me/c/1/2")
     flat = [b for row in m["inline_keyboard"] for b in row]

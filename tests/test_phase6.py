@@ -63,12 +63,12 @@ def test_sender_username_shown_clearly():
     r = {"label": "confirmed", "service": "عروض", "priority": "عالية", "score": 80}
     out = ui.format_opportunity(r, "أبي عرضًا", group="قروب", who="أحمد",
                                 username="ahmad_99", sender_id="555")
-    assert "👤 المرسل:" in out
+    assert "👤" in out and "أحمد" in out
     assert '<a href="https://t.me/ahmad_99">@ahmad_99</a>' in out
     # بلا username: الاسم رابط لحسابه، بلا رقم هاتف
     out2 = ui.format_opportunity(r, "أبي عرضًا", who="سارة", sender_id="777")
     assert '<a href="tg://user?id=777">' in out2 and "سارة" in out2
-    assert "@" not in out2.split("المرسل:")[1].split("\n")[0].replace("tg://", "")
+    assert "@" not in out2.split("👤")[1].split("\n")[0].replace("tg://", "")
     # username خبيث يُنقّى
     out3 = ui.format_opportunity(r, "x", who="أ", username='a"><script>')
     assert "<script>" not in out3

@@ -142,37 +142,45 @@ def format_opportunity(result: dict, text: str, group: str = "", who: str = "",
     score = int(result.get("score") or 0)
     urgent = label == "confirmed" and (priority == "عالية جدًا" or score >= 90)
     if label == "probable":
-        head = "🟡 فرصة محتملة"
+        head = "🟡👀 فرصة محتملة"
     elif urgent:
-        head = "🔴 فرصة عاجلة"
+        head = "🚨🔴 فرصة عاجلة"
     else:
-        head = "🟢 فرصة جديدة"
+        head = "✨🟢 فرصة جديدة"
     services = [s for s in (result.get("services") or []) if s]
     service = result.get("service") or (services[0] if services else "طلب جامعي")
     extra = "، ".join(services[1:3])
     body = clip(text, 1200)
     expandable = len(body) > 180 or body.count("\n") > 3
     quote_tag = "<blockquote expandable>" if expandable else "<blockquote>"
-    lines = [f"{RLM}<b>{head} · {esc(service)}</b>"
-             + (f" (+ {esc(extra)})" if extra else ""),
-             f"{RLM}الأولوية {bar(score)} {esc(priority)} · {score}/100",
-             "",
+    lines = [f"{RLM}<b>{head}</b>",
+             f"{RLM}🎯 <b>{esc(service)}</b>"
+             + (f" <i>+ {esc(extra)}</i>" if extra else ""),
              f"{quote_tag}{esc(body)}</blockquote>"]
-    if result.get("deadline"):
-        lines.append(f"{RLM}⏰ الموعد المذكور: {esc(str(result['deadline']))}")
-    # v9: قوة الفرصة + تفاصيل الرد الجاهزة + ذاكرة المرسل + مادة المشترك
+    # سطر قوة واحد يجمع القوة/الأولوية والموعد دون إطالة
+    strength = []
     if result.get("power") is not None:
-        lines.append(f"{RLM}قوة الفرصة {bar(int(result['power']))} "
-                     f"{esc(str(result.get('power_label', '')))} · {int(result['power'])}/100")
+        strength.append(f"🔥 قوة الفرصة {bar(int(result['power']))} "
+                        f"{int(result['power'])}/100"
+                        + (f" {esc(str(result['power_label']))}"
+                           if result.get("power_label") else ""))
+    else:
+        strength.append(f"⭐ الأولوية {bar(score)} {esc(priority)} · {score}/100")
+    if result.get("deadline"):
+        strength.append(f"⏰ {esc(str(result['deadline']))}")
+    lines.append(RLM + "  ·  ".join(strength))
     chips = [str(c) for c in (result.get("detail_chips") or []) if c]
     if chips:
-        lines.append(f"{RLM}🧩 تفاصيل جاهزة: {esc(' · '.join(chips[:5]))}")
+        lines.append(f"{RLM}🧩 {esc(' · '.join(chips[:5]))}")
+    notes = []
     if result.get("subject_match"):
-        lines.append(f"{RLM}🎓 من موادك: {esc(str(result['subject_match']))}")
+        notes.append(f"🎓 من موادك: {esc(str(result['subject_match']))}")
     if result.get("sender_note"):
-        lines.append(f"{RLM}{esc(str(result['sender_note']))}")
+        notes.append(esc(str(result["sender_note"])))
     if label == "probable":
-        lines.append(f"{RLM}تحقق منها قبل التواصل.")
+        notes.append("⚠️ تحقق قبل التواصل")
+    if notes:
+        lines.append(RLM + "  ·  ".join(notes))
     # المرسل بسطر واضح مستقل: الاسم + @username رابطًا إن وُجد،
     # وإلا الاسم رابطًا لحسابه، دون رقم هاتف أبدًا.
     uname = re.sub(r"[^A-Za-z0-9_]", "", str(username or "").lstrip("@"))[:32]
@@ -187,14 +195,14 @@ def format_opportunity(result: dict, text: str, group: str = "", who: str = "",
     else:
         who_html = _bdi(name) if name else ""
     if who_html:
-        lines.append(f"{RLM}👤 المرسل: {who_html}")
+        lines.append(f"{RLM}👤 {who_html}")
     meta = []
     if group:
-        meta.append(f"المصدر: {_bdi(group)}")
+        meta.append(f"👥 {_bdi(group)}")
     if when:
-        meta.append(f"الوقت: {esc(when)}")
+        meta.append(f"🕐 {esc(when)}")
     if meta:
-        lines.append(RLM + " · ".join(meta))
+        lines.append(RLM + "  ·  ".join(meta))
     return clamp_message("\n".join(lines))
 
 
@@ -209,11 +217,12 @@ def alert_markup(feedback_hash: str, copy_text: str = "", link_url: str = "",
         rows.append([_btn("↗ فتح الرسالة", url=link_url, style="primary")])
     rows.append([_btn("📩 تم التواصل", f"fb:contact:{h}", "primary"),
                  _btn("🤝 تم الاتفاق", f"fb:deal:{h}", "success")])
-    rows.append([_btn("✓ مناسبة", f"fb:ok:{h}", "success"),
-                 _btn("✕ ليست طلبًا", f"fb:no:{h}", "danger")])
+    rating = [_btn("✓ مناسبة", f"fb:ok:{h}", "success"),
+              _btn("✕ ليست طلبًا", f"fb:no:{h}", "danger")]
     if not expanded:
-        rows.append([_btn("••• خيارات التقييم", f"fbmore:{h}")])
-    else:
+        rating.append(_btn("••• تقييم", f"fbmore:{h}"))
+    rows.append(rating)
+    if expanded:
         rows += [
             [_btn("📢 إعلان", f"fb:ad:{h}"),
              _btn("🏷 تصنيف خاطئ", f"fb:wrong:{h}"),

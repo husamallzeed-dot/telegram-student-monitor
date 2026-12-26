@@ -41,6 +41,10 @@ try:
     import coverage as _cov  # تغطية المجموعات ومنع تكرار حسابي الإدارة
 except Exception:
     _cov = None
+try:
+    import catchup as _cu  # التقاط الفائت كاملًا بعد أي توقف، دفعة مرتبة
+except Exception:
+    _cu = None
 STATE_FILE = ROOT / "simple_state.json"
 CLIENTS_FILE = ROOT / "clients.json"
 OUTBOX_FILE = ROOT / "outbox.json"
@@ -55,6 +59,7 @@ AUDIT_FILE = ROOT / "audit.jsonl"
 HELD_FILE = ROOT / "held_alerts.json"
 SENDER_FILE = ROOT / "sender_memory.json"
 COVERAGE_FILE = ROOT / "coverage.json"
+CATCHUP_FILE = ROOT / "catchup_state.json"
 LEDGER_FILE = ROOT / "processing_ledger.json"
 ERRORS_FILE = ROOT / "classification_errors.jsonl"
 STATUS_FILE = ROOT / "logs" / "status.json"
@@ -1625,6 +1630,9 @@ class SimpleBot:
         self._last_report_day = ""
         self.started_at = time.time()
         self.last_seen: dict = {}
+        self._catchup = _cu.Checkpoints(CATCHUP_FILE) if _cu else None
+        self._catchup_running: set = set()
+        self._catchup_pending: set = set()
         self.held: list = load_held()
         try: self.sender_mem: dict = json.loads(SENDER_FILE.read_text(encoding="utf-8"))
         except Exception: self.sender_mem = {}
@@ -1693,7 +1701,8 @@ class SimpleBot:
                              result: dict, text: str, group: str, name: str,
                              link_url: str, when: str, sender_id: str,
                              rich: dict | None = None,
-                             fallback_markup=None) -> None:
+                             fallback_markup=None, banner: str = "",
+                             banner_rich: str = "") -> None:
         """v9 سرعة: التنبيه يُرسل فورًا، واسم المستخدم يُجلب ويُحرَّر لاحقًا
         بدل انتظار الشبكة حتى 4 ثوانٍ قبل الإرسال."""
         if rich:
@@ -1720,13 +1729,16 @@ class SimpleBot:
                                            getattr(fetched, "last_name", "")])) or name
         if not username and full_name == name:
             return
-        new_alert = format_alert(result, text, group, full_name, link_url,
-                                 when=when, username=username,
-                                 sender_id=sender_id)
+        new_alert = banner + format_alert(
+            result, text, group, full_name, link_url,
+            when=when, username=username, sender_id=sender_id)
         new_rich = format_rich_alert(result, text, group, full_name,
                                      link_url, when=when,
                                      username=username,
                                      sender_id=sender_id) if rich else None
+        if new_rich and banner_rich:
+            new_rich = {**new_rich,
+                        "html": banner_rich + new_rich.get("html", "")}
         try:
             if new_rich:
                 r = await self._http.post(
@@ -1788,10 +1800,11 @@ class SimpleBot:
 
     async def flush_outbox(self) -> None:
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(10)
             now = time.time()
-            self.outbox = [i for i in self.outbox
-                           if now - i.get("ts", now) < 7 * 86400][-200:]
+            # صندوق دائم: لا حذف بعد أيام حتى لا تُنسى رسالة؛ سقف أمان فقط
+            self.outbox = (_cu.outbox_trim(self.outbox) if _cu
+                           else self.outbox[-5000:])
             # تنبيهات ساعات الهدوء المحفوظة تُرسل عند انتهاء النافذة (v8)
             for item in list(self.held):
                 if item.get("release", 0) <= now:
@@ -1815,6 +1828,7 @@ class SimpleBot:
                 if await self.send(item["text"], item.get("markup"), chat_id=item["chat_id"]):
                     self.outbox.remove(item); self._save_outbox()
                     log.info("أُرسل تنبيه محفوظ من صندوق الصادر")
+                    await asyncio.sleep(_cu.BATCH_PACE_SECONDS if _cu else 0.34)
                 else:
                     item["tries"] = int(item.get("tries", 0)) + 1
                     item["next_try"] = now + min(1800, 60 * 2 ** min(item["tries"], 5))
@@ -1847,7 +1861,9 @@ class SimpleBot:
                    "disable_web_page_preview": True}
         if markup:
             payload["reply_markup"] = markup
-        for attempt in range(3):
+        attempt = 0
+        flood_waits = 0
+        while attempt < 3:
             try:
                 r = await self._http.post(
                     f"https://api.telegram.org/bot{self.bot_token}/sendMessage",
@@ -1856,12 +1872,27 @@ class SimpleBot:
                     if return_id:
                         return (r.json().get("result") or {}).get("message_id") or True
                     return True
+                if r.status_code == 429:
+                    # احترام FloodWait حرفيًا ثم إعادة المحاولة، لا فقدان
+                    try:
+                        body = r.json()
+                    except Exception:
+                        body = {}
+                    wait = (_cu.retry_after_seconds(429, body) if _cu else 5.0)
+                    flood_waits += 1
+                    log.warning("حد إرسال تيليجرام: انتظار %s ثانية", wait)
+                    if flood_waits > 5:
+                        break  # يُحفظ في الصندوق الدائم ويُعاد لاحقًا
+                    await asyncio.sleep(wait + 1)
+                    continue  # لا تُحسب محاولة فاشلة
             except Exception as exc:
                 log.warning("فشل إرسال (محاولة %s): %s", attempt + 1, type(exc).__name__)
-            await asyncio.sleep(2 * (attempt + 1))
+            attempt += 1
+            await asyncio.sleep(2 * attempt)
         if queue:  # لا يضيع التنبيه: يُحفظ ويُعاد إرساله حتى ينجح
             self.outbox.append({"chat_id": target, "text": text, "markup": markup, "ts": time.time(), "tries": 0, "next_try": 0})
-            self.outbox = self.outbox[-200:]
+            self.outbox = (_cu.outbox_trim(self.outbox) if _cu
+                           else self.outbox[-5000:])
             self._save_outbox()
             log.warning("حُفظ تنبيه في صندوق الصادر لإعادة الإرسال")
         return False
@@ -2939,28 +2970,136 @@ class SimpleBot:
             await c.run_until_disconnected()
         self._account_tasks[(uid, slot)] = self._spawn_supervised(
             f"client-{uid}-{slot}", _run_client)
-        async def _catch_up():
+        asyncio.create_task(self._catch_up_account(uid, slot, client))
+        self.connected = sum(1 for c in self.clients if c.is_connected())
+        write_status(self.connected, max(self.total_accounts(), 1), self.paused)
+
+    async def _catch_up_account(self, uid: str, slot: int, client) -> None:
+        """عند عودة الاتصال: مسح كل الفائت من كل المجموعات المؤهلة منذ
+        آخر رسالة عولجت (نقطة تفتيش دائمة)، بلا حد زمني، مرتبًا زمنيًا،
+        وإرساله دفعة متتابعة بعلامة «فائتة». يعمل في الخلفية فلا يحجب
+        الرسائل الحية، ومنع التكرار بين الحسابين عبر السجل/المفتاح المشترك."""
+        key = (uid, slot)
+        if key in self._catchup_running:
+            self._catchup_pending.add(key)
+            return
+        self._catchup_running.add(key)
+        try:
+            while True:
+                self._catchup_pending.discard(key)
+                await self._catch_up_once(uid, client)
+                if key not in self._catchup_pending:
+                    break
+        finally:
+            self._catchup_running.discard(key)
+
+    async def _catch_up_once(self, uid: str, client) -> None:
+        try:
+            dialogs = await client.get_dialogs()  # كل المجموعات المؤهلة
+        except Exception as exc:
+            log.warning("catch_up: تعذّر جلب الحوارات: %s", type(exc).__name__)
             try:
-                dialogs = await client.get_dialogs()  # كل المجموعات المؤهلة
-                if _cov is not None:
-                    try:
-                        data = {}
-                        if COVERAGE_FILE.exists():
-                            data = json.loads(COVERAGE_FILE.read_text(encoding="utf-8"))
-                        data[uid] = {**_cov.audit_dialogs(dialogs),
-                                     "ts": int(time.time())}
-                        atomic_write(COVERAGE_FILE,
-                                     json.dumps(data, ensure_ascii=False))
-                        log.info("تغطية %s: %s مجموعة/قناة مؤهلة",
-                                 uid, data[uid]["eligible"])
-                    except Exception:
-                        pass
+                await client.catch_up()
+            except Exception:
+                pass
+            return
+        if _cov is not None:
+            try:
+                data = {}
+                if COVERAGE_FILE.exists():
+                    data = json.loads(COVERAGE_FILE.read_text(encoding="utf-8"))
+                data[uid] = {**_cov.audit_dialogs(dialogs),
+                             "ts": int(time.time())}
+                atomic_write(COVERAGE_FILE,
+                             json.dumps(data, ensure_ascii=False))
+                log.info("تغطية %s: %s مجموعة/قناة مؤهلة",
+                         uid, data[uid]["eligible"])
+            except Exception:
+                pass
+        if _cu is None or self._catchup is None:
+            try:
                 await client.catch_up()
             except Exception as exc:
                 log.warning("catch_up فشل: %s", type(exc).__name__)
-        asyncio.create_task(_catch_up())
-        self.connected = sum(1 for c in self.clients if c.is_connected())
-        write_status(self.connected, max(self.total_accounts(), 1), self.paused)
+            return
+        infos, entities = [], {}
+        for d in dialogs:
+            eligible = bool(getattr(d, "is_group", False)
+                            or getattr(d, "is_channel", False))
+            top = getattr(d, "message", None)
+            infos.append({"chat_id": d.id, "eligible": eligible,
+                          "top_id": getattr(top, "id", 0) or 0,
+                          "unread": getattr(d, "unread_count", 0) or 0})
+            entities[d.id] = d
+        fresh = not self._catchup.data.get(uid)
+        to_fetch, baseline = _cu.scan_plan(infos, self._catchup, uid)
+        for chat_id, top_id in baseline.items():
+            self._catchup.advance(uid, chat_id, top_id)
+        self._catchup.save(force=True)
+        if fresh:
+            # أول تشغيل: خط أساس + التقاط تيليجرام للفائت القريب فقط
+            try:
+                await client.catch_up()
+            except Exception:
+                pass
+        if not to_fetch:
+            return
+        from telethon.errors import FloodWaitError
+        semaphore = asyncio.Semaphore(5)  # سريع دون إغراق تيليجرام
+        collected: list = []
+
+        async def fetch(item):
+            dialog = entities[item["chat_id"]]
+            title = getattr(dialog, "title", "") or getattr(
+                getattr(dialog, "entity", None), "title", "") or "مجموعة"
+            async with semaphore:
+                for _try in range(3):
+                    try:
+                        kwargs = {"reverse": True}
+                        if item["min_id"]:
+                            kwargs["min_id"] = item["min_id"]
+                        if item["limit"]:
+                            kwargs["limit"] = item["limit"]
+                            kwargs.pop("reverse")  # الأحدث بعدد غير المقروء
+                        msgs = [m async for m in
+                                client.iter_messages(dialog.entity, **kwargs)]
+                        break
+                    except FloodWaitError as exc:
+                        log.warning("FloodWait مسح الفائت: %s ثانية", exc.seconds)
+                        await asyncio.sleep(min(int(exc.seconds) + 1, 300))
+                    except Exception as exc:
+                        log.warning("مسح مجموعة فائتة فشل: %s",
+                                    type(exc).__name__)
+                        return
+                else:
+                    return  # تبقى النقطة كما هي فيُعاد مسحها لاحقًا، لا نسيان
+            for m in msgs:
+                m._catchup_group = title
+                collected.append({"chat_id": item["chat_id"], "msg_id": m.id,
+                                  "ts": m.date.timestamp(), "msg": m})
+
+        await asyncio.gather(*(fetch(i) for i in to_fetch))
+        batch = _cu.order_candidates(collected)
+        if not batch:
+            self._catchup.save(force=True)
+            return
+        log.info("دفعة فائتة: %s رسالة من %s مجموعة لحساب %s",
+                 len(batch), len(to_fetch), uid)
+        alerted = 0
+        for entry in batch:  # دفعة واحدة متتابعة بترتيب زمني
+            msg = entry["msg"]
+            if getattr(msg, "out", False) or not (msg.raw_text or "").strip():
+                # غير النصي/الصادر: تقدّم النقطة بالترتيب فقط، لا قفز فوق نصي
+                self._catchup.advance(uid, entry["chat_id"], entry["msg_id"])
+                continue
+            try:
+                if await self.on_message(msg, uid, missed=True):
+                    alerted += 1
+                    await asyncio.sleep(_cu.BATCH_PACE_SECONDS)
+            except Exception as exc:
+                log.warning("معالجة رسالة فائتة فشلت: %s", type(exc).__name__)
+        self._catchup.save(force=True)
+        log.info("انتهت دفعة الفائتة: %s تنبيه من %s رسالة", alerted, len(batch))
 
     async def _connect_one(self, path: Path, uid: str | None = None):
         client = self.make_client(path)
@@ -3030,18 +3169,38 @@ class SimpleBot:
         self.connected = sum(1 for c in self.clients if c.is_connected())
         write_status(self.connected, max(len(jobs), 1), self.paused)
 
-    async def on_message(self, event, uid: str | None = None) -> None:
+    async def on_message(self, event, uid: str | None = None,
+                         missed: bool = False) -> bool:
+        """معالجة رسالة؛ True إن أُرسل/حُفظ تنبيه. نقطة التفتيش تتقدم
+        بعد المعالجة الناجحة فقط، فلا تُنسى رسالة عند أي توقف."""
         uid = uid or str(self.owner_id)
+        ok = False
+        try:
+            result = await self._on_message_inner(event, uid, missed)
+            ok = True
+            return bool(result)
+        finally:
+            if ok and getattr(event, "_catchup_eligible", False) \
+                    and self._catchup is not None:
+                self._catchup.advance(uid, event.chat_id, event.id)
+                self._catchup.save()
+
+    async def _on_message_inner(self, event, uid: str,
+                                missed: bool = False) -> bool:
         rec = self.rec(uid)
         if not self.is_admin(uid) and (not is_active(rec) or rec.get('muted_until',0) > time.time()):
-            return
+            return False
         if (self.is_admin(uid) and self.paused) or not (event.is_group or event.is_channel):
-            return
-        # لا ننبّه عن طلبات قديمة جدًا التقطها catch_up بعد انقطاع طويل
+            return False
+        try:
+            event._catchup_eligible = True
+        except Exception:
+            pass
+        # لا حد زمني: الفائتة مهما قدمت تُعالج وتُعلَّم بوقتها الأصلي
         try:
             age = time.time() - event.date.timestamp()
-            if age > 3600:
-                return
+            if age > 180:
+                missed = True
         except Exception:
             pass
         text = event.raw_text or ""
@@ -3117,7 +3276,8 @@ class SimpleBot:
         # بعد الإرسال ويُحرَّر في البطاقة، فلا انتظار شبكة قبل التنبيه.
         chat = getattr(event, "chat", None)
         sender = getattr(event, "sender", None)
-        group = getattr(chat, "title", "") or "مجموعة"
+        group = (getattr(event, "_catchup_group", "")
+                 or getattr(chat, "title", "") or "مجموعة")
         name = " ".join(filter(None, [
             getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])) or "طالب"
         username = getattr(sender, "username", None) or ""
@@ -3135,7 +3295,8 @@ class SimpleBot:
             link_url = f"https://t.me/c/{cid[4:]}/{event.id}"
         when = ""
         try:
-            when = event.date.astimezone().strftime("%H:%M")
+            when = event.date.astimezone().strftime(
+                "%Y-%m-%d %H:%M" if missed else "%H:%M")
         except Exception:
             pass
         # v9 إثراء: تفاصيل رد جاهزة + ذاكرة مرسل + مادة المشترك + قوة فرصة
@@ -3184,13 +3345,25 @@ class SimpleBot:
         markup_rich = (_ui.alert_markup(h, link_url=link_url,
                                         include_open=False)
                        if _ui is not None and rich else markup)
+        if missed and _cu is not None:
+            # علامة فائتة بوقتها الأصلي في البطاقتين
+            try:
+                ts = event.date.timestamp()
+            except Exception:
+                ts = time.time()
+            alert = _cu.missed_banner(ts) + alert
+            if rich:
+                rich = {**rich, "html": _cu.missed_banner(ts, rich=True)
+                        + rich.get("html", "")}
         self.dedup = dedup_record(self.dedup, dedup_uid, text, int(self.settings.get("dedup_hours", 48)))
         save_dedup(self.dedup)
         record_stat(self.stats, result, ms, alerted=True); save_stats(self.stats)
         _append_jsonl(RECENT_FILE, {"ts": int(time.time()), "uid": uid, "service": result.get("service"),
                                     "score": result.get("score"), "text": text[:200]})
         # ساعات الهدوء: غير العاجل يُحفظ ويُرسل عند انتهاء النافذة (v8)
-        if _v8 is not None and not _v8.quiet_allows(rec, result, custom):
+        # الفائتة تتجاوزها: انتظرت أصلًا وتُرسل في دفعة العودة فورًا
+        if not missed and _v8 is not None \
+                and not _v8.quiet_allows(rec, result, custom):
             self.held.append({"chat_id": uid, "text": alert,
                               "markup": markup_rich, "rich": rich,
                               "fallback_markup": markup,
@@ -3200,19 +3373,37 @@ class SimpleBot:
             log.info("تنبيه محفوظ لساعات الهدوء")
         elif username:
             if rich:
-                asyncio.create_task(self.send_rich(
-                    rich, markup_rich, uid, alert, markup))
+                coro = self.send_rich(rich, markup_rich, uid, alert, markup)
             else:
-                asyncio.create_task(self.send(alert, markup, chat_id=uid,
-                                              queue=True))
+                coro = self.send(alert, markup, chat_id=uid, queue=True)
+            # الفائتة تُنتظر داخل الدفعة لضمان الترتيب وعدم النسيان،
+            # والحية تُرسل بمهمة مستقلة فلا تُحجب أبدًا
+            if missed:
+                await coro
+            else:
+                asyncio.create_task(coro)
         else:
             # إرسال فوري ثم تحرير اسم المستخدم عند جلبه (v9)
-            asyncio.create_task(self._deliver_alert(
+            banner = banner_rich = ""
+            if missed and _cu is not None:
+                try:
+                    ts = event.date.timestamp()
+                except Exception:
+                    ts = time.time()
+                banner = _cu.missed_banner(ts)
+                banner_rich = _cu.missed_banner(ts, rich=True)
+            coro = self._deliver_alert(
                 alert, markup_rich, uid, event, result, text, group, who,
                 link_url, when, sender_id, rich=rich,
-                fallback_markup=markup))
+                fallback_markup=markup, banner=banner,
+                banner_rich=banner_rich)
+            if missed:
+                await coro
+            else:
+                asyncio.create_task(coro)
         if self.ledger: self.ledger.transition(ledger_key, "notified")
         if self.health: self.health.done(alerted=True)
+        return True
 
     async def on_edited(self, event, uid: str | None = None) -> None:
         """تعديل رسالة: تنبيه جديد فقط عند تحول مهم إلى طلب، وإلا تسجيل فقط."""
@@ -3243,8 +3434,18 @@ class SimpleBot:
                         self._connecting = False
 
     async def watchdog(self) -> None:
+        ticks = 0
         while True:
             await asyncio.sleep(15)  # heartbeat متكرر
+            ticks += 1
+            if ticks % 40 == 0:
+                # مسح فائت دوري كل 10 دقائق: يلتقط ما فات حتى لو عاد
+                # الاتصال داخليًا دون إعادة إرفاق الحساب
+                for _uid, slots in list(self.by_user.items()):
+                    for _slot, _client in list(slots.items()):
+                        if _client.is_connected():
+                            asyncio.create_task(self._catch_up_account(
+                                _uid, _slot, _client))
             if self.health: self.health.heartbeat()
             # إعادة الاتصال يملكها إشراف الحساب؛ هنا قياس فقط دون سباق
             alive = sum(1 for c in self.clients if c.is_connected())

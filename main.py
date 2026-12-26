@@ -58,6 +58,7 @@ RECENT_FILE = ROOT / "recent.jsonl"
 AUDIT_FILE = ROOT / "audit.jsonl"
 HELD_FILE = ROOT / "held_alerts.json"
 SENDER_FILE = ROOT / "sender_memory.json"
+ADVERTISER_FILE = ROOT / "advertiser_memory.json"  # بصمات مجزأة فقط، بلا أرقام/أسماء
 COVERAGE_FILE = ROOT / "coverage.json"
 CATCHUP_FILE = ROOT / "catchup_state.json"
 LEDGER_FILE = ROOT / "processing_ledger.json"
@@ -848,6 +849,136 @@ _JOB_SCAM_RE = re.compile(r"(من يبي وظيفه|من يبغى وظيفه|و�
 _OFFICIAL_STEPS_RE = re.compile(r"(خطوات اصدار|خطوات استخراج|الدخول الى موقع|اختيار تسجيل الدخول|التامينات الاجتماعيه|منصه قوى)")
 _PAID_OFFER_RE = re.compile(r"(باشتراك ب? ?\d|اشتراكه? ب ?\d+ ?ريال|سعر الاشتراك|للاشتراك تواصل)")
 
+# --- روابط التواصل/الدعوة وبصمة المعلن عبر القروبات المرصودة ---
+# تيليجرام لا يكشف إجمالي قروبات أي شخص؛ العدّ هنا فقط للقروبات التي
+# تراها حسابات المراقبة فعليًا وتنشر فيها روابط/إعلانات.
+_JOIN_RE = re.compile(r"(انضم|انضموا|حياكم|اشترك|اشتركوا|قروبنا|قناتنا|رابط القروب|رابط القناه|للدخول|ادخل القروب|ادخلوا القروب|حياكم في|تجمعنا|قروب جديد|قناه جديده|رابط الدعوه|دعوه القروب|رابط الانضمام)")
+_LINK_CONTACT_WORDS_RE = re.compile(r"(للتواصل|تواصل خاص|تواصل واتساب|راسلني|كلمني خاص|يدخل خاص|يدخل علي الخاص|على الخاص|لطلب الخدمه|للطلب|واتسابنا|رقمنا|حسابنا)")
+
+def _deobfuscate_links(text: str) -> str:
+    """فك إخفاء الروابط الشائع: مسافات حول النقطة/الشرطة، [.]، hxxp، نطاقات مفرّقة."""
+    s = (text or "").lower()
+    s = re.sub(r"[\u200b-\u200f\ufeff\u00ad]", "", s)
+    s = s.replace("[.]", ".").replace("(.)", ".").replace("{.}", ".")
+    s = re.sub(r"\bhxxps?\b", "https", s)
+    for spaced, joined in (
+        (r"chat\s+whatsapp\s+com", "chat.whatsapp.com"),
+        (r"api\s+whatsapp\s+com", "api.whatsapp.com"),
+        (r"whatsapp\s+com", "whatsapp.com"),
+        (r"wa\s+me", "wa.me"), (r"telegram\s+me", "telegram.me"),
+        (r"t\s+me", "t.me")):
+        s = re.sub(spaced, joined, s)
+    s = re.sub(r"\s*([./])\s*", r"\1", s)
+    s = re.sub(r"((?:t|telegram)\.me/)\+\s+", r"\1+", s)
+    s = re.sub(r"((?:t|telegram)\.me/joinchat/)\s+", r"\1", s)
+    return s
+
+_LINK_PATTERNS = (
+    ("رابط دعوة واتساب", "invite", re.compile(r"chat\.whatsapp\.com/[a-z0-9_-]{8,}")),
+    ("رابط قناة واتساب", "invite", re.compile(r"whatsapp\.com/channel/[a-z0-9_-]+")),
+    ("رابط تواصل واتساب", "contact", re.compile(r"(?:wa\.me/\+?\d{6,}|api\.whatsapp\.com/(?:send|message)\b|whatsapp\.com/(?:business|catalog)\b)")),
+    ("رابط دعوة تيليجرام", "invite", re.compile(r"(?:(?:t|telegram)\.me/(?:\+|joinchat/)[a-z0-9_-]{5,}|tg://join\?invite=[a-z0-9_-]+)")),
+    ("رابط تيليجرام", "contact", re.compile(r"(?:t|telegram)\.me/(?!(?:c|s|joinchat|share|addstickers|proxy|socks)/)([a-z][a-z0-9_]{3,})\b")),
+    ("رابط تواصل", "contact", re.compile(r"(?:instagram\.com/|snapchat\.com/add/|(?:x|twitter)\.com/|facebook\.com/|fb\.me/|linktr\.ee/|beacons\.ai/)")),
+    ("رابط مختصر", "contact", re.compile(r"(?:bit\.ly|tinyurl\.com|cutt\.ly|rb\.gy|shorturl\.at|t\.co)/[a-z0-9_-]+")),
+)
+_CONTENT_LINK_RE = re.compile(r"(?:drive\.google\.|docs\.google\.|youtube\.com/|youtu\.be/|github\.com/|blackboard|\.pdf\b|\.docx?\b|\.pptx?\b|\.xlsx?\b)")
+_ANY_LINK_RE = re.compile(r"(?:https?://|www\.)[^\s]+")
+
+def analyze_links(text: str) -> dict:
+    """أنواع الروابط في النص الخام: دعوة/تواصل مقابل محتوى (ملف/واجب)."""
+    s = _deobfuscate_links(text)
+    kinds, invite, contact = [], False, False
+    for name, kind, rx in _LINK_PATTERNS:
+        if rx.search(s):
+            kinds.append(name)
+            invite = invite or kind == "invite"
+            contact = contact or kind == "contact"
+    content = bool(_CONTENT_LINK_RE.search(s))
+    if content and "رابط محتوى" not in kinds:
+        kinds.append("رابط محتوى")
+    any_link = bool(kinds or _ANY_LINK_RE.search(s))
+    if any_link and not kinds:
+        kinds.append("رابط")
+        content = True  # رابط عام بلا نطاق تواصل معروف: محتوى حتى يثبت العكس
+    return {"kinds": kinds, "invite": invite, "contact": contact,
+            "content": content, "any": any_link,
+            "reason": "، ".join(kinds)}
+
+ADVERTISER_THRESHOLD = 6          # أكثر من 6 قروبات مرصودة = معلن (7+)
+ADVERTISER_TTL_SECONDS = 180 * 86400
+_ADVERTISER_MAX_SENDERS = 5000
+_ADVERTISER_MAX_GROUPS = 200
+
+def _advertiser_fp(*parts) -> str:
+    return hashlib.sha256("|".join(str(x) for x in parts).encode()).hexdigest()[:24]
+
+def _advertiser_prune(groups: dict, now: float) -> dict:
+    groups = {g: ts for g, ts in groups.items()
+              if now - float(ts or 0) <= ADVERTISER_TTL_SECONDS}
+    if len(groups) > _ADVERTISER_MAX_GROUPS:
+        groups = dict(sorted(groups.items(), key=lambda kv: kv[1])
+                      [-_ADVERTISER_MAX_GROUPS:])
+    return groups
+
+def advertiser_observe(store: dict, scope, sender_id, chat_id,
+                       now: float | None = None) -> tuple[int, bool]:
+    """يسجّل قروبًا مرصودًا واحدًا لمرسل روابط/إعلانات؛ يعيد (العدد، جديد؟).
+    بصمات مجزأة للمرسل والقروب، ونطاق منفصل لكل مشترك (المالك/النائب
+    نطاق واحد مشترك فلا يتضاعف نفس القروب بين حسابيهما)."""
+    sid = str(sender_id or "")
+    if not sid or sid.startswith("-") or not str(chat_id or ""):
+        return 0, False  # قناة/مشرف مجهول: لا هوية موثوقة، لا عدّ
+    now = time.time() if now is None else now
+    scope_key = _advertiser_fp("scope", scope)
+    sender_key = _advertiser_fp(scope, sid)
+    group_key = _advertiser_fp("group", chat_id)
+    bucket = store.setdefault(scope_key, {})
+    rec = bucket.setdefault(sender_key, {"groups": {}, "last": now})
+    groups = _advertiser_prune(rec.get("groups", {}), now)
+    new = group_key not in groups
+    groups[group_key] = now
+    rec["groups"] = _advertiser_prune(groups, now)
+    rec["last"] = now
+    if len(bucket) > _ADVERTISER_MAX_SENDERS:
+        for old in sorted(bucket, key=lambda k: bucket[k].get("last", 0))[
+                :len(bucket) - _ADVERTISER_MAX_SENDERS]:
+            bucket.pop(old, None)
+    return len(rec["groups"]), new
+
+def advertiser_count(store: dict, scope, sender_id,
+                     now: float | None = None) -> int:
+    sid = str(sender_id or "")
+    if not sid or sid.startswith("-"):
+        return 0
+    now = time.time() if now is None else now
+    rec = (store.get(_advertiser_fp("scope", scope), {})
+           .get(_advertiser_fp(scope, sid), {}))
+    return len(_advertiser_prune(rec.get("groups", {}), now))
+
+def advertiser_recordable(text: str, result: dict) -> bool:
+    """العدّ للروابط/الإعلانات فقط، لا لأي رسالة عادية أو طلب واضح بلا رابط."""
+    links = analyze_links(text)
+    if links["invite"] or links["contact"]:
+        return True
+    if result.get("label") == "ad":
+        return True
+    t = normalize(text)
+    return bool(links["any"] and (_JOIN_RE.search(t)
+                or _LINK_CONTACT_WORDS_RE.search(t)
+                or _MARKETING_RE.search(t) or _OFFER_FIRST_RE.search(t)))
+
+def advertiser_verdict(store: dict, scope, sender_id, chat_id, text: str,
+                       result: dict, now: float | None = None) -> tuple[int, bool, bool]:
+    """(عدد القروبات المرصودة، يُرفض كمعلن؟، قروب جديد؟).
+    الرفض عند >6 لرسائل الروابط/الإعلانات فقط؛ طلب مشروع واضح بلا
+    رابط/عرض لا يُحظر حظرًا أعمى لمجرد نشاط صاحبه."""
+    if not advertiser_recordable(text, result):
+        return advertiser_count(store, scope, sender_id, now), False, False
+    count, new = advertiser_observe(store, scope, sender_id, chat_id, now)
+    return count, count > ADVERTISER_THRESHOLD, new
+
+
 def _ad_score(t: str, cats: int, actions: int) -> int:
     score = 0
     if _CONTACT_RE.search(t): score += 4
@@ -906,8 +1037,14 @@ def _classify_message_v2(text: str) -> dict:
     words = t.split()
     base = {"score": 0, "req_score": 0, "confidence": 0, "ad_probability": 0,
             "priority": "منخفضة", "decision": "ignore", "service": "طلب جامعي", "reasons": []}
+    links = analyze_links(text)
     if len(words) < 2 or _LINK_ONLY_RE.match(t):
-        return {**base, "label": "irrelevant", "reasons": ["قصيرة/رابط"]}
+        if links["invite"] or links["contact"]:
+            return {**base, "label": "ad", "score": 10, "confidence": 85,
+                    "ad_probability": 90, "decision": "ad", "links": links["kinds"],
+                    "reasons": [links["reason"] + " وحده"]}
+        return {**base, "label": "irrelevant", "links": links["kinds"],
+                "reasons": ["قصيرة/رابط"]}
     service = classify(t)
     legit = bool(_LEGIT_RE.search(t))
     has_service = legit or bool(_SERVICE_RE.search(t))
@@ -929,6 +1066,21 @@ def _classify_message_v2(text: str) -> dict:
     need = bool(_NEED_RE.search(t)); ask = bool(_ASK_RE.search(t))
     genuine = (need or ask) and legit and cats <= 2 and not _OFFER_FIRST_RE.search(t) \
         and not re.search(r"(خصم|عروض خاصه|خدماتنا|نوفر|نقدم|متوفر|متاح|فريق|مكتب)", t)
+    # تركيز الروابط: دعوة/تواصل مع انضمام/تواصل/عرض أو بلا طلب واضح = إعلان.
+    # طلب مشروع واضح لخدمة واحدة مع رابط مرفق وبلا كلمات انضمام/تواصل يمر،
+    # لكنه يُرصد في بصمة المعلن، فإن تجاوز 6 قروبات رُفضت رسائل روابطه.
+    if links["invite"] or links["contact"]:
+        join_ctx = bool(_JOIN_RE.search(t) or _LINK_CONTACT_WORDS_RE.search(t)
+                        or _MARKETING_RE.search(t) or _OFFER_FIRST_RE.search(t))
+        if (join_ctx or not genuine or cats >= 3) and not (
+                blocked_reason(t) and not join_ctx):
+            return {**base, "label": "ad", "score": 20,
+                    "req_score": max(ad, 4), "confidence": 88,
+                    "ad_probability": 92, "decision": "ad", "service": service,
+                    "links": links["kinds"],
+                    "reasons": [links["reason"] + (" مع دعوة/تواصل" if join_ctx else "")],
+                    "parts": {}}
+        ad = max(0, ad - 4); ad_prob = min(ad_prob, 25)
     if genuine and _CONTACT_RE.search(t):
         ad = max(0, ad - 4); ad_prob = min(ad_prob, 25)
     if _PRICE_ASK_RE.search(t) and (need or ask or legit):
@@ -942,6 +1094,7 @@ def _classify_message_v2(text: str) -> dict:
     if legit: reasons.append("خدمة مشروعة")
     if _URGENCY_RE.search(t): reasons.append("استعجال")
     if _PRICE_ASK_RE.search(t): reasons.append("سؤال سعر")
+    if links["any"]: reasons.append(links["reason"] + " مع طلب واضح")
     if _DETAILS_RE.search(t) or _CONTEXT_RE.search(t): reasons.append("تفاصيل/سياق طالب")
     if re.search(r"(صعب علي|متراكمه|متراكم|مو عارف|مو عارفه|واقفه|واقف|ما لحقت|ما قدرت|مو فاهم|مو فاهمه|ضايع|ضايعه|متوهق|متوهقه)", t) and has_service:
         reasons.append("صعوبة/تراكم"); score = min(100, score + 5)
@@ -981,6 +1134,7 @@ def _classify_message_v2(text: str) -> dict:
     confidence = int(max(35, min(97, 45 + score * 0.55 - ad_prob * 0.25)))
     decision = "send" if label in ("confirmed", "probable") else ("review" if label == "weak" else label)
     return {"label": label, "score": score, "req_score": score // 10, "confidence": confidence,
+            "links": links["kinds"],
             "ad_probability": ad_prob, "priority": priority, "decision": decision,
             "service": service, "reasons": reasons, "parts": parts}
 
@@ -1215,6 +1369,11 @@ def custom_phrase_allows(text: str, result: dict) -> bool:
     if (_OFFICIAL_RE.search(t) or _DUA_RE.search(t) or _JOB_SCAM_RE.search(t)
             or _OFFICIAL_STEPS_RE.search(t) or _PAID_OFFER_RE.search(t)):
         return False
+    _lk = analyze_links(text)
+    if (_lk["invite"] or _lk["contact"]) and (
+            _JOIN_RE.search(t) or _LINK_CONTACT_WORDS_RE.search(t)
+            or _MARKETING_RE.search(t) or _OFFER_FIRST_RE.search(t)):
+        return False  # رابط دعوة/تواصل مع سياق إعلان لا تتجاوزه جملة مخصصة
     return not is_advertisement(t)
 
 def is_active(rec: dict) -> bool:
@@ -1362,7 +1521,8 @@ def write_status(connected: int, total: int, paused: bool) -> None:
 
 # --- المرحلة الثانية: إعدادات وإحصائيات ومنع تكرار وتقارير (ملفات محلية، بلا أسرار) ---
 _DEFAULT_SETTINGS = {"min_score": 50, "probable_alerts": True, "dedup_hours": 48,
-                     "daily_report": True, "report_hour": 21, "autotune": True}
+                     "daily_report": True, "report_hour": 21, "autotune": True,
+                     "advertiser_guard": True}
 
 def load_settings() -> dict:
     out = dict(_DEFAULT_SETTINGS)
@@ -1636,11 +1796,18 @@ class SimpleBot:
         self.held: list = load_held()
         try: self.sender_mem: dict = json.loads(SENDER_FILE.read_text(encoding="utf-8"))
         except Exception: self.sender_mem = {}
+        try: self.advertiser_mem: dict = json.loads(ADVERTISER_FILE.read_text(encoding="utf-8"))
+        except Exception: self.advertiser_mem = {}
+        if not isinstance(self.advertiser_mem, dict): self.advertiser_mem = {}
         self._precision_cache: tuple = (0.0, {})
 
     def _save_outbox(self) -> None:
         try: atomic_write(OUTBOX_FILE, json.dumps(self.outbox, ensure_ascii=False))
         except Exception: log.warning("تعذّر حفظ صندوق الصادر")
+
+    def _save_advertiser(self) -> None:
+        try: atomic_write(ADVERTISER_FILE, json.dumps(self.advertiser_mem, ensure_ascii=False))
+        except Exception: pass
 
     def _save_sender(self) -> None:
         try: atomic_write(SENDER_FILE, json.dumps(self.sender_mem, ensure_ascii=False))
@@ -3192,6 +3359,16 @@ class SimpleBot:
         except Exception:
             pass
         text = event.raw_text or ""
+        # روابط مخفية خلف نص (TextUrl) لا تظهر في raw_text: تُلحق للتصنيف والرصد
+        try:
+            _ents = (getattr(getattr(event, "message", None), "entities", None)
+                     or getattr(event, "entities", None) or [])
+            for _ent in _ents:
+                _url = getattr(_ent, "url", "") or ""
+                if _url and _url not in text:
+                    text = (text + "\n" + _url).strip()
+        except Exception:
+            pass
         self.last_seen[uid] = time.time()
         if self.health: self.health.received()
         context_text = ""
@@ -3213,6 +3390,24 @@ class SimpleBot:
             self.ledger.transition(ledger_key, "classified", label=result["label"],
                                    service=result.get("service"), score=result.get("score"))
         ms = (time.perf_counter() - t0) * 1000
+        # بصمة المعلن: روابط/إعلانات نفس المرسل في >6 قروبات مرصودة = معلن.
+        # النطاق dedup_uid: المالك/النائب مشترك فلا يتضاعف القروب، وبقية
+        # المشتركين معزولون. يسبق الجملة المخصصة فلا تتجاوزه.
+        if self.settings.get("advertiser_guard", True):
+            _adv_count, _adv_reject, _adv_new = advertiser_verdict(
+                self.advertiser_mem, dedup_uid,
+                str(getattr(event, "sender_id", "") or ""),
+                event.chat_id, text, result)
+            if _adv_new:
+                self._save_advertiser()
+            if _adv_reject:
+                result = {**result, "label": "ad", "decision": "ad",
+                          "score": min(int(result.get("score", 0)), 29),
+                          "confidence": max(int(result.get("confidence", 0)), 90),
+                          "ad_probability": max(int(result.get("ad_probability", 0)), 92),
+                          "reasons": [f"معلن: روابط/إعلانات في {_adv_count} قروبات مرصودة"]}
+                self._msg_labels[(event.chat_id, event.id)] = "ad"
+                log.info("رُفض معلن روابط: %s قروبات مرصودة", _adv_count)
         custom = phrase_match(text, self.phrases_for(uid))
         # جملة مخصصة لا تتجاوز استبعاد الغش/الانتحال ولا الإعلانات
         if custom and custom_phrase_allows(text, result):
@@ -3542,6 +3737,18 @@ def selftest() -> int:
     assert classify_message("عندي مشروع حلو وعمل ممتاز من يبي يدخل خاص @o_5s10")["label"] == "ad"
     assert classify_message("تنبيه مهم مشكلة الكاميرا الثانية تواصل مع الدعم الفني ورفع تذكرة")["label"] == "irrelevant"
     assert classify_message("نوفر حل واجبات ومشاريع وتكاليف باسعار منافسة للتواصل واتساب")["label"] == "ad"
+    # روابط دعوة/تواصل وبصمة معلن: 6 قروبات مرصودة لا تحظر، السابع يحظر
+    assert classify_message("انضموا قروبنا https://t.me/+AbCdEfGhIjKl")["label"] == "ad"
+    assert classify_message("https://chat.whatsapp.com/AbCdEfGhIjKlMnOp")["label"] == "ad"
+    assert is_request("ابي احد يراجع بحثي ويدققه هذا الملف https://drive.google.com/file/d/x")
+    _adv_store, _adv_text = {}, "ابي احد يشرح لي الماده قبل الفاينل https://t.me/+AbCdEfGhIjKl"
+    for _g in range(1, 7):
+        _n, _rej, _ = advertiser_verdict(_adv_store, "admin", "777", -1000 - _g,
+                                         _adv_text, classify_message(_adv_text))
+        assert _n == _g and not _rej
+    _n, _rej, _ = advertiser_verdict(_adv_store, "admin", "777", -1007,
+                                     _adv_text, classify_message(_adv_text))
+    assert _n == 7 and _rej
     assert "خدمتك تعمل الآن" in status_text(2, 2, False)
     assert menu_markup(False)["inline_keyboard"][1][0]["callback_data"] == "toggle_confirm"
     assert menu_markup(True)["inline_keyboard"][1][0]["callback_data"] == "toggle"
